@@ -1,9 +1,11 @@
 import type { ClientRpc, HostSnapshot } from '../engine/types';
-import { compressSdp, decompressSdp } from './qrCodec';
+import { isClientRpc, isHostSnapshot } from './qrCodec';
+import { compressSdp, decompressSdp } from './sdpCodec';
 import type { PeerConnectionStatus, SignalingProvider } from './transport';
 
 const DATA_CHANNEL_LABEL = 'confidence-rpc';
-const ICE_GATHER_TIMEOUT_MS = 4000;
+const ICE_GATHER_TIMEOUT_MS = 6000;
+const MAX_MESSAGE_BYTES = 64 * 1024;
 
 /**
  * Offline zero-server signaling provider using compressed W1: QR payloads.
@@ -34,8 +36,12 @@ export interface LocalWebRtcCallbacks {
   onError?: (err: Error) => void;
 }
 
-function waitForIceComplete(pc: RTCPeerConnection, timeoutMs = ICE_GATHER_TIMEOUT_MS): Promise<void> {
-  if (pc.iceGatheringState === 'complete') return Promise.resolve();
+function waitForIceComplete(
+  pc: RTCPeerConnection,
+  signal: AbortSignal,
+  timeoutMs = ICE_GATHER_TIMEOUT_MS,
+): Promise<void> {
+  if (pc.iceGatheringState === 'complete' || signal.aborted) return Promise.resolve();
 
   return new Promise((resolve) => {
     let settled = false;
@@ -44,26 +50,37 @@ function waitForIceComplete(pc: RTCPeerConnection, timeoutMs = ICE_GATHER_TIMEOU
       settled = true;
       clearTimeout(timer);
       pc.removeEventListener('icegatheringstatechange', onState);
+      pc.removeEventListener('icecandidate', onCandidate);
+      signal.removeEventListener('abort', finish);
       resolve();
     };
     const onState = () => {
       if (pc.iceGatheringState === 'complete') finish();
     };
+    const onCandidate = (ev: RTCPeerConnectionIceEvent) => {
+      if (ev.candidate === null) finish();
+    };
     const timer = setTimeout(finish, timeoutMs);
     pc.addEventListener('icegatheringstatechange', onState);
+    pc.addEventListener('icecandidate', onCandidate);
+    signal.addEventListener('abort', finish, { once: true });
   });
 }
 
 /**
  * Pure local Wi-Fi / hotspot WebRTC DataChannel peer (iceServers: []).
- * Works seamlessly offline without STUN/TURN once paired via SignalingProvider.
+ * Deduplicates status transitions, aborts ICE gathering cleanly on close(),
+ * validates channel labels/SDP types/payload shapes, and catches send() errors.
  */
 export class LocalWebRtcPeer {
   private readonly pc: RTCPeerConnection;
   private readonly signaling: SignalingProvider;
   private readonly callbacks: LocalWebRtcCallbacks;
+  private readonly abortController = new AbortController();
   private dc: RTCDataChannel | null = null;
   private closed = false;
+  private isOfferer = false;
+  private lastStatus: PeerConnectionStatus = 'idle';
 
   constructor(
     callbacks: LocalWebRtcCallbacks = {},
@@ -76,42 +93,74 @@ export class LocalWebRtcPeer {
     this.pc.onconnectionstatechange = () => {
       if (this.closed) return;
       const st = this.pc.connectionState;
-      if (st === 'connected') this.callbacks.onStatus?.('open');
-      else if (st === 'connecting') this.callbacks.onStatus?.('connecting');
-      else if (st === 'disconnected') this.callbacks.onStatus?.('disconnected');
-      else if (st === 'failed') this.callbacks.onStatus?.('failed');
-      else if (st === 'closed') this.callbacks.onStatus?.('closed');
+      if (st === 'connected' && this.dc?.readyState === 'open') this.emitStatus('open');
+      else if (st === 'connecting') this.emitStatus('connecting');
+      else if (st === 'disconnected') this.emitStatus('disconnected');
+      else if (st === 'failed') this.emitStatus('failed');
+      else if (st === 'closed') this.emitStatus('closed');
     };
 
     this.pc.oniceconnectionstatechange = () => {
       if (this.closed) return;
-      if (this.pc.iceConnectionState === 'failed') {
-        this.callbacks.onStatus?.('failed');
-      }
+      const st = this.pc.iceConnectionState;
+      if (st === 'failed') this.emitStatus('failed');
+      else if (st === 'disconnected') this.emitStatus('disconnected');
     };
 
     this.pc.ondatachannel = (event) => {
+      if (this.closed || this.isOfferer) return;
+      if (event.channel.label !== DATA_CHANNEL_LABEL) {
+        try {
+          event.channel.close();
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      if (this.dc) {
+        try {
+          this.dc.close();
+        } catch {
+          // ignore
+        }
+      }
       this.attachDataChannel(event.channel);
     };
+  }
+
+  private emitStatus(status: PeerConnectionStatus): void {
+    if (this.closed && status !== 'closed') return;
+    if (this.lastStatus === status) return;
+    this.lastStatus = status;
+    this.callbacks.onStatus?.(status);
   }
 
   private attachDataChannel(channel: RTCDataChannel): void {
     this.dc = channel;
     channel.onopen = () => {
-      if (!this.closed) this.callbacks.onStatus?.('open');
+      if (!this.closed) this.emitStatus('open');
     };
     channel.onclose = () => {
-      if (!this.closed) this.callbacks.onStatus?.('closed');
+      if (!this.closed) this.emitStatus('closed');
     };
     channel.onerror = () => {
       if (!this.closed) {
         this.callbacks.onError?.(new Error('WebRTC DataChannel error.'));
-        this.callbacks.onStatus?.('failed');
+        this.emitStatus('failed');
       }
     };
     channel.onmessage = (ev) => {
+      if (this.closed) return;
+      if (typeof ev.data !== 'string' || ev.data.length > MAX_MESSAGE_BYTES) {
+        this.callbacks.onError?.(new Error('Ignored invalid or oversized DataChannel frame.'));
+        return;
+      }
       try {
-        const parsed = JSON.parse(String(ev.data)) as ClientRpc | HostSnapshot;
+        const parsed: unknown = JSON.parse(ev.data);
+        if (!isClientRpc(parsed) && !isHostSnapshot(parsed)) {
+          this.callbacks.onError?.(new Error('Ignored unrecognized DataChannel message.'));
+          return;
+        }
         this.callbacks.onMessage?.(parsed);
       } catch (err) {
         this.callbacks.onError?.(err instanceof Error ? err : new Error('Bad DataChannel message.'));
@@ -119,11 +168,10 @@ export class LocalWebRtcPeer {
     };
   }
 
-  /**
-   * Step 1 (Host): create DataChannel offer and return compact pairing string.
-   */
   async createOfferToken(): Promise<string> {
-    this.callbacks.onStatus?.('gathering');
+    if (this.closed) throw new Error('Peer closed.');
+    this.isOfferer = true;
+    this.emitStatus('gathering');
     const channel = this.pc.createDataChannel(DATA_CHANNEL_LABEL, { ordered: true });
     this.attachDataChannel(channel);
 
@@ -131,22 +179,23 @@ export class LocalWebRtcPeer {
     if (this.closed) throw new Error('Peer closed.');
     await this.pc.setLocalDescription(offer);
     if (this.closed) throw new Error('Peer closed.');
-    await waitForIceComplete(this.pc);
+    await waitForIceComplete(this.pc, this.abortController.signal);
     if (this.closed) throw new Error('Peer closed.');
 
     if (!this.pc.localDescription) {
       throw new Error('Failed to gather local WebRTC offer.');
     }
-    this.callbacks.onStatus?.('awaiting_peer');
+    this.emitStatus('awaiting_peer');
     return this.signaling.encodeOffer(this.pc.localDescription);
   }
 
-  /**
-   * Step 2 (Player): accept Host offer string, create answer pairing string.
-   */
   async acceptOfferAndCreateAnswer(offerToken: string): Promise<string> {
-    this.callbacks.onStatus?.('gathering');
+    if (this.closed) throw new Error('Peer closed.');
+    this.emitStatus('gathering');
     const offerDesc = await this.signaling.decodeOffer(offerToken);
+    if (offerDesc.type !== 'offer') {
+      throw new Error('Expected a Host Offer QR (got Answer).');
+    }
     if (this.closed) throw new Error('Peer closed.');
     await this.pc.setRemoteDescription(offerDesc);
     if (this.closed) throw new Error('Peer closed.');
@@ -155,22 +204,24 @@ export class LocalWebRtcPeer {
     if (this.closed) throw new Error('Peer closed.');
     await this.pc.setLocalDescription(answer);
     if (this.closed) throw new Error('Peer closed.');
-    await waitForIceComplete(this.pc);
+    await waitForIceComplete(this.pc, this.abortController.signal);
     if (this.closed) throw new Error('Peer closed.');
 
     if (!this.pc.localDescription) {
       throw new Error('Failed to gather local WebRTC answer.');
     }
-    this.callbacks.onStatus?.('connecting');
+    this.emitStatus('connecting');
     return this.signaling.encodeAnswer(this.pc.localDescription);
   }
 
-  /**
-   * Step 3 (Host): accept Player answer string to complete connection.
-   */
   async acceptAnswerToken(answerToken: string): Promise<void> {
-    this.callbacks.onStatus?.('connecting');
+    if (this.closed) throw new Error('Peer closed.');
     const answerDesc = await this.signaling.decodeAnswer(answerToken);
+    if (answerDesc.type !== 'answer') {
+      throw new Error('Expected a Player Answer QR (got Offer).');
+    }
+    if (this.closed) throw new Error('Peer closed.');
+    this.emitStatus('connecting');
     await this.pc.setRemoteDescription(answerDesc);
   }
 
@@ -180,12 +231,22 @@ export class LocalWebRtcPeer {
 
   send(msg: ClientRpc | HostSnapshot): boolean {
     if (!this.isOpen || !this.dc) return false;
-    this.dc.send(JSON.stringify(msg));
-    return true;
+    try {
+      this.dc.send(JSON.stringify(msg));
+      return true;
+    } catch {
+      return false;
+    }
   }
 
-  close(): void {
+  /**
+   * Closes the peer connection and aborts any pending ICE wait.
+   * Intentional close is silent by default so React unmount cleanup doesn't flash errors.
+   */
+  close(notify = false): void {
+    if (this.closed) return;
     this.closed = true;
+    this.abortController.abort();
     try {
       this.dc?.close();
     } catch {
@@ -196,7 +257,8 @@ export class LocalWebRtcPeer {
     } catch {
       // ignore
     }
-    this.callbacks.onStatus?.('closed');
+    if (notify) this.emitStatus('closed');
+    else this.lastStatus = 'closed';
   }
 }
 

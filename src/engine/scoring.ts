@@ -1,43 +1,21 @@
-import type {
-  EstimateEntry,
-  NumberLineMarker,
-  NumberLineSlot,
-  NumberLineState,
-  RoomState,
-  RoundOutcome,
+import {
+  hasOwn,
+  type EstimateEntry,
+  type NumberLineMarker,
+  type NumberLineSlot,
+  type NumberLineState,
+  type RoomState,
+  type RoundOutcome,
 } from './types';
 import { formatNumberCompact } from './numberParser';
 
 /**
- * Sorts player estimates ascending, collapses exact duplicate values into shared
- * markers, and constructs k+1 ordered interval slots:
- *   S0: < m_0
- *   Si: m_{i-1} – m_i
- *   Sk: > m_{k-1}
+ * Builds k+1 ordered interval slots from strictly ascending markers.
+ * Shared by both `buildNumberLine` and QR snapshot decompression.
  */
-export function buildNumberLine(estimates: EstimateEntry[]): NumberLineState {
-  const sorted = [...estimates].sort((a, b) => a.value - b.value);
-  const markers: NumberLineMarker[] = [];
-
-  for (const entry of sorted) {
-    const prev = markers[markers.length - 1];
-    if (prev && prev.value === entry.value) {
-      if (!prev.playerIds.includes(entry.playerId)) {
-        prev.playerIds.push(entry.playerId);
-      }
-    } else {
-      markers.push({
-        value: entry.value,
-        display: entry.display || formatNumberCompact(entry.value),
-        playerIds: [entry.playerId],
-      });
-    }
-  }
-
+export function buildSlotsFromMarkers(markers: NumberLineMarker[]): NumberLineSlot[] {
+  if (markers.length === 0) return [];
   const slots: NumberLineSlot[] = [];
-  if (markers.length === 0) {
-    return { markers, slots };
-  }
 
   const first = markers[0]!;
   slots.push({
@@ -66,6 +44,55 @@ export function buildNumberLine(estimates: EstimateEntry[]): NumberLineState {
     max: null,
   });
 
+  return slots;
+}
+
+/**
+ * Disambiguates adjacent markers whose compact labels collide (e.g., 1,000,000 and 1,000,001
+ * would both format as "1M" otherwise).
+ */
+export function disambiguateMarkerDisplays(markers: NumberLineMarker[]): NumberLineMarker[] {
+  const counts = new Map<string, number>();
+  for (const m of markers) {
+    counts.set(m.display, (counts.get(m.display) ?? 0) + 1);
+  }
+  return markers.map((m) =>
+    (counts.get(m.display) ?? 0) > 1
+      ? {
+          ...m,
+          display: Math.abs(m.value) >= 1e15
+            ? m.value.toExponential(6)
+            : m.value.toLocaleString('en-US', { maximumFractionDigits: 6 }),
+        }
+      : m,
+  );
+}
+
+/**
+ * Sorts player estimates ascending, collapses exact duplicate values into shared
+ * markers, and constructs k+1 ordered interval slots.
+ */
+export function buildNumberLine(estimates: EstimateEntry[]): NumberLineState {
+  const sorted = [...estimates].sort((a, b) => a.value - b.value);
+  const rawMarkers: NumberLineMarker[] = [];
+
+  for (const entry of sorted) {
+    const prev = rawMarkers[rawMarkers.length - 1];
+    if (prev && prev.value === entry.value) {
+      if (!prev.playerIds.includes(entry.playerId)) {
+        prev.playerIds.push(entry.playerId);
+      }
+    } else {
+      rawMarkers.push({
+        value: entry.value,
+        display: formatNumberCompact(entry.value),
+        playerIds: [entry.playerId],
+      });
+    }
+  }
+
+  const markers = disambiguateMarkerDisplays(rawMarkers);
+  const slots = buildSlotsFromMarkers(markers);
   return { markers, slots };
 }
 
@@ -96,24 +123,28 @@ export function evaluateRoundOutcomes(
   const normalizedTarget = correctAnswer.trim().toUpperCase();
 
   for (const player of state.players) {
+    if (!hasOwn(state.activeRound.bets, player.id)) continue;
     const bet = state.activeRound.bets[player.id];
     if (!bet) continue;
 
+    const betChoice = bet.choice.trim().toUpperCase();
     let autoCorrect = false;
     if (mode === 'number_line' && state.activeRound.numberLine) {
-      const slot = state.activeRound.numberLine.slots.find((s) => s.id === bet.choice);
+      const slot = state.activeRound.numberLine.slots.find(
+        (s) => s.id.toUpperCase() === betChoice,
+      );
       if (slot && correctNumber !== undefined && Number.isFinite(correctNumber)) {
         autoCorrect = isNumberLineSlotWinning(slot, correctNumber);
       } else {
-        autoCorrect = bet.choice.trim().toUpperCase() === normalizedTarget;
+        autoCorrect = betChoice === normalizedTarget;
       }
     } else {
-      autoCorrect = bet.choice.trim().toUpperCase() === normalizedTarget;
+      autoCorrect = betChoice === normalizedTarget;
     }
 
     outcomes[player.id] = {
       playerId: player.id,
-      choice: bet.choice,
+      choice: betChoice,
       token: bet.token,
       autoCorrect,
       finalCorrect: autoCorrect,

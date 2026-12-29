@@ -1,0 +1,271 @@
+export const SDP_QR_PREFIX = 'W1:';
+const MAX_SDP_QR_LENGTH = 4096;
+const MAX_CANDIDATES = 6;
+
+const ICE_CHAR_RE = /^[a-zA-Z0-9+/]{1,256}$/;
+const SHA256_FP_RE = /^(?:[0-9A-Fa-f]{2}:){31}[0-9A-Fa-f]{2}$/;
+const SETUP_VALUES = new Set(['actpass', 'active', 'passive']);
+const MID_RE = /^[a-zA-Z0-9_-]{1,16}$/;
+const BASE64URL_RE = /^[A-Za-z0-9_-]+$/;
+const HAS_CTRL_RE = /[\r\n\0-\x1f\x7f]/;
+
+const utf8Encoder = new TextEncoder();
+const utf8Decoder = new TextDecoder('utf-8', { fatal: true });
+
+function bytesToBase64Url(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]!);
+  }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function base64UrlToBytes(input: string): Uint8Array {
+  if (!input || input.length > MAX_SDP_QR_LENGTH || !BASE64URL_RE.test(input)) {
+    throw new Error('Malformed base64url in pairing QR code.');
+  }
+  const padded = input.replace(/-/g, '+').replace(/_/g, '/');
+  const padLen = (4 - (padded.length % 4)) % 4;
+  const binary = atob(padded + '='.repeat(padLen));
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+interface CompactSdp {
+  /** 'o' = offer, 'a' = answer */
+  t: 'o' | 'a';
+  /** ice-ufrag */
+  u: string;
+  /** ice-pwd */
+  p: string;
+  /** SHA-256 DTLS fingerprint */
+  f: string;
+  /** setup attribute ('actpass' | 'active' | 'passive') */
+  s: string;
+  /** media id */
+  m?: string;
+  /** SCTP port */
+  sp?: number;
+  /** SCTP max-message-size */
+  mm?: number;
+  /** UDP host / mDNS candidates (without leading 'a=candidate:') */
+  c: string[];
+}
+
+function candidateScore(addr: string): number {
+  const lower = addr.toLowerCase();
+  // Prefer private IPv4 LAN addresses first (most reliable on hotspots & home Wi-Fi)
+  if (/^(192\.168\.|10\.|172\.(1[6-9]|2\d|3[0-1])\.)/.test(lower)) return 0;
+  // Next prefer mDNS .local hostnames (modern Chrome/Safari privacy obfuscation)
+  if (lower.endsWith('.local')) return 1;
+  // Skip loopback
+  if (lower === '127.0.0.1' || lower === '::1') return 99;
+  // Other non-link-local IPv4
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(lower)) return 2;
+  // Global IPv6
+  if (!lower.startsWith('fe80:')) return 3;
+  // Link-local IPv6 last
+  return 4;
+}
+
+function isValidHostUdpCandidate(body: string): { valid: boolean; addr: string } {
+  if (!body || body.length > 256 || HAS_CTRL_RE.test(body)) {
+    return { valid: false, addr: '' };
+  }
+  const parts = body.trim().split(/\s+/);
+  // RFC 8839: foundation component transport priority connection-address port typ cand-type
+  if (parts.length < 8) return { valid: false, addr: '' };
+  const component = parts[1];
+  const transport = parts[2]?.toLowerCase();
+  const addr = parts[4] ?? '';
+  const port = Number(parts[5]);
+  const typKeyword = parts[6]?.toLowerCase();
+  const typValue = parts[7]?.toLowerCase();
+
+  if (component !== '1' || transport !== 'udp' || typKeyword !== 'typ' || typValue !== 'host') {
+    return { valid: false, addr: '' };
+  }
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    return { valid: false, addr: '' };
+  }
+  if (!addr || !/^[a-zA-Z0-9.:%-]+$/.test(addr)) {
+    return { valid: false, addr: '' };
+  }
+  return { valid: true, addr };
+}
+
+function randomSessionId(): string {
+  const bytes = new Uint8Array(6);
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  let val = 0n;
+  for (const b of bytes) val = (val << 8n) | BigInt(b);
+  return val.toString();
+}
+
+export function compressSdp(desc: RTCSessionDescriptionInit): string {
+  const sdp = desc.sdp ?? '';
+  const type = desc.type === 'answer' ? 'a' : 'o';
+
+  const ufrag = sdp.match(/^a=ice-ufrag:([^\r\n]+)$/m)?.[1]?.trim() ?? '';
+  const pwd = sdp.match(/^a=ice-pwd:([^\r\n]+)$/m)?.[1]?.trim() ?? '';
+  const fp = sdp.match(/^a=fingerprint:sha-256 ([^\r\n]+)$/m)?.[1]?.trim() ?? '';
+  const setup = sdp.match(/^a=setup:([^\r\n]+)$/m)?.[1]?.trim() ?? (type === 'o' ? 'actpass' : 'active');
+  const mid = sdp.match(/^a=mid:([^\r\n]+)$/m)?.[1]?.trim();
+  const sctpPortRaw = sdp.match(/^a=sctp-port:(\d+)$/m)?.[1];
+  const maxMsgRaw = sdp.match(/^a=max-message-size:(\d+)$/m)?.[1];
+
+  if (!ufrag || !pwd || !fp || !ICE_CHAR_RE.test(ufrag) || !ICE_CHAR_RE.test(pwd) || !SHA256_FP_RE.test(fp)) {
+    throw new Error('Incomplete or invalid WebRTC SDP (missing ICE or SHA-256 fingerprint).');
+  }
+  if (!SETUP_VALUES.has(setup)) {
+    throw new Error(`Unsupported WebRTC DTLS setup role: ${setup}`);
+  }
+
+  const seen = new Set<string>();
+  const scored: Array<{ stripped: string; score: number }> = [];
+  for (const line of sdp.split(/\r?\n/)) {
+    if (!line.startsWith('a=candidate:')) continue;
+    const body = line.slice('a=candidate:'.length).trim();
+    const check = isValidHostUdpCandidate(body);
+    if (!check.valid) continue;
+    const score = candidateScore(check.addr);
+    if (score >= 99) continue; // skip loopback
+    const stripped = body.replace(/\s+(generation|ufrag|network-id|network-cost)\s+\S+/g, '');
+    if (!seen.has(stripped)) {
+      seen.add(stripped);
+      scored.push({ stripped, score });
+    }
+  }
+
+  scored.sort((a, b) => a.score - b.score);
+  const cands = scored.slice(0, MAX_CANDIDATES).map((x) => x.stripped);
+
+  if (cands.length === 0) {
+    throw new Error(
+      'No local Wi-Fi UDP candidates found. Ensure Local Network permission is granted, or use QR-RPC backup mode.',
+    );
+  }
+
+  const compact: CompactSdp = {
+    t: type,
+    u: ufrag,
+    p: pwd,
+    f: fp,
+    s: setup,
+    c: cands,
+  };
+  if (mid && mid !== '0' && MID_RE.test(mid)) compact.m = mid;
+  if (sctpPortRaw) {
+    const sp = Number(sctpPortRaw);
+    if (Number.isInteger(sp) && sp > 0 && sp <= 65535 && sp !== 5000) compact.sp = sp;
+  }
+  if (maxMsgRaw) {
+    const mm = Number(maxMsgRaw);
+    if (Number.isInteger(mm) && mm >= 16384 && mm !== 262144) compact.mm = mm;
+  }
+
+  const bytes = utf8Encoder.encode(JSON.stringify(compact));
+  return `${SDP_QR_PREFIX}${bytesToBase64Url(bytes)}`;
+}
+
+export function decompressSdp(encoded: string): RTCSessionDescriptionInit {
+  if (typeof encoded !== 'string') {
+    throw new Error('Not a WebRTC pairing QR code.');
+  }
+  const trimmed = encoded.trim();
+  if (!trimmed.startsWith(SDP_QR_PREFIX)) {
+    throw new Error('Not a WebRTC pairing QR code (expected W1: prefix).');
+  }
+  if (trimmed.length > MAX_SDP_QR_LENGTH) {
+    throw new Error('Pairing QR code exceeds maximum size.');
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(utf8Decoder.decode(base64UrlToBytes(trimmed.slice(SDP_QR_PREFIX.length))));
+  } catch {
+    throw new Error('Corrupt pairing QR payload.');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('Invalid pairing QR structure.');
+  }
+
+  const compact = parsed as Record<string, unknown>;
+  const t = compact['t'];
+  const u = compact['u'];
+  const p = compact['p'];
+  const f = compact['f'];
+  const s = compact['s'];
+  const m = compact['m'];
+  const sp = compact['sp'];
+  const mm = compact['mm'];
+  const c = compact['c'];
+
+  if (t !== 'o' && t !== 'a') {
+    throw new Error('Invalid SDP type in pairing QR.');
+  }
+  if (typeof u !== 'string' || !ICE_CHAR_RE.test(u)) {
+    throw new Error('Invalid ICE ufrag in pairing QR.');
+  }
+  if (typeof p !== 'string' || !ICE_CHAR_RE.test(p)) {
+    throw new Error('Invalid ICE pwd in pairing QR.');
+  }
+  if (typeof f !== 'string' || !SHA256_FP_RE.test(f)) {
+    throw new Error('Invalid DTLS fingerprint in pairing QR.');
+  }
+  if (typeof s !== 'string' || !SETUP_VALUES.has(s)) {
+    throw new Error('Invalid DTLS setup role in pairing QR.');
+  }
+  const mid = m === undefined ? '0' : m;
+  if (typeof mid !== 'string' || !MID_RE.test(mid)) {
+    throw new Error('Invalid media id in pairing QR.');
+  }
+  const sctpPort = sp === undefined ? 5000 : sp;
+  if (typeof sctpPort !== 'number' || !Number.isInteger(sctpPort) || sctpPort < 1 || sctpPort > 65535) {
+    throw new Error('Invalid SCTP port in pairing QR.');
+  }
+  const maxMsgSize = mm === undefined ? 262144 : mm;
+  if (typeof maxMsgSize !== 'number' || !Number.isInteger(maxMsgSize) || maxMsgSize < 16384 || maxMsgSize > 16777216) {
+    throw new Error('Invalid SCTP max-message-size in pairing QR.');
+  }
+  if (!Array.isArray(c) || c.length === 0 || c.length > 8) {
+    throw new Error('Invalid ICE candidates list in pairing QR.');
+  }
+  for (const cand of c) {
+    if (typeof cand !== 'string' || !isValidHostUdpCandidate(cand).valid) {
+      throw new Error('Malformed ICE candidate in pairing QR.');
+    }
+  }
+
+  const lines = [
+    'v=0',
+    `o=- ${randomSessionId()} 2 IN IP4 127.0.0.1`,
+    's=-',
+    't=0 0',
+    `a=group:BUNDLE ${mid}`,
+    'a=msid-semantic: WMS',
+    'm=application 9 UDP/DTLS/SCTP webrtc-datachannel',
+    'c=IN IP4 0.0.0.0',
+    `a=ice-ufrag:${u}`,
+    `a=ice-pwd:${p}`,
+    `a=fingerprint:sha-256 ${f}`,
+    `a=setup:${s}`,
+    `a=mid:${mid}`,
+    `a=sctp-port:${sctpPort}`,
+    `a=max-message-size:${maxMsgSize}`,
+    ...(c as string[]).map((cand) => `a=candidate:${cand}`),
+    'a=end-of-candidates',
+  ];
+
+  return {
+    type: t === 'a' ? 'answer' : 'offer',
+    sdp: lines.join('\r\n') + '\r\n',
+  };
+}

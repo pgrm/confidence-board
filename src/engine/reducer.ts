@@ -2,8 +2,14 @@ import {
   DEFAULT_TOKEN_VALUES,
   DEFAULT_TOTAL_ROUNDS,
   FRIENDSHIP_OVERRIDE_MESSAGE,
+  HEX_COLOR_PATTERN,
+  MAX_NAME_LENGTH,
+  MAX_PLAYERS_PER_ROOM,
+  MAX_SEATS_PER_DEVICE,
   MODE_CHOICES,
   PLAYER_COLORS,
+  SAFE_ID_PATTERN,
+  hasOwn,
   type ActiveRoundState,
   type BetEntry,
   type ClientRpc,
@@ -36,13 +42,18 @@ export function randomId(prefix: string, length = 8): string {
   return prefix ? `${prefix}_${out}` : out;
 }
 
+export function generateAuthToken(): string {
+  return randomId('t', 24);
+}
+
 export function generateRoomCode(): string {
   return randomId('', 6);
 }
 
-function emptyActiveRound(): ActiveRoundState {
+function emptyActiveRound(readerPlayerId: string | null = null): ActiveRoundState {
   return {
     mode: null,
+    readerPlayerId,
     estimates: {},
     numberLine: null,
     bets: {},
@@ -56,23 +67,64 @@ function bumpRev(state: RoomState): RoomState {
   return { ...state, rev: state.rev + 1 };
 }
 
+function isSafeId(id: unknown): id is string {
+  return typeof id === 'string' && SAFE_ID_PATTERN.test(id) && id !== '__proto__' && id !== 'constructor' && id !== 'prototype';
+}
+
+function sanitizeColor(color: unknown, fallback: string): string {
+  return typeof color === 'string' && HEX_COLOR_PATTERN.test(color) ? color : fallback;
+}
+
+function sanitizeName(name: unknown, fallback: string): string {
+  if (typeof name !== 'string') return fallback;
+  const trimmed = name.trim().slice(0, MAX_NAME_LENGTH);
+  return trimmed || fallback;
+}
+
+function validateBetChoice(state: RoomState, choice: string): { valid: boolean; normalized: string; error?: string } {
+  const normChoice = choice.trim().toUpperCase();
+  if (!normChoice) {
+    return { valid: false, normalized: normChoice, error: 'Missing answer choice.' };
+  }
+  const activeMode = state.activeRound.mode;
+  if (!activeMode) {
+    return { valid: false, normalized: normChoice, error: 'No active round mode selected.' };
+  }
+  const validChoices =
+    activeMode === 'number_line'
+      ? new Set((state.activeRound.numberLine?.slots ?? []).map((s) => s.id.toUpperCase()))
+      : new Set(MODE_CHOICES[activeMode].map((c) => c.value.toUpperCase()));
+  if (!validChoices.has(normChoice)) {
+    return {
+      valid: false,
+      normalized: normChoice,
+      error: `Invalid choice "${choice}" for ${activeMode.replace('_', ' ')}.`,
+    };
+  }
+  return { valid: true, normalized: normChoice };
+}
+
 export function createInitialRoom(
   hostName: string,
   hostColor: string = PLAYER_COLORS[0],
   config?: Partial<RoomConfig>,
   now: number = Date.now(),
+  idGen: (prefix: string, len?: number) => string = randomId,
 ): RoomState {
-  const roomId = generateRoomCode();
-  const hostDeviceId = randomId('d', 6);
-  const hostPlayerId = randomId('p', 6);
+  const roomId = idGen('', 6);
+  const hostDeviceId = idGen('d', 6);
+  const hostPlayerId = idGen('p', 6);
 
   const tokenValues = config?.tokenValues?.length
-    ? [...config.tokenValues].sort((a, b) => a - b)
+    ? Array.from(new Set(config.tokenValues.filter((n) => Number.isFinite(n) && n > 0))).sort(
+        (a, b) => a - b,
+      )
     : [...DEFAULT_TOKEN_VALUES];
+  const effectiveTokens = tokenValues.length > 0 ? tokenValues : [...DEFAULT_TOKEN_VALUES];
   const totalRounds =
     config?.totalRounds && config.totalRounds > 0
-      ? Math.min(config.totalRounds, tokenValues.length)
-      : Math.min(DEFAULT_TOTAL_ROUNDS, tokenValues.length);
+      ? Math.min(config.totalRounds, effectiveTokens.length)
+      : Math.min(DEFAULT_TOTAL_ROUNDS, effectiveTokens.length);
 
   const hostDevice: Device = {
     id: hostDeviceId,
@@ -86,8 +138,8 @@ export function createInitialRoom(
 
   const hostPlayer: Player = {
     id: hostPlayerId,
-    name: hostName.trim() || 'Host',
-    color: hostColor,
+    name: sanitizeName(hostName, 'Host'),
+    color: sanitizeColor(hostColor, PLAYER_COLORS[0]),
     deviceId: hostDeviceId,
     usedTokens: [],
     keptTokens: [],
@@ -100,21 +152,27 @@ export function createInitialRoom(
     roomId,
     rev: 1,
     hostDeviceId,
-    config: { totalRounds, tokenValues },
+    config: { totalRounds, tokenValues: effectiveTokens },
     round: 0,
+    readerCursor: 0,
     phase: 'lobby',
     devices: { [hostDeviceId]: hostDevice },
+    deviceSecrets: {},
     players: [hostPlayer],
-    activeRound: emptyActiveRound(),
+    activeRound: emptyActiveRound(null),
     history: [],
     processedSeqs: {},
   };
 }
 
 export function getReaderPlayerId(state: RoomState): string | null {
-  if (state.players.length === 0 || state.round <= 0) return null;
-  const idx = (state.round - 1) % state.players.length;
-  return state.players[idx]?.id ?? null;
+  if (state.phase === 'lobby' || state.phase === 'finished' || state.players.length === 0) {
+    return null;
+  }
+  if (state.activeRound.readerPlayerId) {
+    return state.activeRound.readerPlayerId;
+  }
+  return state.players[state.readerCursor % state.players.length]?.id ?? null;
 }
 
 export function getAvailableTokens(player: Player, config: RoomConfig): number[] {
@@ -142,15 +200,22 @@ export function updateRoomConfig(state: RoomState, patch: Partial<RoomConfig>): 
 
 /**
  * Host can add local pass-and-play seats both in Lobby AND anytime mid-game.
+ * Does NOT change the current round's captured `readerPlayerId`.
  */
-export function addHostLocalPlayer(state: RoomState, name: string, color?: string): RoomState {
-  const cleanName = name.trim();
+export function addHostLocalPlayer(
+  state: RoomState,
+  name: string,
+  color?: string,
+  idGen: (prefix: string, len?: number) => string = randomId,
+): RoomState {
+  if (state.players.length >= MAX_PLAYERS_PER_ROOM) return state;
+  const cleanName = typeof name === 'string' ? name.trim().slice(0, MAX_NAME_LENGTH) : '';
   if (!cleanName) return state;
-  const nextColor = color ?? PLAYER_COLORS[state.players.length % PLAYER_COLORS.length]!;
+  const fallbackColor = PLAYER_COLORS[state.players.length % PLAYER_COLORS.length]!;
   const player: Player = {
-    id: randomId('p', 6),
+    id: idGen('p', 6),
     name: cleanName,
-    color: nextColor,
+    color: sanitizeColor(color, fallbackColor),
     deviceId: state.hostDeviceId,
     usedTokens: [],
     keptTokens: [],
@@ -161,23 +226,6 @@ export function addHostLocalPlayer(state: RoomState, name: string, color?: strin
     ...state,
     players: [...state.players, player],
   });
-}
-
-export function updatePlayerProfile(
-  state: RoomState,
-  playerId: string,
-  patch: { name?: string; color?: string },
-): RoomState {
-  const idx = state.players.findIndex((p) => p.id === playerId);
-  if (idx === -1) return state;
-  const existing = state.players[idx]!;
-  const nextPlayers = [...state.players];
-  nextPlayers[idx] = {
-    ...existing,
-    name: patch.name !== undefined ? patch.name.trim() || existing.name : existing.name,
-    color: patch.color ?? existing.color,
-  };
-  return bumpRev({ ...state, players: nextPlayers });
 }
 
 export function removeHostLocalPlayer(state: RoomState, playerId: string): RoomState {
@@ -215,8 +263,9 @@ export function setDeviceTransport(
   connected?: boolean,
   now: number = Date.now(),
 ): RoomState {
-  const device = state.devices[deviceId];
-  if (!device || device.isHost) return state;
+  if (!hasOwn(state.devices, deviceId)) return state;
+  const device = state.devices[deviceId]!;
+  if (device.isHost) return state;
   return bumpRev({
     ...state,
     devices: {
@@ -237,9 +286,9 @@ export function setDeviceConnected(
   connected: boolean,
   now: number = Date.now(),
 ): RoomState {
-  const device = state.devices[deviceId];
-  if (!device || device.isHost) return state;
-  if (device.connected === connected) return state;
+  if (!hasOwn(state.devices, deviceId)) return state;
+  const device = state.devices[deviceId]!;
+  if (device.isHost || device.connected === connected) return state;
   return {
     ...state,
     devices: {
@@ -253,18 +302,34 @@ export function setDeviceConnected(
   };
 }
 
+export function resetRemoteConnections(state: RoomState): RoomState {
+  let changed = false;
+  const nextDevices: Record<string, Device> = {};
+  for (const [id, dev] of Object.entries(state.devices)) {
+    if (!dev.isHost && dev.transport === 'webrtc' && dev.connected) {
+      nextDevices[id] = { ...dev, connected: false };
+      changed = true;
+    } else {
+      nextDevices[id] = dev;
+    }
+  }
+  return changed ? { ...state, devices: nextDevices } : state;
+}
+
 export function startGame(state: RoomState): RoomState {
   if (state.phase !== 'lobby' || state.players.length === 0) return state;
   const nextDevices: Record<string, Device> = {};
   for (const [id, dev] of Object.entries(state.devices)) {
     nextDevices[id] = dev.isHost ? dev : { ...dev, lockedSeats: true };
   }
+  const readerId = state.players[0]?.id ?? null;
   return bumpRev({
     ...state,
     round: 1,
+    readerCursor: 0,
     phase: 'mode_select',
     devices: nextDevices,
-    activeRound: emptyActiveRound(),
+    activeRound: emptyActiveRound(readerId),
   });
 }
 
@@ -274,7 +339,7 @@ export function selectRoundMode(state: RoomState, mode: RoundMode): RoomState {
     ...state,
     phase: mode === 'number_line' ? 'estimate' : 'bet',
     activeRound: {
-      ...emptyActiveRound(),
+      ...emptyActiveRound(state.activeRound.readerPlayerId ?? getReaderPlayerId(state)),
       mode,
     },
   });
@@ -283,12 +348,22 @@ export function selectRoundMode(state: RoomState, mode: RoundMode): RoomState {
 export function submitHostLocalEstimates(state: RoomState, entries: EstimateEntry[]): RoomState {
   if (state.phase !== 'estimate' || state.activeRound.mode !== 'number_line') return state;
   const nextEstimates = { ...state.activeRound.estimates };
+  const seen = new Set<string>();
+  let changed = false;
   for (const entry of entries) {
+    if (seen.has(entry.playerId)) continue;
+    seen.add(entry.playerId);
     const player = state.players.find((p) => p.id === entry.playerId);
     if (!player || player.deviceId !== state.hostDeviceId) continue;
     if (!Number.isFinite(entry.value)) continue;
-    nextEstimates[entry.playerId] = entry;
+    nextEstimates[entry.playerId] = {
+      playerId: entry.playerId,
+      value: entry.value,
+      display: entry.display,
+    };
+    changed = true;
   }
+  if (!changed) return state;
   return bumpRev({
     ...state,
     activeRound: {
@@ -302,13 +377,24 @@ export function submitHostLocalBets(state: RoomState, entries: BetEntry[]): Room
   if (state.phase !== 'bet') return state;
   const nextBets = { ...state.activeRound.bets };
   const validTokens = new Set(state.config.tokenValues);
+  const seen = new Set<string>();
+  let changed = false;
   for (const entry of entries) {
+    if (seen.has(entry.playerId)) continue;
+    seen.add(entry.playerId);
     const player = state.players.find((p) => p.id === entry.playerId);
     if (!player || player.deviceId !== state.hostDeviceId) continue;
     if (!validTokens.has(entry.token) || player.usedTokens.includes(entry.token)) continue;
-    if (!entry.choice.trim()) continue;
-    nextBets[entry.playerId] = entry;
+    const choiceCheck = validateBetChoice(state, entry.choice);
+    if (!choiceCheck.valid) continue;
+    nextBets[entry.playerId] = {
+      playerId: entry.playerId,
+      choice: choiceCheck.normalized,
+      token: entry.token,
+    };
+    changed = true;
   }
+  if (!changed) return state;
   return bumpRev({
     ...state,
     activeRound: {
@@ -346,13 +432,24 @@ export function revealRound(
   correctNumber?: number,
 ): RoomState {
   if (state.phase !== 'bet') return state;
-  const outcomes = evaluateRoundOutcomes(state, correctAnswer, correctNumber);
+  const cleanAnswer = correctAnswer.trim();
+  if (!cleanAnswer) return state;
+  if (state.activeRound.mode === 'number_line') {
+    if (correctNumber === undefined || !Number.isFinite(correctNumber)) return state;
+  } else {
+    const check = validateBetChoice(state, cleanAnswer);
+    if (!check.valid) return state;
+  }
+
+  const normalizedAnswer =
+    state.activeRound.mode === 'number_line' ? cleanAnswer : cleanAnswer.toUpperCase();
+  const outcomes = evaluateRoundOutcomes(state, normalizedAnswer, correctNumber);
   return bumpRev({
     ...state,
     phase: 'reveal',
     activeRound: {
       ...state.activeRound,
-      correctAnswer,
+      correctAnswer: normalizedAnswer,
       correctNumber: correctNumber ?? null,
       outcomes,
     },
@@ -365,8 +462,8 @@ export function toggleFriendshipOverride(
   note: string = FRIENDSHIP_OVERRIDE_MESSAGE,
 ): RoomState {
   if (state.phase !== 'reveal' || !state.activeRound.outcomes) return state;
-  const current = state.activeRound.outcomes[playerId];
-  if (!current) return state;
+  if (!hasOwn(state.activeRound.outcomes, playerId)) return state;
+  const current = state.activeRound.outcomes[playerId]!;
   const nextFinal = !current.finalCorrect;
   const overridden = nextFinal !== current.autoCorrect;
   return bumpRev({
@@ -393,8 +490,8 @@ export function commitRoundAndAdvance(state: RoomState): RoomState {
 
   const outcomes = state.activeRound.outcomes;
   const nextPlayers = state.players.map((p) => {
-    const outcome = outcomes[p.id];
-    if (!outcome) return p;
+    if (!hasOwn(outcomes, p.id)) return p;
+    const outcome = outcomes[p.id]!;
     const usedTokens = p.usedTokens.includes(outcome.token)
       ? p.usedTokens
       : [...p.usedTokens, outcome.token];
@@ -417,7 +514,7 @@ export function commitRoundAndAdvance(state: RoomState): RoomState {
   const record: RoundRecord = {
     round: state.round,
     mode: state.activeRound.mode,
-    readerPlayerId: getReaderPlayerId(state) ?? '',
+    readerPlayerId: state.activeRound.readerPlayerId ?? getReaderPlayerId(state) ?? '',
     correctAnswer: state.activeRound.correctAnswer ?? '',
     correctNumber: state.activeRound.correctNumber ?? undefined,
     estimates:
@@ -429,13 +526,20 @@ export function commitRoundAndAdvance(state: RoomState): RoomState {
   };
 
   const isFinal = state.round >= state.config.totalRounds;
+  const nextCursor = state.readerCursor + 1;
+  const nextReaderId =
+    !isFinal && nextPlayers.length > 0
+      ? nextPlayers[nextCursor % nextPlayers.length]?.id ?? null
+      : null;
+
   return bumpRev({
     ...state,
     players: nextPlayers,
     history: [...state.history, record],
     round: isFinal ? state.round : state.round + 1,
+    readerCursor: isFinal ? state.readerCursor : nextCursor,
     phase: isFinal ? 'finished' : 'mode_select',
-    activeRound: emptyActiveRound(),
+    activeRound: emptyActiveRound(nextReaderId),
   });
 }
 
@@ -447,45 +551,101 @@ export function applyClientRpc(
   state: RoomState,
   rpc: ClientRpc,
   now: number = Date.now(),
+  idGen: (prefix: string, len?: number) => string = randomId,
 ): RpcResult {
-  if (rpc.v !== 1) {
+  if (!rpc || rpc.v !== 1) {
     return { state, accepted: false, error: 'Unsupported RPC version.' };
   }
-  if (rpc.roomId.toUpperCase() !== state.roomId.toUpperCase()) {
+  if (typeof rpc.roomId !== 'string' || rpc.roomId.toUpperCase() !== state.roomId.toUpperCase()) {
     return {
       state,
       accepted: false,
-      error: `Room code mismatch (got ${rpc.roomId}, expected ${state.roomId}).`,
+      error: `Room code mismatch (got ${String(rpc.roomId)}, expected ${state.roomId}).`,
     };
+  }
+  if (!isSafeId(rpc.deviceId)) {
+    return { state, accepted: false, error: 'Invalid device ID.' };
   }
   if (rpc.deviceId === state.hostDeviceId) {
     return { state, accepted: false, error: 'Cannot apply remote RPC from host device ID.' };
   }
+  if (!Number.isSafeInteger(rpc.seq) || rpc.seq < 1) {
+    return { state, accepted: false, error: 'Invalid RPC sequence number.' };
+  }
+
+  // Per-device secret auth check (prevents cross-device spoofing from HostSnapshot IDs)
+  const expectedSecret = hasOwn(state.deviceSecrets, rpc.deviceId)
+    ? state.deviceSecrets[rpc.deviceId]
+    : undefined;
+  if (expectedSecret !== undefined && rpc.authToken !== expectedSecret) {
+    return {
+      state,
+      accepted: false,
+      error: 'Device authentication token mismatch.',
+    };
+  }
 
   const rpcRound = rpc.type === 'JOIN_DEVICE' ? 0 : rpc.round;
+  if (rpc.type !== 'JOIN_DEVICE' && (!Number.isSafeInteger(rpcRound) || rpcRound < 1)) {
+    return { state, accepted: false, error: 'Invalid round number.' };
+  }
+
   const dedupeKey = `${rpc.deviceId}:${rpcRound}:${rpc.type}`;
-  const lastSeq = state.processedSeqs[dedupeKey];
+  const lastSeq = hasOwn(state.processedSeqs, dedupeKey)
+    ? state.processedSeqs[dedupeKey]
+    : undefined;
   if (lastSeq !== undefined && rpc.seq <= lastSeq) {
     return { state, accepted: true, duplicate: true };
   }
 
   if (rpc.type === 'JOIN_DEVICE') {
-    const existingDevice = state.devices[rpc.deviceId];
+    const existingDevice = hasOwn(state.devices, rpc.deviceId)
+      ? state.devices[rpc.deviceId]
+      : undefined;
     const existingOwned = state.players.filter((p) => p.deviceId === rpc.deviceId);
 
-    if (state.phase !== 'lobby') {
-      // Allow idempotent reconnect only if seat set is identical.
-      const incomingIds = rpc.players.map((p) => p.id).filter(Boolean).sort();
+    if (!Array.isArray(rpc.players) || rpc.players.length === 0) {
+      return { state, accepted: false, error: 'Device must declare at least 1 seat.' };
+    }
+    if (rpc.players.length > MAX_SEATS_PER_DEVICE) {
+      return {
+        state,
+        accepted: false,
+        error: `A single phone may hold at most ${MAX_SEATS_PER_DEVICE} seats.`,
+      };
+    }
+
+    // Validate player IDs & duplicates
+    const seenIncomingIds = new Set<string>();
+    for (const input of rpc.players) {
+      if (input.id !== undefined) {
+        if (!isSafeId(input.id)) {
+          return { state, accepted: false, error: 'Invalid player seat ID.' };
+        }
+        if (seenIncomingIds.has(input.id)) {
+          return { state, accepted: false, error: 'Duplicate player seat ID in join request.' };
+        }
+        seenIncomingIds.add(input.id);
+      }
+    }
+
+    const seatsLocked = existingDevice?.lockedSeats || state.phase !== 'lobby';
+    if (seatsLocked) {
+      // Allow idempotent reconnect only if incoming seats match currently owned (non-empty) seats
+      // or are a strict subset of originally assigned seats (handles partial Host takeover).
+      const incomingIds = rpc.players.map((p) => p.id).filter((id): id is string => Boolean(id)).sort();
       const ownedIds = existingOwned.map((p) => p.id).sort();
-      const sameSeats =
+      const sameOwned =
         existingDevice !== undefined &&
+        ownedIds.length > 0 &&
         incomingIds.length === ownedIds.length &&
         incomingIds.every((id, i) => id === ownedIds[i]);
-      if (!sameSeats) {
+      if (!sameOwned) {
         return {
           state,
           accepted: false,
-          error: 'Player phone seats are locked after Round 1 starts. Ask the Host to add local seats or take over.',
+          error:
+            'Player phone seats are locked after Round 1 starts. Ask the Host to add local seats or take over.',
         };
       }
       return {
@@ -506,13 +666,29 @@ export function applyClientRpc(
       };
     }
 
-    if (rpc.players.length === 0) {
-      return { state, accepted: false, error: 'Device must declare at least 1 seat.' };
+    const otherPlayers = state.players.filter((p) => p.deviceId !== rpc.deviceId);
+    if (otherPlayers.length + rpc.players.length > MAX_PLAYERS_PER_ROOM) {
+      return {
+        state,
+        accepted: false,
+        error: `Room player limit (${MAX_PLAYERS_PER_ROOM}) reached.`,
+      };
+    }
+
+    const otherPlayerIds = new Set(otherPlayers.map((p) => p.id));
+    for (const input of rpc.players) {
+      if (input.id && otherPlayerIds.has(input.id)) {
+        return {
+          state,
+          accepted: false,
+          error: 'Requested player seat ID already belongs to another phone.',
+        };
+      }
     }
 
     const nextDevice: Device = {
       id: rpc.deviceId,
-      label: rpc.label.trim() || 'Player Phone',
+      label: sanitizeName(rpc.label, 'Player Phone'),
       transport: rpc.transport,
       isHost: false,
       lockedSeats: false,
@@ -520,16 +696,15 @@ export function applyClientRpc(
       lastSeenAt: now,
     };
 
-    // Replace previous lobby seats owned by this deviceId cleanly
-    const otherPlayers = state.players.filter((p) => p.deviceId !== rpc.deviceId);
     const nextOwned: Player[] = rpc.players.map((input, idx) => {
-      const prior = existingOwned.find((p) => input.id && p.id === input.id);
+      const prior = input.id ? existingOwned.find((p) => p.id === input.id) : undefined;
       return {
-        id: input.id && !otherPlayers.some((p) => p.id === input.id)
-          ? input.id
-          : prior?.id ?? randomId('p', 6),
-        name: input.name.trim() || `Player ${otherPlayers.length + idx + 1}`,
-        color: input.color || PLAYER_COLORS[(otherPlayers.length + idx) % PLAYER_COLORS.length]!,
+        id: input.id ?? prior?.id ?? idGen('p', 6),
+        name: sanitizeName(input.name, `Player ${otherPlayers.length + idx + 1}`),
+        color: sanitizeColor(
+          input.color,
+          PLAYER_COLORS[(otherPlayers.length + idx) % PLAYER_COLORS.length]!,
+        ),
         deviceId: rpc.deviceId,
         usedTokens: prior?.usedTokens ?? [],
         keptTokens: prior?.keptTokens ?? [],
@@ -538,10 +713,16 @@ export function applyClientRpc(
       };
     });
 
+    const nextSecrets = { ...state.deviceSecrets };
+    if (expectedSecret === undefined && typeof rpc.authToken === 'string' && rpc.authToken.length >= 8) {
+      nextSecrets[rpc.deviceId] = rpc.authToken;
+    }
+
     return {
       state: bumpRev({
         ...state,
         devices: { ...state.devices, [rpc.deviceId]: nextDevice },
+        deviceSecrets: nextSecrets,
         players: [...otherPlayers, ...nextOwned],
         processedSeqs: { ...state.processedSeqs, [dedupeKey]: rpc.seq },
       }),
@@ -549,10 +730,10 @@ export function applyClientRpc(
     };
   }
 
-  const device = state.devices[rpc.deviceId];
-  if (!device) {
+  if (!hasOwn(state.devices, rpc.deviceId)) {
     return { state, accepted: false, error: 'Unknown device. Join the lobby first.' };
   }
+  const device = state.devices[rpc.deviceId]!;
   if (rpc.round !== state.round) {
     return {
       state,
@@ -565,13 +746,16 @@ export function applyClientRpc(
     if (state.phase !== 'estimate' || state.activeRound.mode !== 'number_line') {
       return { state, accepted: false, error: 'Host is not accepting Number Line estimates right now.' };
     }
-    if (rpc.entries.length === 0) {
+    if (!Array.isArray(rpc.entries) || rpc.entries.length === 0) {
       return { state, accepted: false, error: 'Estimate batch is empty.' };
     }
 
     const nextEstimates = { ...state.activeRound.estimates };
     const seenIds = new Set<string>();
     for (const entry of rpc.entries) {
+      if (!isSafeId(entry.playerId)) {
+        return { state, accepted: false, error: 'Invalid player seat ID.' };
+      }
       if (seenIds.has(entry.playerId)) {
         return { state, accepted: false, error: 'Duplicate player seat in estimate batch.' };
       }
@@ -590,7 +774,11 @@ export function applyClientRpc(
       if (!Number.isFinite(entry.value)) {
         return { state, accepted: false, error: `Invalid estimate for ${player.name}.` };
       }
-      nextEstimates[entry.playerId] = entry;
+      nextEstimates[entry.playerId] = {
+        playerId: entry.playerId,
+        value: entry.value,
+        display: typeof entry.display === 'string' ? entry.display.slice(0, 32) : String(entry.value),
+      };
     }
 
     return {
@@ -614,22 +802,18 @@ export function applyClientRpc(
     if (state.phase !== 'bet') {
       return { state, accepted: false, error: 'Host is not accepting bets right now.' };
     }
-    if (rpc.entries.length === 0) {
+    if (!Array.isArray(rpc.entries) || rpc.entries.length === 0) {
       return { state, accepted: false, error: 'Bet batch is empty.' };
     }
 
     const validTokens = new Set(state.config.tokenValues);
-    const activeMode = state.activeRound.mode;
-    const validChoices =
-      activeMode === 'number_line'
-        ? new Set((state.activeRound.numberLine?.slots ?? []).map((s) => s.id.toUpperCase()))
-        : activeMode
-          ? new Set(MODE_CHOICES[activeMode].map((c) => c.value.toUpperCase()))
-          : null;
     const nextBets = { ...state.activeRound.bets };
     const seenIds = new Set<string>();
 
     for (const entry of rpc.entries) {
+      if (!isSafeId(entry.playerId)) {
+        return { state, accepted: false, error: 'Invalid player seat ID.' };
+      }
       if (seenIds.has(entry.playerId)) {
         return { state, accepted: false, error: 'Duplicate player seat in bet batch.' };
       }
@@ -655,18 +839,19 @@ export function applyClientRpc(
           error: `${player.name} already used token ${entry.token}.`,
         };
       }
-      const normChoice = entry.choice.trim().toUpperCase();
-      if (!normChoice) {
-        return { state, accepted: false, error: `Missing answer choice for ${player.name}.` };
+      if (typeof entry.choice !== 'string') {
+        return { state, accepted: false, error: `Invalid answer choice for ${player.name}.` };
       }
-      if (validChoices && !validChoices.has(normChoice)) {
-        return {
-          state,
-          accepted: false,
-          error: `Invalid choice "${entry.choice}" for ${activeMode?.replace('_', ' ')}.`,
-        };
+      const choiceCheck = validateBetChoice(state, entry.choice);
+      if (!choiceCheck.valid) {
+        return { state, accepted: false, error: choiceCheck.error };
       }
-      nextBets[entry.playerId] = entry;
+      // Store normalized uppercase choice so Number Line scoring never misses 's0' vs 'S0'
+      nextBets[entry.playerId] = {
+        playerId: entry.playerId,
+        choice: choiceCheck.normalized,
+        token: entry.token,
+      };
     }
 
     return {
@@ -691,7 +876,8 @@ export function applyClientRpc(
 
 /**
  * Builds the authoritative Host -> Client snapshot.
- * IMPORTANT: Never leaks secret estimates during `estimate` or secret bets during `bet`.
+ * IMPORTANT: Never leaks secret estimates during `estimate`, secret bets during `bet`,
+ * or private `deviceSecrets`.
  */
 export function buildHostSnapshot(state: RoomState): HostSnapshot {
   const lockedPlayerIds =

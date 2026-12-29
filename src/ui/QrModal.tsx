@@ -23,7 +23,9 @@ export function QrDisplayModal({
 }: QrDisplayModalProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [copied, setCopied] = useState(false);
+  const [qrError, setQrError] = useState<string | null>(null);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -33,14 +35,29 @@ export function QrDisplayModal({
   }, [open]);
 
   useEffect(() => {
-    if (!open || !value || !canvasRef.current) return;
-    QRCode.toCanvas(canvasRef.current, value, {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!open || !canvasRef.current) return;
+    const canvas = canvasRef.current;
+    const ctx = canvas.getContext('2d');
+    ctx?.clearRect(0, 0, canvas.width, canvas.height);
+    if (!value) {
+      setQrError(null);
+      return;
+    }
+
+    setQrError(null);
+    QRCode.toCanvas(canvas, value, {
       errorCorrectionLevel: value.length > 320 ? 'L' : 'M',
       margin: 2,
       width: 320,
       color: { dark: '#000000', light: '#ffffff' },
     }).catch(() => {
-      // handled gracefully via copyable string below
+      setQrError('Payload is too large to render as a QR code. Copy the raw code below instead.');
     });
   }, [open, value]);
 
@@ -48,11 +65,18 @@ export function QrDisplayModal({
     try {
       await navigator.clipboard.writeText(value);
       setCopied(true);
-      setTimeout(() => setCopied(false), 1800);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopied(false), 1800);
     } catch {
-      // ignore clipboard errors on non-HTTPS previews
+      // ignore clipboard errors on restricted contexts
     }
   };
+
+  const encodingLabel = value.startsWith('W1:')
+    ? 'Compressed WebRTC pairing SDP (not encrypted)'
+    : value.startsWith('E1:')
+      ? 'Obfuscated anti-peek encoding (not cryptographic encryption)'
+      : 'QR payload';
 
   return (
     <dialog
@@ -72,15 +96,19 @@ export function QrDisplayModal({
         </div>
         {subtitle && <p className="muted">{subtitle}</p>}
 
-        <div className="qr-frame" aria-label="QR Code">
-          <canvas ref={canvasRef} />
-        </div>
+        {qrError ? (
+          <div className="alert alert-error">{qrError}</div>
+        ) : (
+          <div className="qr-frame" aria-label="QR Code">
+            <canvas ref={canvasRef} />
+          </div>
+        )}
 
         <p className="tiny" style={{ textAlign: 'center' }}>
-          Payload size: {value.length} chars · Salted anti-peek encoding
+          Payload size: {value.length} chars · {encodingLabel}
         </p>
 
-        <details>
+        <details open={Boolean(qrError)}>
           <summary>Copy / inspect raw code</summary>
           <div className="stack" style={{ marginTop: 8 }}>
             <textarea readOnly rows={3} value={value} />
@@ -109,13 +137,15 @@ interface QrScanModalProps {
   open: boolean;
   title: string;
   subtitle?: string;
-  onScan: (raw: string) => string | null | void | Promise<string | null | void>;
+  onScan: (raw: string) => string | null | Promise<string | null>;
   onClose: () => void;
 }
 
 interface BarcodeDetectorLike {
   detect(source: HTMLVideoElement): Promise<Array<{ rawValue: string }>>;
 }
+
+const REJECT_COOLDOWN_MS = 1800;
 
 export function QrScanModal({ open, title, subtitle, onScan, onClose }: QrScanModalProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
@@ -150,6 +180,20 @@ export function QrScanModal({ open, title, subtitle, onScan, onClose }: QrScanMo
     let stream: MediaStream | null = null;
     let rafId = 0;
     let lastScanAt = 0;
+    let lastRejectedRaw = '';
+    let lastRejectedAt = 0;
+
+    const stopStream = () => {
+      if (stream) {
+        stream.getTracks().forEach((t) => t.stop());
+        stream = null;
+      }
+      const video = videoRef.current;
+      if (video) {
+        video.pause();
+        video.srcObject = null;
+      }
+    };
 
     const startCamera = async () => {
       if (!navigator.mediaDevices?.getUserMedia) {
@@ -162,17 +206,22 @@ export function QrScanModal({ open, title, subtitle, onScan, onClose }: QrScanMo
           video: { facingMode: { ideal: 'environment' } },
           audio: false,
         });
-        if (!active) {
-          stream.getTracks().forEach((t) => t.stop());
+        if (!active || !videoRef.current) {
+          stopStream();
           return;
         }
         const video = videoRef.current;
-        if (!video) return;
         video.srcObject = stream;
         await video.play();
+        if (!active) {
+          stopStream();
+          return;
+        }
 
         const DetectorCtor = (
-          window as unknown as { BarcodeDetector?: new (opts: { formats: string[] }) => BarcodeDetectorLike }
+          window as unknown as {
+            BarcodeDetector?: new (opts: { formats: string[] }) => BarcodeDetectorLike;
+          }
         ).BarcodeDetector;
         const detector = DetectorCtor ? new DetectorCtor({ formats: ['qr_code'] }) : null;
 
@@ -212,30 +261,35 @@ export function QrScanModal({ open, title, subtitle, onScan, onClose }: QrScanMo
             }
 
             if (raw && active) {
-              busyRef.current = true;
-              try {
-                const err = await onScanRef.current(raw);
-                if (!active) return;
-                if (typeof err === 'string' && err.length > 0) {
-                  setScanFeedback(err);
-                } else {
-                  active = false;
-                  return;
+              const now = Date.now();
+              if (raw === lastRejectedRaw && now - lastRejectedAt < REJECT_COOLDOWN_MS) {
+                // Throttle repeated rejection of the same QR code
+              } else {
+                busyRef.current = true;
+                try {
+                  const err = await onScanRef.current(raw);
+                  if (!active) return;
+                  if (typeof err === 'string' && err.length > 0) {
+                    lastRejectedRaw = raw;
+                    lastRejectedAt = Date.now();
+                    setScanFeedback(err);
+                  } else {
+                    active = false;
+                    stopStream();
+                    return;
+                  }
+                } finally {
+                  busyRef.current = false;
                 }
-              } finally {
-                busyRef.current = false;
               }
             }
           }
-          rafId = requestAnimationFrame(tick);
+          if (active) rafId = requestAnimationFrame(tick);
         };
 
         rafId = requestAnimationFrame(tick);
       } catch {
-        if (stream) {
-          stream.getTracks().forEach((t) => t.stop());
-          stream = null;
-        }
+        stopStream();
         setCameraError('Could not access camera. Check permissions or use "Paste Code" below.');
       }
     };
@@ -245,7 +299,7 @@ export function QrScanModal({ open, title, subtitle, onScan, onClose }: QrScanMo
     return () => {
       active = false;
       cancelAnimationFrame(rafId);
-      if (stream) stream.getTracks().forEach((t) => t.stop());
+      stopStream();
     };
   }, [open]);
 

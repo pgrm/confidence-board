@@ -19,6 +19,11 @@ export type RemoteTransportKind = 'webrtc' | 'qr';
 
 export const DEFAULT_TOKEN_VALUES = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
 export const DEFAULT_TOTAL_ROUNDS = 10;
+export const MAX_SEATS_PER_DEVICE = 6;
+export const MAX_PLAYERS_PER_ROOM = 24;
+export const MAX_NAME_LENGTH = 32;
+export const SAFE_ID_PATTERN = /^[a-zA-Z0-9_-]{1,32}$/;
+export const HEX_COLOR_PATTERN = /^#[0-9a-fA-F]{6}$/;
 
 export const PLAYER_COLORS = [
   '#38bdf8', // sky
@@ -30,6 +35,23 @@ export const PLAYER_COLORS = [
   '#2dd4bf', // teal
   '#e879f9', // fuchsia
 ] as const;
+
+export const VALID_ROUND_MODES: readonly RoundMode[] = [
+  'true_false',
+  'more_or_less',
+  'multiple_choice',
+  'number_line',
+];
+
+export const VALID_PHASES: readonly Phase[] = [
+  'lobby',
+  'mode_select',
+  'estimate',
+  'estimate_reveal',
+  'bet',
+  'reveal',
+  'finished',
+];
 
 export const ROUND_MODE_LABELS: Record<RoundMode, string> = {
   true_false: 'True / False',
@@ -135,6 +157,8 @@ export interface RoundRecord {
 
 export interface ActiveRoundState {
   mode: RoundMode | null;
+  /** Captured when the round starts so mid-game seat additions don't mutate the current reader. */
+  readerPlayerId: string | null;
   estimates: Record<string, EstimateEntry>;
   numberLine: NumberLineState | null;
   bets: Record<string, BetEntry>;
@@ -150,8 +174,12 @@ export interface RoomState {
   hostDeviceId: string;
   config: RoomConfig;
   round: number;
+  /** Monotonic index tracking next reader rotation independently of later player additions. */
+  readerCursor: number;
   phase: Phase;
   devices: Record<string, Device>;
+  /** Private per-device authentication secrets (NEVER included in HostSnapshot). */
+  deviceSecrets: Record<string, string>;
   players: Player[];
   activeRound: ActiveRoundState;
   history: RoundRecord[];
@@ -174,6 +202,7 @@ export interface JoinDeviceRpc {
   roomId: string;
   deviceId: string;
   seq: number;
+  authToken?: string;
   type: 'JOIN_DEVICE';
   transport: RemoteTransportKind;
   label: string;
@@ -186,6 +215,7 @@ export interface SubmitEstimatesRpc {
   deviceId: string;
   round: number;
   seq: number;
+  authToken?: string;
   type: 'SUBMIT_ESTIMATES';
   entries: EstimateEntry[];
 }
@@ -196,6 +226,7 @@ export interface SubmitBetsRpc {
   deviceId: string;
   round: number;
   seq: number;
+  authToken?: string;
   type: 'SUBMIT_BETS';
   entries: BetEntry[];
 }
@@ -220,7 +251,7 @@ export interface SnapshotReveal {
 /**
  * Authoritative Host -> Client snapshot.
  * Strictly masks estimates during `estimate` and bets during `bet`
- * (exposing only `lockedPlayerIds`).
+ * (exposing only `lockedPlayerIds`). Never leaks `deviceSecrets`.
  */
 export interface HostSnapshot {
   v: 1;
@@ -246,3 +277,7 @@ export interface RpcResult {
 
 export const FRIENDSHIP_OVERRIDE_MESSAGE =
   'Need to correct a mistake? Keeping a friendship might be more important than sticking to the rules.';
+
+export function hasOwn(obj: object, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(obj, key);
+}

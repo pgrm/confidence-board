@@ -1,13 +1,45 @@
-import type {
-  HostSnapshot,
-  RemoteTransportKind,
-  RoomState,
-  RoundMode,
+import {
+  VALID_PHASES,
+  VALID_ROUND_MODES,
+  type HostSnapshot,
+  type RemoteTransportKind,
+  type RoomState,
+  type RoundMode,
 } from '../engine/types';
 
-const HOST_STATE_KEY = 'cb_host_state_v1';
-const PLAYER_SESSION_KEY = 'cb_player_session_v1';
-const THEME_KEY = 'cb_theme_v1';
+export const HOST_STATE_KEY = 'cb_host_state_v1';
+export const PLAYER_SESSION_KEY = 'cb_player_session_v1';
+export const THEME_KEY = 'cb_theme_v1';
+
+export interface StorageAdapter {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+  removeItem(key: string): void;
+}
+
+export const browserStorageAdapter: StorageAdapter = {
+  getItem(key) {
+    try {
+      return typeof localStorage !== 'undefined' ? localStorage.getItem(key) : null;
+    } catch {
+      return null;
+    }
+  },
+  setItem(key, value) {
+    try {
+      if (typeof localStorage !== 'undefined') localStorage.setItem(key, value);
+    } catch {
+      // Storage quota or private browsing; fail silently
+    }
+  },
+  removeItem(key) {
+    try {
+      if (typeof localStorage !== 'undefined') localStorage.removeItem(key);
+    } catch {
+      // ignore
+    }
+  },
+};
 
 export interface PlayerSeatDraft {
   id: string;
@@ -18,6 +50,8 @@ export interface PlayerSeatDraft {
 export interface PlayerSession {
   v: 1;
   deviceId: string;
+  /** Per-device authentication token sent on RPCs to block cross-device spoofing. */
+  authToken?: string;
   deviceLabel: string;
   roomId: string;
   transport: RemoteTransportKind;
@@ -27,91 +61,163 @@ export interface PlayerSession {
   snapshot: HostSnapshot | null;
   /** Locally tracked used tokens per seat from committed prior rounds or HostSnapshot */
   localUsedTokens: Record<string, number[]>;
-  /** Pending (editable) token picks for the current round before Host sync confirms them */
+  /** Pending (editable) token picks for the current round before round advances */
   pendingBetTokens?: { round: number; byPlayerId: Record<string, number> };
-  /** Local fallback mode/round when skipping optional Host->Player sync QRs */
+  /** Explicit offline manual override when skipping Host->Player sync QRs */
+  manualOverrideActive?: boolean;
   manualRound: number;
   manualMode: RoundMode;
   manualPhase: 'estimate' | 'bet';
-  /** Saved theme preference */
 }
 
-export function saveHostState(state: RoomState): void {
-  try {
-    localStorage.setItem(HOST_STATE_KEY, JSON.stringify(state));
-  } catch {
-    // Storage quota or private browsing; fail silently
-  }
+const PHASE_SET = new Set<string>(VALID_PHASES);
+const MODE_SET = new Set<string>(VALID_ROUND_MODES);
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
 }
 
-export function loadHostState(): RoomState | null {
-  try {
-    const raw = localStorage.getItem(HOST_STATE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as RoomState;
-    if (parsed && parsed.v === 1 && typeof parsed.roomId === 'string' && Array.isArray(parsed.players)) {
-      return parsed;
+function isValidConfig(v: unknown): boolean {
+  if (!isPlainObject(v)) return false;
+  return (
+    typeof v['totalRounds'] === 'number' &&
+    Number.isInteger(v['totalRounds']) &&
+    v['totalRounds'] >= 1 &&
+    Array.isArray(v['tokenValues']) &&
+    v['tokenValues'].length >= 1 &&
+    v['tokenValues'].every((n) => typeof n === 'number' && Number.isFinite(n) && n > 0)
+  );
+}
+
+export function isValidRoomState(v: unknown): v is RoomState {
+  if (!isPlainObject(v)) return false;
+  if (v['v'] !== 1) return false;
+  if (typeof v['roomId'] !== 'string' || !v['roomId']) return false;
+  if (typeof v['rev'] !== 'number' || !Number.isSafeInteger(v['rev']) || v['rev'] < 1) return false;
+  if (typeof v['hostDeviceId'] !== 'string' || !v['hostDeviceId']) return false;
+  if (typeof v['round'] !== 'number' || !Number.isSafeInteger(v['round']) || v['round'] < 0) return false;
+  if (typeof v['phase'] !== 'string' || !PHASE_SET.has(v['phase'])) return false;
+  if (!isValidConfig(v['config'])) return false;
+  if (!isPlainObject(v['devices'])) return false;
+  if (!Array.isArray(v['players']) || v['players'].length === 0) return false;
+  if (!isPlainObject(v['activeRound'])) return false;
+  const ar = v['activeRound'];
+  if (!isPlainObject(ar['estimates']) || !isPlainObject(ar['bets'])) return false;
+  if (!Array.isArray(v['history'])) return false;
+  if (!isPlainObject(v['processedSeqs'])) return false;
+  return true;
+}
+
+export function isValidSnapshot(v: unknown): v is HostSnapshot {
+  if (!isPlainObject(v)) return false;
+  if (v['v'] !== 1) return false;
+  if (typeof v['roomId'] !== 'string' || !v['roomId']) return false;
+  if (typeof v['rev'] !== 'number' || !Number.isSafeInteger(v['rev']) || v['rev'] < 1) return false;
+  if (typeof v['round'] !== 'number' || !Number.isSafeInteger(v['round']) || v['round'] < 0) return false;
+  if (typeof v['phase'] !== 'string' || !PHASE_SET.has(v['phase'])) return false;
+  if (v['mode'] !== null && (typeof v['mode'] !== 'string' || !MODE_SET.has(v['mode']))) return false;
+  if (!isValidConfig(v['config'])) return false;
+  if (!Array.isArray(v['players']) || !Array.isArray(v['lockedPlayerIds'])) return false;
+  return true;
+}
+
+export function isValidPlayerSession(v: unknown): v is PlayerSession {
+  if (!isPlainObject(v)) return false;
+  if (v['v'] !== 1) return false;
+  if (typeof v['deviceId'] !== 'string' || !v['deviceId']) return false;
+  if (typeof v['roomId'] !== 'string') return false;
+  if (v['transport'] !== 'webrtc' && v['transport'] !== 'qr') return false;
+  if (typeof v['joined'] !== 'boolean') return false;
+  if (typeof v['seq'] !== 'number' || !Number.isSafeInteger(v['seq']) || v['seq'] < 1) return false;
+  if (!Array.isArray(v['seats']) || v['seats'].length === 0) return false;
+  for (const s of v['seats']) {
+    if (!isPlainObject(s) || typeof s['id'] !== 'string' || typeof s['name'] !== 'string' || typeof s['color'] !== 'string') {
+      return false;
     }
-    return null;
-  } catch {
-    return null;
   }
+  if (v['snapshot'] !== null && !isValidSnapshot(v['snapshot'])) return false;
+  if (!isPlainObject(v['localUsedTokens'])) return false;
+  if (typeof v['manualRound'] !== 'number' || !Number.isSafeInteger(v['manualRound']) || v['manualRound'] < 1) {
+    return false;
+  }
+  if (typeof v['manualMode'] !== 'string' || !MODE_SET.has(v['manualMode'])) return false;
+  if (v['manualPhase'] !== 'estimate' && v['manualPhase'] !== 'bet') return false;
+  return true;
 }
 
-export function clearHostState(): void {
-  try {
-    localStorage.removeItem(HOST_STATE_KEY);
-  } catch {
-    // ignore
-  }
+export interface LoadResult<T> {
+  value: T | null;
+  corruptCleared: boolean;
 }
 
-export function savePlayerSession(session: PlayerSession): void {
+export function loadHostStateResult(adapter: StorageAdapter = browserStorageAdapter): LoadResult<RoomState> {
+  const raw = adapter.getItem(HOST_STATE_KEY);
+  if (!raw) return { value: null, corruptCleared: false };
   try {
-    localStorage.setItem(PLAYER_SESSION_KEY, JSON.stringify(session));
-  } catch {
-    // ignore
-  }
-}
-
-export function loadPlayerSession(): PlayerSession | null {
-  try {
-    const raw = localStorage.getItem(PLAYER_SESSION_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as PlayerSession;
-    if (parsed && parsed.v === 1 && typeof parsed.deviceId === 'string' && Array.isArray(parsed.seats)) {
-      return parsed;
+    const parsed: unknown = JSON.parse(raw);
+    if (isValidRoomState(parsed)) {
+      // Backfill fields added after initial MVP schema
+      const normalized: RoomState = {
+        ...parsed,
+        readerCursor: typeof parsed.readerCursor === 'number' ? parsed.readerCursor : Math.max(0, parsed.round - 1),
+        deviceSecrets: isPlainObject(parsed.deviceSecrets) ? parsed.deviceSecrets : {},
+      };
+      return { value: normalized, corruptCleared: false };
     }
-    return null;
   } catch {
-    return null;
+    // fall through to quarantine clear
   }
+  adapter.removeItem(HOST_STATE_KEY);
+  return { value: null, corruptCleared: true };
 }
 
-export function clearPlayerSession(): void {
+export function saveHostState(state: RoomState, adapter: StorageAdapter = browserStorageAdapter): void {
+  adapter.setItem(HOST_STATE_KEY, JSON.stringify(state));
+}
+
+export function loadHostState(adapter: StorageAdapter = browserStorageAdapter): RoomState | null {
+  return loadHostStateResult(adapter).value;
+}
+
+export function clearHostState(adapter: StorageAdapter = browserStorageAdapter): void {
+  adapter.removeItem(HOST_STATE_KEY);
+}
+
+export function loadPlayerSessionResult(adapter: StorageAdapter = browserStorageAdapter): LoadResult<PlayerSession> {
+  const raw = adapter.getItem(PLAYER_SESSION_KEY);
+  if (!raw) return { value: null, corruptCleared: false };
   try {
-    localStorage.removeItem(PLAYER_SESSION_KEY);
+    const parsed: unknown = JSON.parse(raw);
+    if (isValidPlayerSession(parsed)) {
+      return { value: parsed, corruptCleared: false };
+    }
   } catch {
-    // ignore
+    // fall through to quarantine clear
   }
+  adapter.removeItem(PLAYER_SESSION_KEY);
+  return { value: null, corruptCleared: true };
+}
+
+export function savePlayerSession(session: PlayerSession, adapter: StorageAdapter = browserStorageAdapter): void {
+  adapter.setItem(PLAYER_SESSION_KEY, JSON.stringify(session));
+}
+
+export function loadPlayerSession(adapter: StorageAdapter = browserStorageAdapter): PlayerSession | null {
+  return loadPlayerSessionResult(adapter).value;
+}
+
+export function clearPlayerSession(adapter: StorageAdapter = browserStorageAdapter): void {
+  adapter.removeItem(PLAYER_SESSION_KEY);
 }
 
 export type ThemePreference = 'system' | 'light' | 'dark';
 
-export function loadThemePreference(): ThemePreference {
-  try {
-    const v = localStorage.getItem(THEME_KEY);
-    if (v === 'light' || v === 'dark' || v === 'system') return v;
-  } catch {
-    // ignore
-  }
+export function loadThemePreference(adapter: StorageAdapter = browserStorageAdapter): ThemePreference {
+  const v = adapter.getItem(THEME_KEY);
+  if (v === 'light' || v === 'dark' || v === 'system') return v;
   return 'system';
 }
 
-export function saveThemePreference(theme: ThemePreference): void {
-  try {
-    localStorage.setItem(THEME_KEY, theme);
-  } catch {
-    // ignore
-  }
+export function saveThemePreference(theme: ThemePreference, adapter: StorageAdapter = browserStorageAdapter): void {
+  adapter.setItem(THEME_KEY, theme);
 }

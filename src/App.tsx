@@ -4,23 +4,43 @@ import { PLAYER_COLORS, type RoomState } from './engine/types';
 import {
   clearHostState,
   clearPlayerSession,
-  loadHostState,
-  loadPlayerSession,
+  loadHostStateResult,
+  loadPlayerSessionResult,
   loadThemePreference,
   saveThemePreference,
   type PlayerSession,
   type ThemePreference,
 } from './protocol/storage';
+import { createDefaultPlayerSession } from './session/playerController';
 import { HostView } from './ui/HostView';
-import { PlayerView, createDefaultPlayerSession } from './ui/PlayerView';
+import { PlayerView } from './ui/PlayerView';
+import { AlertBanner } from './ui/shared/AlertBanner';
+import { ColorSwatchPicker } from './ui/shared/ColorSwatchPicker';
 
 type ViewMode =
   | { kind: 'home' }
   | { kind: 'host'; state: RoomState }
   | { kind: 'player'; session: PlayerSession };
 
+interface SavedSessions {
+  host: RoomState | null;
+  player: PlayerSession | null;
+  corruptCleared: boolean;
+}
+
+function readSavedSessions(): SavedSessions {
+  const h = loadHostStateResult();
+  const p = loadPlayerSessionResult();
+  return {
+    host: h.value,
+    player: p.value,
+    corruptCleared: h.corruptCleared || p.corruptCleared,
+  };
+}
+
 export function App() {
   const [view, setView] = useState<ViewMode>({ kind: 'home' });
+  const [saved, setSaved] = useState<SavedSessions>(() => readSavedSessions());
   const [hostName, setHostName] = useState('');
   const [hostColor, setHostColor] = useState<string>(PLAYER_COLORS[0]);
   const [theme, setTheme] = useState<ThemePreference>(() => loadThemePreference());
@@ -30,9 +50,6 @@ export function App() {
   const [offline, setOffline] = useState<boolean>(() =>
     typeof navigator !== 'undefined' ? !navigator.onLine : false,
   );
-
-  const savedHost = loadHostState();
-  const savedPlayer = loadPlayerSession();
 
   useEffect(() => {
     saveThemePreference(theme);
@@ -57,6 +74,11 @@ export function App() {
       window.removeEventListener('offline', onOffline);
     };
   }, []);
+
+  const returnHome = () => {
+    setSaved(readSavedSessions());
+    setView({ kind: 'home' });
+  };
 
   const cycleTheme = () => {
     setTheme((prev) => (prev === 'system' ? 'light' : prev === 'light' ? 'dark' : 'system'));
@@ -106,32 +128,43 @@ export function App() {
             </p>
           </div>
 
-          {(savedHost || savedPlayer?.joined) && (
+          {saved.corruptCleared && (
+            <AlertBanner
+              banner={{
+                kind: 'warn',
+                text: 'A corrupted saved session was cleared automatically.',
+              }}
+              onDismiss={() => setSaved((prev) => ({ ...prev, corruptCleared: false }))}
+            />
+          )}
+
+          {(saved.host || saved.player?.joined) && (
             <div className="card">
               <h3>Resume Saved Session</h3>
               <div className="stack">
-                {savedHost && (
+                {saved.host && (
                   <div className="row-between">
                     <div>
-                      <strong>Host Room {savedHost.roomId}</strong>
+                      <strong>Host Room {saved.host.roomId}</strong>
                       <div className="tiny">
-                        {savedHost.players.length} players · Round {savedHost.round || 'Lobby'}
+                        {saved.host.players.length} players · Round {saved.host.round || 'Lobby'}
                       </div>
                     </div>
                     <div className="row">
                       <button
                         type="button"
                         className="btn-sm btn-primary"
-                        onClick={() => setView({ kind: 'host', state: savedHost })}
+                        onClick={() => setView({ kind: 'host', state: saved.host! })}
                       >
                         Resume
                       </button>
                       <button
                         type="button"
                         className="btn-sm btn-danger"
+                        aria-label="Delete saved host session"
                         onClick={() => {
                           clearHostState();
-                          setView({ kind: 'home' });
+                          setSaved((prev) => ({ ...prev, host: null }));
                         }}
                       >
                         ✕
@@ -139,28 +172,29 @@ export function App() {
                     </div>
                   </div>
                 )}
-                {savedPlayer?.joined && (
+                {saved.player?.joined && (
                   <div className="row-between">
                     <div>
-                      <strong>Player Room {savedPlayer.roomId}</strong>
+                      <strong>Player Room {saved.player.roomId}</strong>
                       <div className="tiny">
-                        {savedPlayer.seats.map((s) => s.name || 'Player').join(', ')}
+                        {saved.player.seats.map((s) => s.name || 'Player').join(', ')}
                       </div>
                     </div>
                     <div className="row">
                       <button
                         type="button"
                         className="btn-sm btn-primary"
-                        onClick={() => setView({ kind: 'player', session: savedPlayer })}
+                        onClick={() => setView({ kind: 'player', session: saved.player! })}
                       >
                         Resume
                       </button>
                       <button
                         type="button"
                         className="btn-sm btn-danger"
+                        aria-label="Delete saved player session"
                         onClick={() => {
                           clearPlayerSession();
-                          setView({ kind: 'home' });
+                          setSaved((prev) => ({ ...prev, player: null }));
                         }}
                       >
                         ✕
@@ -188,18 +222,11 @@ export function App() {
                   onChange={(e) => setHostName(e.target.value)}
                 />
               </label>
-              <div className="color-swatches">
-                {PLAYER_COLORS.map((c) => (
-                  <button
-                    key={c}
-                    type="button"
-                    className={`swatch ${hostColor === c ? 'selected' : ''}`}
-                    style={{ background: c }}
-                    onClick={() => setHostColor(c)}
-                    aria-label={`Host color ${c}`}
-                  />
-                ))}
-              </div>
+              <ColorSwatchPicker
+                selected={hostColor}
+                onChange={setHostColor}
+                ariaPrefix="Host color"
+              />
               <button type="submit" className="btn-primary btn-block">
                 Create Table (Host)
               </button>
@@ -225,13 +252,12 @@ export function App() {
       )}
 
       {view.kind === 'host' && (
-        <HostView initialState={view.state} onExit={() => setView({ kind: 'home' })} />
+        <HostView initialState={view.state} onExit={returnHome} />
       )}
 
       {view.kind === 'player' && (
-        <PlayerView initialSession={view.session} onExit={() => setView({ kind: 'home' })} />
+        <PlayerView initialSession={view.session} onExit={returnHome} />
       )}
     </div>
   );
 }
-export default App;

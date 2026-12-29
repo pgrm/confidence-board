@@ -1,5 +1,3 @@
-import type { ClientRpc, HostSnapshot, RemoteTransportKind } from '../engine/types';
-
 export type PeerConnectionStatus =
   | 'idle'
   | 'gathering'
@@ -22,14 +20,4 @@ export interface SignalingProvider {
   decodeOffer(payload: string): Promise<RTCSessionDescriptionInit>;
   encodeAnswer(desc: RTCSessionDescriptionInit): Promise<string>;
   decodeAnswer(payload: string): Promise<RTCSessionDescriptionInit>;
-}
-
-/**
- * Common transport interface shared by WebRTC DataChannels and QR-RPC.
- */
-export interface PeerTransport {
-  readonly kind: RemoteTransportKind;
-  sendToHost(rpc: ClientRpc): Promise<void>;
-  sendToDevice(deviceId: string, snapshot: HostSnapshot): Promise<void>;
-  close(): void;
 }
