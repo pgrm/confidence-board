@@ -157,6 +157,7 @@ export function QrScanModal({ open, title, subtitle, onScan, onClose }: QrScanMo
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [scanFeedback, setScanFeedback] = useState<string | null>(null);
   const [manualText, setManualText] = useState('');
+  const [manualOpen, setManualOpen] = useState(false);
   const busyRef = useRef(false);
 
   useEffect(() => {
@@ -166,6 +167,7 @@ export function QrScanModal({ open, title, subtitle, onScan, onClose }: QrScanMo
       setCameraError(null);
       setScanFeedback(null);
       setManualText('');
+      setManualOpen(false);
       busyRef.current = false;
       dialog.showModal();
     }
@@ -198,6 +200,7 @@ export function QrScanModal({ open, title, subtitle, onScan, onClose }: QrScanMo
     const startCamera = async () => {
       if (!navigator.mediaDevices?.getUserMedia) {
         setCameraError('Camera API unavailable here. Use "Paste Code" below.');
+        setManualOpen(true);
         return;
       }
 
@@ -291,6 +294,7 @@ export function QrScanModal({ open, title, subtitle, onScan, onClose }: QrScanMo
       } catch {
         stopStream();
         setCameraError('Could not access camera. Check permissions or use "Paste Code" below.');
+        setManualOpen(true);
       }
     };
 
@@ -348,9 +352,16 @@ export function QrScanModal({ open, title, subtitle, onScan, onClose }: QrScanMo
         {cameraError && <div className="alert alert-warn">{cameraError}</div>}
         {scanFeedback && <div className="alert alert-error">{scanFeedback}</div>}
 
-        <details open={Boolean(cameraError)}>
-          <summary>Paste code manually</summary>
-          <form onSubmit={handleManualSubmit} className="stack" style={{ marginTop: 8 }}>
+        <button
+          type="button"
+          className="btn-sm"
+          aria-expanded={manualOpen || Boolean(cameraError)}
+          onClick={() => setManualOpen((v) => !v)}
+        >
+          Paste code manually
+        </button>
+        {(manualOpen || Boolean(cameraError)) && (
+          <form onSubmit={handleManualSubmit} className="stack">
             <textarea
               rows={3}
               placeholder="Paste E1:... or W1:... code"
@@ -361,7 +372,7 @@ export function QrScanModal({ open, title, subtitle, onScan, onClose }: QrScanMo
               Submit Code
             </button>
           </form>
-        </details>
+        )}
 
         <button type="button" onClick={onClose}>
           Cancel

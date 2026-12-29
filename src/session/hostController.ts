@@ -534,9 +534,13 @@ export class HostController {
 
     try {
       await slot.peer.acceptAnswerToken(raw.trim());
-      slot.step = 'connecting';
-      this.activePairingSlotId = null;
-      this.flash('success', 'Pairing answer accepted — waiting for local Wi-Fi channel...');
+      if (this.activePairingSlotId === slot.slotId) {
+        this.activePairingSlotId = null;
+      }
+      if (!slot.boundDeviceId) {
+        slot.step = 'connecting';
+        this.flash('success', 'Pairing answer accepted — waiting for local Wi-Fi channel...');
+      }
       this.emit();
       return null;
     } catch (err) {
