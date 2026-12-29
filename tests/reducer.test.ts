@@ -1,0 +1,277 @@
+import { describe, expect, it } from 'vitest';
+import {
+  addHostLocalPlayer,
+  applyClientRpc,
+  buildHostSnapshot,
+  commitRoundAndAdvance,
+  createInitialRoom,
+  revealRound,
+  selectRoundMode,
+  setDeviceTransport,
+  startGame,
+  submitHostLocalBets,
+  takeOverPlayerOnHost,
+  toggleFriendshipOverride,
+} from '../src/engine/reducer';
+import { DEFAULT_TOKEN_VALUES } from '../src/engine/types';
+
+describe('room reducer & RPC engine', () => {
+  it('supports shared multi-seat Player Device join in lobby and locks seats after Round 1', () => {
+    let state = createInitialRoom('HostAlice');
+    const joinRes = applyClientRpc(state, {
+      v: 1,
+      roomId: state.roomId,
+      deviceId: 'd_shared1',
+      seq: 1,
+      type: 'JOIN_DEVICE',
+      transport: 'qr',
+      label: 'Bob & Carol Phone',
+      players: [
+        { id: 'p_bob', name: 'Bob', color: '#f59e0b' },
+        { id: 'p_carol', name: 'Carol', color: '#10b981' },
+      ],
+    });
+
+    expect(joinRes.accepted).toBe(true);
+    state = joinRes.state;
+    expect(state.players.map((p) => p.name)).toEqual(['HostAlice', 'Bob', 'Carol']);
+    expect(state.devices['d_shared1']?.lockedSeats).toBe(false);
+
+    // Start game -> locks seats on non-host devices
+    state = startGame(state);
+    expect(state.devices['d_shared1']?.lockedSeats).toBe(true);
+
+    // Attempting to add a seat on the shared player phone mid-game is rejected
+    const blockedJoin = applyClientRpc(state, {
+      v: 1,
+      roomId: state.roomId,
+      deviceId: 'd_shared1',
+      seq: 2,
+      type: 'JOIN_DEVICE',
+      transport: 'qr',
+      label: 'Bob & Carol Phone',
+      players: [
+        { id: 'p_bob', name: 'Bob', color: '#f59e0b' },
+        { id: 'p_carol', name: 'Carol', color: '#10b981' },
+        { id: 'p_dave', name: 'Dave', color: '#f43f5e' },
+      ],
+    });
+    expect(blockedJoin.accepted).toBe(false);
+
+    // Host can STILL add local seats mid-game!
+    state = addHostLocalPlayer(state, 'Dave');
+    expect(state.players.map((p) => p.name)).toEqual(['HostAlice', 'Bob', 'Carol', 'Dave']);
+  });
+
+  it('processes batched multi-seat bets atomically and deduplicates replays', () => {
+    let state = createInitialRoom('Alice');
+    state = applyClientRpc(state, {
+      v: 1,
+      roomId: state.roomId,
+      deviceId: 'd_pair',
+      seq: 1,
+      type: 'JOIN_DEVICE',
+      transport: 'webrtc',
+      label: 'Shared Phone',
+      players: [
+        { id: 'p_b', name: 'Bob', color: '#f59e0b' },
+        { id: 'p_c', name: 'Carol', color: '#10b981' },
+      ],
+    }).state;
+
+    state = startGame(state);
+    state = selectRoundMode(state, 'true_false');
+
+    const betRpc = {
+      v: 1 as const,
+      roomId: state.roomId,
+      deviceId: 'd_pair',
+      round: 1,
+      seq: 1,
+      type: 'SUBMIT_BETS' as const,
+      entries: [
+        { playerId: 'p_b', choice: 'TRUE', token: 9 },
+        { playerId: 'p_c', choice: 'FALSE', token: 4 },
+      ],
+    };
+
+    const first = applyClientRpc(state, betRpc);
+    expect(first.accepted).toBe(true);
+    expect(first.duplicate).toBeUndefined();
+    state = first.state;
+
+    // Duplicate replay (e.g., accidental second QR scan) is idempotently accepted
+    const dup = applyClientRpc(state, betRpc);
+    expect(dup.accepted).toBe(true);
+    expect(dup.duplicate).toBe(true);
+
+    // Snapshot MUST mask secret choices while phase === 'bet'
+    const snap = buildHostSnapshot(state);
+    expect(snap.lockedPlayerIds).toEqual(['p_b', 'p_c']);
+    expect(snap.reveal).toBeNull();
+    expect(JSON.stringify(snap)).not.toContain('TRUE');
+    expect(JSON.stringify(snap)).not.toContain('FALSE');
+  });
+
+  it('rejects cross-device spoofing and reused tokens', () => {
+    let state = createInitialRoom('Alice');
+    state = applyClientRpc(state, {
+      v: 1,
+      roomId: state.roomId,
+      deviceId: 'd_1',
+      seq: 1,
+      type: 'JOIN_DEVICE',
+      transport: 'qr',
+      label: 'Phone 1',
+      players: [{ id: 'p_b', name: 'Bob', color: '#f59e0b' }],
+    }).state;
+    state = applyClientRpc(state, {
+      v: 1,
+      roomId: state.roomId,
+      deviceId: 'd_2',
+      seq: 1,
+      type: 'JOIN_DEVICE',
+      transport: 'qr',
+      label: 'Phone 2',
+      players: [{ id: 'p_c', name: 'Carol', color: '#10b981' }],
+    }).state;
+
+    state = startGame(state);
+    state = selectRoundMode(state, 'true_false');
+
+    // Phone 1 tries to submit for Carol
+    const spoof = applyClientRpc(state, {
+      v: 1,
+      roomId: state.roomId,
+      deviceId: 'd_1',
+      round: 1,
+      seq: 1,
+      type: 'SUBMIT_BETS',
+      entries: [{ playerId: 'p_c', choice: 'TRUE', token: 10 }],
+    });
+    expect(spoof.accepted).toBe(false);
+
+    // Duplicate playerId in one batch rejected
+    const dupSeat = applyClientRpc(state, {
+      v: 1,
+      roomId: state.roomId,
+      deviceId: 'd_1',
+      round: 1,
+      seq: 2,
+      type: 'SUBMIT_BETS',
+      entries: [
+        { playerId: 'p_b', choice: 'TRUE', token: 9 },
+        { playerId: 'p_b', choice: 'FALSE', token: 8 },
+      ],
+    });
+    expect(dupSeat.accepted).toBe(false);
+
+    // Invalid choice for True/False mode rejected
+    const badChoice = applyClientRpc(state, {
+      v: 1,
+      roomId: state.roomId,
+      deviceId: 'd_1',
+      round: 1,
+      seq: 2,
+      type: 'SUBMIT_BETS',
+      entries: [{ playerId: 'p_b', choice: 'Z', token: 9 }],
+    });
+    expect(badChoice.accepted).toBe(false);
+
+    // Commit Round 1 with Bob using token 10
+    state = applyClientRpc(state, {
+      v: 1,
+      roomId: state.roomId,
+      deviceId: 'd_1',
+      round: 1,
+      seq: 1,
+      type: 'SUBMIT_BETS',
+      entries: [{ playerId: 'p_b', choice: 'TRUE', token: 10 }],
+    }).state;
+    state = revealRound(state, 'TRUE');
+    state = commitRoundAndAdvance(state);
+
+    // Round 2: Bob tries to reuse token 10
+    state = selectRoundMode(state, 'more_or_less');
+    const reuse = applyClientRpc(state, {
+      v: 1,
+      roomId: state.roomId,
+      deviceId: 'd_1',
+      round: 2,
+      seq: 1,
+      type: 'SUBMIT_BETS',
+      entries: [{ playerId: 'p_b', choice: 'MORE', token: 10 }],
+    });
+    expect(reuse.accepted).toBe(false);
+    expect(reuse.error).toMatch(/already used/i);
+  });
+
+  it('supports Friendship Override, anytime Host takeover, and per-device hot-swap', () => {
+    let state = createInitialRoom('Alice');
+    state = applyClientRpc(state, {
+      v: 1,
+      roomId: state.roomId,
+      deviceId: 'd_bob',
+      seq: 1,
+      type: 'JOIN_DEVICE',
+      transport: 'webrtc',
+      label: 'Bob Phone',
+      players: [{ id: 'p_b', name: 'Bob', color: '#f59e0b' }],
+    }).state;
+
+    state = startGame(state);
+    // Hot-swap Bob's device from WebRTC to QR mid-game
+    state = setDeviceTransport(state, 'd_bob', 'qr');
+    expect(state.devices['d_bob']?.transport).toBe('qr');
+
+    state = selectRoundMode(state, 'multiple_choice');
+    state = applyClientRpc(state, {
+      v: 1,
+      roomId: state.roomId,
+      deviceId: 'd_bob',
+      round: 1,
+      seq: 1,
+      type: 'SUBMIT_BETS',
+      entries: [{ playerId: 'p_b', choice: 'B', token: 7 }],
+    }).state;
+    state = revealRound(state, 'A');
+
+    // Bob was auto-scored wrong, apply Friendship Clause override!
+    expect(state.activeRound.outcomes?.['p_b']?.autoCorrect).toBe(false);
+    state = toggleFriendshipOverride(state, 'p_b');
+    expect(state.activeRound.outcomes?.['p_b']?.finalCorrect).toBe(true);
+    expect(state.activeRound.outcomes?.['p_b']?.overridden).toBe(true);
+
+    state = commitRoundAndAdvance(state);
+    expect(state.players.find((p) => p.id === 'p_b')?.score).toBe(7);
+
+    // Host takes over Bob's seat (dead battery), preserving score and usedTokens
+    state = takeOverPlayerOnHost(state, 'p_b');
+    const bob = state.players.find((p) => p.id === 'p_b')!;
+    expect(bob.deviceId).toBe(state.hostDeviceId);
+    expect(bob.score).toBe(7);
+    expect(bob.usedTokens).toEqual([7]);
+  });
+
+  it('plays a complete 10-round game to finished standings', () => {
+    let state = createInitialRoom('Alice');
+    state = addHostLocalPlayer(state, 'Bob');
+    state = startGame(state);
+    const [p1, p2] = state.players;
+
+    for (let r = 0; r < DEFAULT_TOKEN_VALUES.length; r++) {
+      state = selectRoundMode(state, 'true_false');
+      state = submitHostLocalBets(state, [
+        { playerId: p1!.id, choice: 'TRUE', token: DEFAULT_TOKEN_VALUES[r]! },
+        { playerId: p2!.id, choice: 'FALSE', token: DEFAULT_TOKEN_VALUES[r]! },
+      ]);
+      state = revealRound(state, 'TRUE');
+      state = commitRoundAndAdvance(state);
+    }
+
+    expect(state.phase).toBe('finished');
+    expect(state.history).toHaveLength(10);
+    expect(state.players.find((p) => p.id === p1!.id)?.score).toBe(55);
+    expect(state.players.find((p) => p.id === p2!.id)?.score).toBe(0);
+  });
+});

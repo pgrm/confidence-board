@@ -1,0 +1,248 @@
+export type RoundMode =
+  | 'true_false'
+  | 'more_or_less'
+  | 'multiple_choice'
+  | 'number_line';
+
+export type Phase =
+  | 'lobby'
+  | 'mode_select'
+  | 'estimate'
+  | 'estimate_reveal'
+  | 'bet'
+  | 'reveal'
+  | 'finished';
+
+export type TransportKind = 'host_local' | 'webrtc' | 'qr';
+
+export type RemoteTransportKind = 'webrtc' | 'qr';
+
+export const DEFAULT_TOKEN_VALUES = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+export const DEFAULT_TOTAL_ROUNDS = 10;
+
+export const PLAYER_COLORS = [
+  '#38bdf8', // sky
+  '#f59e0b', // amber
+  '#10b981', // emerald
+  '#f43f5e', // rose
+  '#a78bfa', // violet
+  '#fb923c', // orange
+  '#2dd4bf', // teal
+  '#e879f9', // fuchsia
+] as const;
+
+export const ROUND_MODE_LABELS: Record<RoundMode, string> = {
+  true_false: 'True / False',
+  more_or_less: 'More or Less',
+  multiple_choice: 'Multiple Choice',
+  number_line: 'Number Line',
+};
+
+export const MODE_CHOICES: Record<Exclude<RoundMode, 'number_line'>, { value: string; label: string }[]> = {
+  true_false: [
+    { value: 'TRUE', label: 'True' },
+    { value: 'FALSE', label: 'False' },
+  ],
+  more_or_less: [
+    { value: 'MORE', label: 'More' },
+    { value: 'LESS', label: 'Less' },
+  ],
+  multiple_choice: [
+    { value: 'A', label: 'A' },
+    { value: 'B', label: 'B' },
+    { value: 'C', label: 'C' },
+    { value: 'D', label: 'D' },
+  ],
+};
+
+export interface RoomConfig {
+  totalRounds: number;
+  tokenValues: number[];
+}
+
+export interface Device {
+  id: string;
+  label: string;
+  transport: TransportKind;
+  isHost: boolean;
+  /** Once true (after Round 1 starts), a non-host device cannot add or swap seats. */
+  lockedSeats: boolean;
+  connected: boolean;
+  lastSeenAt: number;
+}
+
+export interface Player {
+  id: string;
+  name: string;
+  color: string;
+  deviceId: string;
+  usedTokens: number[];
+  keptTokens: number[];
+  discardedTokens: number[];
+  score: number;
+}
+
+export interface EstimateEntry {
+  playerId: string;
+  value: number;
+  display: string;
+}
+
+export interface NumberLineMarker {
+  value: number;
+  display: string;
+  playerIds: string[];
+}
+
+export interface NumberLineSlot {
+  id: string;
+  label: string;
+  min: number | null;
+  max: number | null;
+}
+
+export interface NumberLineState {
+  markers: NumberLineMarker[];
+  slots: NumberLineSlot[];
+}
+
+export interface BetEntry {
+  playerId: string;
+  choice: string;
+  token: number;
+}
+
+export interface RoundOutcome {
+  playerId: string;
+  choice: string;
+  token: number;
+  autoCorrect: boolean;
+  finalCorrect: boolean;
+  overridden: boolean;
+  overrideNote?: string;
+}
+
+export interface RoundRecord {
+  round: number;
+  mode: RoundMode;
+  readerPlayerId: string;
+  correctAnswer: string;
+  correctNumber?: number;
+  estimates?: Record<string, EstimateEntry>;
+  numberLine?: NumberLineState;
+  outcomes: Record<string, RoundOutcome>;
+}
+
+export interface ActiveRoundState {
+  mode: RoundMode | null;
+  estimates: Record<string, EstimateEntry>;
+  numberLine: NumberLineState | null;
+  bets: Record<string, BetEntry>;
+  correctAnswer: string | null;
+  correctNumber: number | null;
+  outcomes: Record<string, RoundOutcome> | null;
+}
+
+export interface RoomState {
+  v: 1;
+  roomId: string;
+  rev: number;
+  hostDeviceId: string;
+  config: RoomConfig;
+  round: number;
+  phase: Phase;
+  devices: Record<string, Device>;
+  players: Player[];
+  activeRound: ActiveRoundState;
+  history: RoundRecord[];
+  /** Keyed by `${deviceId}:${round}:${type}` for idempotent replay protection. */
+  processedSeqs: Record<string, number>;
+}
+
+// ---------------------------------------------------------------------------
+// Transport-Agnostic Batched RPC Envelopes
+// ---------------------------------------------------------------------------
+
+export interface JoinDevicePlayerInput {
+  id?: string;
+  name: string;
+  color: string;
+}
+
+export interface JoinDeviceRpc {
+  v: 1;
+  roomId: string;
+  deviceId: string;
+  seq: number;
+  type: 'JOIN_DEVICE';
+  transport: RemoteTransportKind;
+  label: string;
+  players: JoinDevicePlayerInput[];
+}
+
+export interface SubmitEstimatesRpc {
+  v: 1;
+  roomId: string;
+  deviceId: string;
+  round: number;
+  seq: number;
+  type: 'SUBMIT_ESTIMATES';
+  entries: EstimateEntry[];
+}
+
+export interface SubmitBetsRpc {
+  v: 1;
+  roomId: string;
+  deviceId: string;
+  round: number;
+  seq: number;
+  type: 'SUBMIT_BETS';
+  entries: BetEntry[];
+}
+
+export type ClientRpc = JoinDeviceRpc | SubmitEstimatesRpc | SubmitBetsRpc;
+
+export interface SnapshotPlayer {
+  id: string;
+  name: string;
+  color: string;
+  deviceId: string;
+  usedTokens: number[];
+  score: number;
+}
+
+export interface SnapshotReveal {
+  correctAnswer: string;
+  correctNumber?: number;
+  outcomes: Record<string, { choice: string; token: number; correct: boolean; overridden: boolean }>;
+}
+
+/**
+ * Authoritative Host -> Client snapshot.
+ * Strictly masks estimates during `estimate` and bets during `bet`
+ * (exposing only `lockedPlayerIds`).
+ */
+export interface HostSnapshot {
+  v: 1;
+  roomId: string;
+  rev: number;
+  round: number;
+  phase: Phase;
+  mode: RoundMode | null;
+  config: RoomConfig;
+  readerPlayerId: string | null;
+  players: SnapshotPlayer[];
+  lockedPlayerIds: string[];
+  numberLine: NumberLineState | null;
+  reveal: SnapshotReveal | null;
+}
+
+export interface RpcResult {
+  state: RoomState;
+  accepted: boolean;
+  duplicate?: boolean;
+  error?: string;
+}
+
+export const FRIENDSHIP_OVERRIDE_MESSAGE =
+  'Need to correct a mistake? Keeping a friendship might be more important than sticking to the rules.';

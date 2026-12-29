@@ -1,0 +1,161 @@
+import { describe, expect, it } from 'vitest';
+import {
+  compressSdp,
+  decodeRpcQr,
+  decompressSdp,
+  encodeRpcQr,
+  isClientRpc,
+  isHostSnapshot,
+} from '../src/protocol/qrCodec';
+import {
+  addHostLocalPlayer,
+  buildHostSnapshot,
+  commitRoundAndAdvance,
+  createInitialRoom,
+  revealEstimates,
+  revealRound,
+  selectRoundMode,
+  startGame,
+  startNumberLineBetting,
+  submitHostLocalBets,
+  submitHostLocalEstimates,
+} from '../src/engine/reducer';
+import type { SubmitBetsRpc } from '../src/engine/types';
+
+describe('qrCodec E1 salted RPC encoding', () => {
+  it('round-trips batched bets, hides cleartext, and produces distinct salted codes', () => {
+    const rpc: SubmitBetsRpc = {
+      v: 1,
+      roomId: 'ABC123',
+      deviceId: 'd_pair1',
+      round: 3,
+      seq: 1,
+      type: 'SUBMIT_BETS',
+      entries: [
+        { playerId: 'p_alice', choice: 'TRUE', token: 10 },
+        { playerId: 'p_bob', choice: 'FALSE', token: 2 },
+      ],
+    };
+
+    const q1 = encodeRpcQr(rpc);
+    const q2 = encodeRpcQr(rpc);
+
+    expect(q1.startsWith('E1:')).toBe(true);
+    expect(q1).not.toBe(q2); // visually distinct thanks to random/time salt
+    expect(q1).not.toContain('TRUE');
+    expect(q1).not.toContain('FALSE');
+    expect(q1).not.toContain('ABC123');
+
+    const decoded = decodeRpcQr(q1);
+    expect(isClientRpc(decoded)).toBe(true);
+    expect(decoded).toEqual(rpc);
+  });
+
+  it('keeps a 6-player HostSnapshot QR compact (< 600 chars)', () => {
+    let state = createInitialRoom('Alice');
+    for (const name of ['Bob', 'Carol', 'Dave', 'Eve', 'Frank']) {
+      state = addHostLocalPlayer(state, name);
+    }
+    state = startGame(state);
+    state = selectRoundMode(state, 'true_false');
+    const snap = buildHostSnapshot(state);
+
+    const encoded = encodeRpcQr(snap);
+    expect(encoded.length).toBeLessThan(600);
+
+    const decoded = decodeRpcQr(encoded);
+    expect(isHostSnapshot(decoded)).toBe(true);
+    expect(decoded).toEqual(snap);
+  });
+
+  it('compacts 6-player Number Line estimate_reveal and reveal R10 snapshots tightly', () => {
+    let state = createInitialRoom('Alice');
+    for (const name of ['Bob', 'Carol', 'Dave', 'Eve', 'Frank']) {
+      state = addHostLocalPlayer(state, name);
+    }
+    state = startGame(state);
+
+    // Advance 9 rounds so players have lots of usedTokens (bitmask test)
+    for (let r = 0; r < 9; r++) {
+      state = selectRoundMode(state, 'true_false');
+      state = submitHostLocalBets(
+        state,
+        state.players.map((p) => ({ playerId: p.id, choice: 'TRUE', token: r + 1 })),
+      );
+      state = revealRound(state, 'TRUE');
+      state = commitRoundAndAdvance(state);
+    }
+
+    // Round 10: Number Line
+    state = selectRoundMode(state, 'number_line');
+    state = submitHostLocalEstimates(
+      state,
+      state.players.map((p, i) => ({
+        playerId: p.id,
+        value: (i + 1) * 100,
+        display: String((i + 1) * 100),
+      })),
+    );
+    state = revealEstimates(state);
+    const estSnap = buildHostSnapshot(state);
+    const estEncoded = encodeRpcQr(estSnap);
+    expect(estEncoded.length).toBeLessThan(650);
+    expect(decodeRpcQr(estEncoded)).toEqual(estSnap);
+
+    state = startNumberLineBetting(state);
+    state = submitHostLocalBets(
+      state,
+      state.players.map((p, i) => ({ playerId: p.id, choice: `S${i}`, token: 10 })),
+    );
+    state = revealRound(state, '250', 250);
+    const revSnap = buildHostSnapshot(state);
+    const revEncoded = encodeRpcQr(revSnap);
+    expect(revEncoded.length).toBeLessThan(800);
+    expect(decodeRpcQr(revEncoded)).toEqual(revSnap);
+  });
+
+  it('rejects invalid prefixes and corrupt data', () => {
+    expect(() => decodeRpcQr('https://example.com')).toThrow();
+    expect(() => decodeRpcQr('E1:AA')).toThrow();
+  });
+});
+
+describe('qrCodec W1 minimal SDP compression', () => {
+  it('compresses and reconstructs a DataChannel SDP with mDNS host candidates', () => {
+    const sampleOffer: RTCSessionDescriptionInit = {
+      type: 'offer',
+      sdp: [
+        'v=0',
+        'o=- 5249210485 2 IN IP4 127.0.0.1',
+        's=-',
+        't=0 0',
+        'a=group:BUNDLE 0',
+        'm=application 9 UDP/DTLS/SCTP webrtc-datachannel',
+        'c=IN IP4 0.0.0.0',
+        'a=ice-ufrag:AbCd',
+        'a=ice-pwd:1234567890abcdefghijklmn',
+        'a=fingerprint:sha-256 AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99',
+        'a=setup:actpass',
+        'a=mid:0',
+        'a=sctp-port:5000',
+        'a=candidate:1234 1 udp 2122260223 192.168.1.42 54321 typ host generation 0 ufrag AbCd network-id 1',
+        'a=candidate:5678 1 udp 2122194687 1f4712db-ea17.local 54322 typ host generation 0',
+        'a=candidate:9999 1 udp 1686052607 203.0.113.5 54323 typ srflx raddr 192.168.1.42 rport 54321',
+        '',
+      ].join('\r\n'),
+    };
+
+    const compressed = compressSdp(sampleOffer);
+    expect(compressed.startsWith('W1:')).toBe(true);
+    expect(compressed.length).toBeLessThan(480);
+
+    const restored = decompressSdp(compressed);
+    expect(restored.type).toBe('offer');
+    expect(restored.sdp).toContain('a=ice-ufrag:AbCd');
+    expect(restored.sdp).toContain('a=ice-pwd:1234567890abcdefghijklmn');
+    expect(restored.sdp).toContain('192.168.1.42 54321 typ host');
+    expect(restored.sdp).toContain('1f4712db-ea17.local 54322 typ host');
+    expect(restored.sdp).not.toContain('typ srflx');
+    expect(restored.sdp).toContain('a=sctp-port:5000');
+  });
+});
