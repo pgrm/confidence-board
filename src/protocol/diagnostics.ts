@@ -77,6 +77,8 @@ const GITHUB_ISSUES_NEW_URL = 'https://github.com/pgrm/confidence-board/issues/n
 
 const IPV4_RE = /^(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
 const IPV4_INLINE_RE = /\b(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}\b/g;
+const UA_PRODUCT_PREFIX_RE =
+  /(?:^|\s)(?:Chrome|Chromium|Edg|EdgA|EdgiOS|CriOS|FxiOS|Firefox|Safari|Version|OPR|SamsungBrowser)\/$/i;
 const MDNS_INLINE_RE = /\b[a-z0-9-]+\.local\b/gi;
 const IPV6_INLINE_RE =
   /(^|[^a-z0-9:])((?:[0-9a-f]{1,4}:){1,7}:(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*)?|::(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*)?|(?:[0-9a-f]{1,4}:){4,7}[0-9a-f]{1,4})(?=$|[^a-z0-9:])/gi;
@@ -118,7 +120,13 @@ export function redactSensitiveText(input: string, maxLen = 240): string {
   const scrubbed = input
     .replace(TOKEN_INLINE_RE, '[token]')
     .replace(MDNS_INLINE_RE, 'mdns:.local')
-    .replace(IPV4_INLINE_RE, (m) => anonymizeHostAddress(m))
+    .replace(IPV4_INLINE_RE, (m, offset: number, full: string) => {
+      // Preserve only known browser User-Agent version tokens like Chrome/134.0.0.0
+      if (UA_PRODUCT_PREFIX_RE.test(full.slice(Math.max(0, offset - 20), offset))) {
+        return m;
+      }
+      return anonymizeHostAddress(m);
+    })
     .replace(IPV6_INLINE_RE, (_m, prefix: string, addr: string) => `${prefix}${anonymizeHostAddress(addr)}`)
     .replace(/```/g, "'''");
   return scrubbed.length > maxLen ? scrubbed.slice(0, maxLen) : scrubbed;

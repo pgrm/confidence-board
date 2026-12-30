@@ -643,11 +643,35 @@ async function run() {
       await p6a.getByText('Live Wi-Fi Connected').waitFor({ timeout: 5000 });
       await p6b.getByText('Live Wi-Fi Connected').waitFor({ timeout: 5000 });
 
-      // Live profile editing over WebRTC: Alice renames to Alicia & picks a free color; Host updates live
+      // Bidirectional live profile editing over WebRTC:
+      // 1) Alice renames to Alicia + picks an unused swatch -> Host updates live
       await p6a.getByRole('button', { name: 'Edit name and color' }).click();
       await p6a.getByLabel('Player name').fill('Alicia');
+      const freeAliceSwatch = p6a.locator('.swatch:not([disabled]):not(.selected)').first();
+      const chosenAliceColor = await freeAliceSwatch.evaluate((el) => getComputedStyle(el).backgroundColor);
+      await freeAliceSwatch.click();
       await p6a.getByRole('button', { name: 'Save' }).click();
       await h6.getByText('Alicia', { exact: true }).waitFor({ timeout: 5000 });
+      const hostAliceDot = await h6
+        .locator('.player-row', { hasText: 'Alicia' })
+        .locator('.seat-dot')
+        .evaluate((el) => getComputedStyle(el).backgroundColor);
+      assert.equal(hostAliceDot, chosenAliceColor, 'Host must show Alice updated color live');
+
+      // 2) Host edits Bob -> Bobby + picks an unused swatch -> Bob's phone updates live
+      await h6.getByRole('button', { name: 'Edit Bob name and color' }).click();
+      await h6.getByLabel('Player name').fill('Bobby');
+      const freeBobSwatch = h6.locator('form .swatch:not([disabled]):not(.selected)').first();
+      const chosenBobColor = await freeBobSwatch.evaluate((el) => getComputedStyle(el).backgroundColor);
+      await freeBobSwatch.click();
+      await h6.getByRole('button', { name: 'Save' }).click();
+      await h6.getByText('Bobby', { exact: true }).waitFor({ timeout: 5000 });
+      await p6b.locator('.pill', { hasText: 'Bobby' }).waitFor({ timeout: 5000 });
+      const bobPhoneDot = await p6b
+        .locator('.pill', { hasText: 'Bobby' })
+        .locator('.seat-dot')
+        .evaluate((el) => getComputedStyle(el).backgroundColor);
+      assert.equal(bobPhoneDot, chosenBobColor, 'Bob phone must show Host updated color live');
 
       // Play round 1 with BOTH phones connected over Live Wi-Fi
       await h6.getByRole('button', { name: /Start Game 1 \(3 Players\)/ }).click();

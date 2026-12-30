@@ -78,39 +78,28 @@ export function computeOwnedSeats(
       ? s.pendingBetTokens.byPlayerId
       : {};
 
-  if (snap && s.joined && snap.phase !== 'lobby') {
+  if (snap && s.joined) {
     const remoteOwned = snap.players.filter((p) => p.deviceId === s.deviceId);
-    if (remoteOwned.length === 0) {
-      const draftIds = new Set(s.seats.map((seat) => seat.id));
-      const seatExistsOnHost = snap.players.some((p) => draftIds.has(p.id));
-      if (seatExistsOnHost || wasRegisteredOnHost) {
-        return { ownedSeats: [], takenOverAll: true, tokenValues };
-      }
+    if (remoteOwned.length > 0) {
       return {
-        ownedSeats: s.seats.map((seat) => ({
-          id: seat.id,
-          name: truncateCodePoints(seat.name.trim(), MAX_NAME_LENGTH).trim() || 'Player',
-          color: seat.color,
-          deviceId: s.deviceId,
-          usedTokens: s.localUsedTokens[seat.id] ?? [],
-          score: 0,
-          pendingToken: pendingMap[seat.id],
+        ownedSeats: remoteOwned.map((p) => ({
+          ...p,
+          usedTokens: Array.from(
+            new Set([...p.usedTokens, ...(s.localUsedTokens[p.id] ?? [])]),
+          ),
+          pendingToken: pendingMap[p.id],
         })),
         takenOverAll: false,
         tokenValues,
       };
     }
-    return {
-      ownedSeats: remoteOwned.map((p) => ({
-        ...p,
-        usedTokens: Array.from(
-          new Set([...p.usedTokens, ...(s.localUsedTokens[p.id] ?? [])]),
-        ),
-        pendingToken: pendingMap[p.id],
-      })),
-      takenOverAll: false,
-      tokenValues,
-    };
+    if (snap.phase !== 'lobby') {
+      const draftIds = new Set(s.seats.map((seat) => seat.id));
+      const seatExistsOnHost = snap.players.some((p) => draftIds.has(p.id));
+      if (seatExistsOnHost || wasRegisteredOnHost) {
+        return { ownedSeats: [], takenOverAll: true, tokenValues };
+      }
+    }
   }
 
   return {
@@ -133,6 +122,7 @@ export interface SnapshotMergeResult {
   nextSession?: PlayerSession;
   ownedChanged?: boolean;
   keepOwnedIds?: Set<string>;
+  profileChangedByHost?: boolean;
   isNewGame?: boolean;
   nextGameNum?: number;
   registeredOnHost?: boolean;
@@ -163,13 +153,18 @@ export function mergeHostSnapshot(
     };
   }
 
+  const remoteOwned = incoming.players.filter((p) => p.deviceId === prev.deviceId);
+  const registeredOnHost = remoteOwned.length > 0;
+  const syncedSeats = registeredOnHost
+    ? remoteOwned.map((p) => ({ id: p.id, name: p.name, color: p.color }))
+    : prev.seats;
   const prevOwnedIds =
     prev.snapshot && prev.snapshot.phase !== 'lobby'
       ? prev.snapshot.players.filter((p) => p.deviceId === prev.deviceId).map((p) => p.id)
       : prev.seats.map((s) => s.id);
   const nextOwnedIds =
-    incoming.phase !== 'lobby'
-      ? incoming.players.filter((p) => p.deviceId === prev.deviceId).map((p) => p.id)
+    incoming.phase !== 'lobby' || registeredOnHost
+      ? remoteOwned.map((p) => p.id)
       : prev.seats.map((s) => s.id);
 
   const ownedChanged =
@@ -201,7 +196,18 @@ export function mergeHostSnapshot(
       (incoming.round > prev.pendingBetTokens.round ||
         (incoming.round === prev.pendingBetTokens.round && isSettledRound)));
 
-  const registeredOnHost = incoming.players.some((p) => p.deviceId === prev.deviceId);
+  const profileChangedByHost =
+    registeredOnHost &&
+    (remoteOwned.length !== prev.seats.length ||
+      remoteOwned.some((p) => {
+        const local = prev.seats.find((s) => s.id === p.id);
+        return (
+          !local ||
+          local.name !== p.name ||
+          local.color.toLowerCase() !== p.color.toLowerCase()
+        );
+      }));
+
   const sameRoom = !prev.roomId || prev.roomId.toUpperCase() === incomingRoom;
   const nextWasRegistered =
     (sameRoom ? Boolean(prev.wasRegisteredOnHost || wasRegisteredOnHost) : false) ||
@@ -211,6 +217,7 @@ export function mergeHostSnapshot(
   const nextSession: PlayerSession = {
     ...prev,
     roomId: incomingRoom,
+    seats: syncedSeats,
     snapshot: normalizedIncoming,
     localUsedTokens: nextUsed,
     pendingBetTokens: shouldClearPending ? undefined : prev.pendingBetTokens,
@@ -230,6 +237,7 @@ export function mergeHostSnapshot(
     nextSession,
     ownedChanged,
     keepOwnedIds: new Set(nextOwnedIds),
+    profileChangedByHost,
     isNewGame,
     nextGameNum,
     registeredOnHost,

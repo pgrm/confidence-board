@@ -124,6 +124,9 @@ export function PlayerLobby({
                   )}
                 </div>
               </label>
+              <span className="tiny" style={{ fontWeight: 600 }}>
+                {seats.length === 1 ? 'Your color' : `Player ${idx + 1} color`}
+              </span>
               <ColorSwatchPicker
                 selected={seat.color}
                 onChange={(color) => onUpdateSeat(idx, { color })}

@@ -209,7 +209,7 @@ export function HostLobby({
             if (editingPlayerId === p.id) {
               return (
                 <PlayerProfileEditor
-                  key={p.id}
+                  key={`${p.id}:${p.name}:${p.color}`}
                   title={`Edit ${p.name}`}
                   initialName={p.name}
                   initialColor={p.color}
@@ -258,9 +258,9 @@ export function HostLobby({
                     type="button"
                     className="btn-sm"
                     onClick={() => setEditingPlayerId(p.id)}
-                    aria-label={`Edit ${p.name}`}
+                    aria-label={`Edit ${p.name} name and color`}
                   >
-                    ✏️ Edit
+                    ✏️ Name / Color
                   </button>
                   {canRemove && (
                     <button

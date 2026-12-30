@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { normalizeColor } from '../engine/helpers';
-import { loadUserPreferences, saveUserPreferences } from '../protocol/preferences';
+import { saveUserPreferences } from '../protocol/preferences';
 import { extractOfferPayload } from '../protocol/qrLink';
 import type { PlayerSession } from '../protocol/storage';
 import type { QrPayload } from '../session/deps';
@@ -16,6 +16,7 @@ import { NumberLineBoard } from './shared/NumberLineBoard';
 import { PlayerProfileEditor } from './shared/PlayerProfileEditor';
 import { SeatInputSection } from './shared/SeatInputSection';
 import { StandingsCard } from './shared/StandingsCard';
+import { WakeLockConfirmAlert } from './shared/WakeLockConfirmAlert';
 import { useWakeLock } from './shared/useWakeLock';
 
 export interface IncomingPlayerInvite {
@@ -63,21 +64,34 @@ export function PlayerView({
   const [scanOfferOpen, setScanOfferOpen] = useState(false);
   const [joining, setJoining] = useState(false);
   const [editingProfiles, setEditingProfiles] = useState(false);
+  const [confirmDisableWakeLock, setConfirmDisableWakeLock] = useState(false);
   const [rpcQrModal, setRpcQrModal] = useState<QrPayload | null>(null);
   const lastHandledInviteIdRef = useRef<number | null>(null);
+  const prevRtcOpenRef = useRef(false);
   const wakeLock = useWakeLock(session.joined);
 
   useEffect(() => {
-    if (!wakeLock.supported || !session.joined) return;
-    if (loadUserPreferences().wakeLockEnabled && !wakeLock.enabled) {
-      wakeLock.toggle();
+    const activeRtc = session.joined && isRtcOpen;
+    const becameOpen = activeRtc && !prevRtcOpenRef.current;
+    prevRtcOpenRef.current = activeRtc;
+    if (becameOpen && wakeLock.supported) {
+      wakeLock.setEnabled(true);
+    }
+    if (!activeRtc) {
+      setConfirmDisableWakeLock(false);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [session.joined]);
+  }, [session.joined, isRtcOpen, wakeLock.supported, wakeLock.setEnabled]);
 
   const handleToggleWakeLock = () => {
-    saveUserPreferences({ wakeLockEnabled: !wakeLock.enabled });
-    wakeLock.toggle();
+    if (wakeLock.enabled && isRtcOpen) {
+      setConfirmDisableWakeLock(true);
+      return;
+    }
+    setConfirmDisableWakeLock(false);
+    const nextEnabled = !wakeLock.enabled;
+    saveUserPreferences({ wakeLockEnabled: nextEnabled });
+    wakeLock.setEnabled(nextEnabled);
   };
 
   useEffect(() => {
@@ -193,6 +207,18 @@ export function PlayerView({
             onLeave={handleLeave}
           />
 
+          {confirmDisableWakeLock && wakeLock.enabled && isRtcOpen && (
+            <WakeLockConfirmAlert
+              message="Turning off Keep Awake lets your phone lock, which usually drops Live Wi-Fi."
+              onKeepOn={() => setConfirmDisableWakeLock(false)}
+              onDisableAnyway={() => {
+                saveUserPreferences({ wakeLockEnabled: false });
+                wakeLock.setEnabled(false);
+                setConfirmDisableWakeLock(false);
+              }}
+            />
+          )}
+
           {editingProfiles && ownedSeats.length > 0 && (
             <div className="card stack">
               <div className="row-between">
@@ -213,7 +239,7 @@ export function PlayerView({
                 );
                 return (
                   <PlayerProfileEditor
-                    key={seat.id}
+                    key={`${seat.id}:${seat.name}:${seat.color}`}
                     title={ownedSeats.length > 1 ? seat.name : undefined}
                     initialName={seat.name}
                     initialColor={seat.color}

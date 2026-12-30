@@ -15,7 +15,11 @@ import { encodeRpcQr } from '../src/protocol/qrCodec';
 import { buildOfferQrLink, buildSyncQrLink } from '../src/protocol/qrLink';
 import { compressSdp } from '../src/protocol/sdpCodec';
 import { saveHostState, savePlayerSession } from '../src/protocol/storage';
-import { createDefaultPlayerSession } from '../src/session/playerController';
+import { PlayerController, createDefaultPlayerSession } from '../src/session/playerController';
+import * as sessionHooks from '../src/session/hooks';
+import { HostController } from '../src/session/hostController';
+import { HostView } from '../src/ui/HostView';
+import { PlayerView } from '../src/ui/PlayerView';
 import { QrScanModal } from '../src/ui/QrModal';
 import { AlertBanner } from '../src/ui/shared/AlertBanner';
 import { DiagnosticsModal } from '../src/ui/shared/DiagnosticsModal';
@@ -828,5 +832,140 @@ describe('UI integration flows', () => {
     expect(screen.getByText(/Final Standings/)).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Leave Table' }));
     expect(screen.getByRole('button', { name: 'Create Table (Host)' })).toBeInTheDocument();
+  });
+
+  it('auto-enables Wake Lock when WebRTC connects on Host and warns before disabling', async () => {
+    const user = userEvent.setup();
+    const requestMock = vi.fn(async () => ({
+      released: false,
+      release: async () => {},
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    }));
+    Object.defineProperty(navigator, 'wakeLock', {
+      configurable: true,
+      value: { request: requestMock },
+    });
+
+    let room = createInitialRoom('Alice');
+    room = applyClientRpc(room, {
+      v: 1,
+      roomId: room.roomId,
+      deviceId: 'd_bob',
+      seq: 1,
+      authToken: 'secret_bob_1234',
+      type: 'JOIN_DEVICE',
+      transport: 'webrtc',
+      label: 'Bob Phone',
+      players: [{ id: 'p_bob', name: 'Bob', color: '#f59e0b' }],
+    }).state;
+    const ctrl = new HostController(room);
+    const liveView = {
+      ...ctrl.getViewSnapshot(),
+      state: {
+        ...ctrl.getViewSnapshot().state,
+        devices: {
+          ...ctrl.getViewSnapshot().state.devices,
+          d_bob: {
+            ...ctrl.getViewSnapshot().state.devices['d_bob']!,
+            connected: true,
+          },
+        },
+      },
+    };
+    const spy = vi.spyOn(sessionHooks, 'useHostController').mockReturnValue({
+      controller: ctrl,
+      view: liveView,
+    });
+
+    try {
+      render(<HostView initialState={room} onExit={() => {}} />);
+      const onBtn = await screen.findByRole('button', { name: 'Keep Awake: On' });
+      expect(onBtn).toHaveAttribute('aria-pressed', 'true');
+
+      // Clicking Keep Awake: On while WebRTC peer is connected must warn before disabling
+      await user.click(onBtn);
+      expect(
+        screen.getByText(/Turning off Keep Awake lets this device lock/),
+      ).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Keep Awake: On' })).toHaveAttribute(
+        'aria-pressed',
+        'true',
+      );
+
+      // Keep Awake On cancels warning
+      await user.click(screen.getByRole('button', { name: 'Keep Awake On' }));
+      expect(
+        screen.queryByText(/Turning off Keep Awake lets this device lock/),
+      ).not.toBeInTheDocument();
+
+      // Disable Anyway actually disables Wake Lock
+      await user.click(screen.getByRole('button', { name: 'Keep Awake: On' }));
+      await user.click(screen.getByRole('button', { name: 'Disable Anyway' }));
+      expect(await screen.findByRole('button', { name: 'Keep Awake: Off' })).toHaveAttribute(
+        'aria-pressed',
+        'false',
+      );
+    } finally {
+      spy.mockRestore();
+      ctrl.dispose();
+      Reflect.deleteProperty(navigator, 'wakeLock');
+    }
+  });
+
+  it('auto-enables Wake Lock on PlayerView when WebRTC opens and warns before disabling', async () => {
+    const user = userEvent.setup();
+    const requestMock = vi.fn(async () => ({
+      released: false,
+      release: async () => {},
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    }));
+    Object.defineProperty(navigator, 'wakeLock', {
+      configurable: true,
+      value: { request: requestMock },
+    });
+
+    const sess = createDefaultPlayerSession();
+    sess.roomId = 'ROOM1A';
+    sess.joined = true;
+    sess.transport = 'webrtc';
+    const ctrl = new PlayerController(sess);
+    const liveView = {
+      ...ctrl.getViewSnapshot(),
+      rtcStatus: 'open' as const,
+      isRtcOpen: true,
+      needsReconnect: false,
+    };
+    const spy = vi.spyOn(sessionHooks, 'usePlayerController').mockReturnValue({
+      controller: ctrl,
+      view: liveView,
+    });
+
+    try {
+      render(<PlayerView initialSession={sess} onExit={() => {}} />);
+      const onBtn = await screen.findByRole('button', { name: 'Keep Awake: On' });
+      expect(onBtn).toHaveAttribute('aria-pressed', 'true');
+
+      await user.click(onBtn);
+      expect(
+        screen.getByText(/Turning off Keep Awake lets your phone lock/),
+      ).toBeInTheDocument();
+      await user.click(screen.getByRole('button', { name: 'Keep Awake On' }));
+      expect(
+        screen.queryByText(/Turning off Keep Awake lets your phone lock/),
+      ).not.toBeInTheDocument();
+
+      await user.click(screen.getByRole('button', { name: 'Keep Awake: On' }));
+      await user.click(screen.getByRole('button', { name: 'Disable Anyway' }));
+      expect(await screen.findByRole('button', { name: 'Keep Awake: Off' })).toHaveAttribute(
+        'aria-pressed',
+        'false',
+      );
+    } finally {
+      spy.mockRestore();
+      ctrl.dispose();
+      Reflect.deleteProperty(navigator, 'wakeLock');
+    }
   });
 });

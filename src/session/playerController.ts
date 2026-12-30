@@ -413,6 +413,8 @@ export class PlayerController {
       value: encodeRpcQr(rpc),
       kind: 'join_return',
     };
+    this.lastBatchQr = qr;
+    this.emit();
     return { error: null, qr };
   }
 
@@ -499,6 +501,7 @@ export class PlayerController {
   }
 
   private applySnapshot(incoming: HostSnapshot): string | null {
+    const prevSnap = this.session.snapshot;
     const merged = mergeHostSnapshot(this.session, incoming, this.wasRegisteredOnHost);
     if (merged.error || !merged.nextSession) {
       return merged.error ?? 'Received malformed Host snapshot.';
@@ -536,11 +539,16 @@ export class PlayerController {
 
     this.updateSession(merged.nextSession);
 
+    const revertedOnSameRev = Boolean(
+      prevSnap && incoming.rev === prevSnap.rev && merged.profileChangedByHost,
+    );
     this.flash(
-      'success',
-      merged.isNewGame
-        ? `Game ${merged.nextGameNum} ready! Tokens reset.`
-        : `Synced! Round ${incoming.round || 'Lobby'} · ${incoming.phase.replace('_', ' ')}`,
+      revertedOnSameRev ? 'warn' : 'success',
+      revertedOnSameRev
+        ? "Synced with Host — a name or color change wasn't accepted (color may already be taken)."
+        : merged.isNewGame
+          ? `Game ${merged.nextGameNum} ready! Tokens reset.`
+          : `Synced! Round ${incoming.round || 'Lobby'} · ${incoming.phase.replace('_', ' ')}`,
     );
     return null;
   }

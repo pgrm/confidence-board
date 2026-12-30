@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { parseSmartNumber } from '../engine/numberParser';
 import {
   ROUND_MODE_LABELS,
@@ -22,6 +22,7 @@ import { ModeChoiceGrid } from './shared/ModeChoiceGrid';
 import { NumberLineBoard } from './shared/NumberLineBoard';
 import { SeatInputSection } from './shared/SeatInputSection';
 import { StandingsCard } from './shared/StandingsCard';
+import { WakeLockConfirmAlert } from './shared/WakeLockConfirmAlert';
 import { useWakeLock } from './shared/useWakeLock';
 
 interface HostViewProps {
@@ -45,19 +46,38 @@ export function HostView({ initialState, onOpenDiagnostics, onExit }: HostViewPr
   const [midGameRepairOpen, setMidGameRepairOpen] = useState(false);
   const [reconnectTargetLabel, setReconnectTargetLabel] = useState<string | null>(null);
   const [confirmEndTable, setConfirmEndTable] = useState(false);
+  const [confirmDisableWakeLock, setConfirmDisableWakeLock] = useState(false);
   const [seatsDrawerOpen, setSeatsDrawerOpen] = useState(false);
   const [correctAnswerInput, setCorrectAnswerInput] = useState('');
   const [correctNumberRaw, setCorrectNumberRaw] = useState('');
   const [confirmEmptyReveal, setConfirmEmptyReveal] = useState(false);
+  const prevHasLiveWebRtcRef = useRef(false);
 
-  // Restore saved Wake Lock preference on Host / Table Display
+  const hasLiveWebRtc = Object.values(state.devices).some(
+    (d) => !d.isHost && d.transport === 'webrtc' && d.connected,
+  );
+
+  // Restore saved Wake Lock preference on Table Display Only mode
   useEffect(() => {
-    if (!wakeLock.supported) return;
-    if (loadUserPreferences().wakeLockEnabled && !wakeLock.enabled) {
-      wakeLock.toggle();
+    if (!wakeLock.supported || !displayOnly) return;
+    if (loadUserPreferences().wakeLockEnabled) {
+      wakeLock.setEnabled(true);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Auto-enable Wake Lock whenever a Live Wi-Fi WebRTC peer connects
+  useEffect(() => {
+    const becameLive = hasLiveWebRtc && !prevHasLiveWebRtcRef.current;
+    prevHasLiveWebRtcRef.current = hasLiveWebRtc;
+    if (becameLive && wakeLock.supported) {
+      wakeLock.setEnabled(true);
+    }
+    if (!hasLiveWebRtc) {
+      setConfirmDisableWakeLock(false);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hasLiveWebRtc, wakeLock.supported, wakeLock.setEnabled]);
 
   // Auto-prepare the single unified Lobby Join QR whenever entering Lobby
   useEffect(() => {
@@ -75,9 +95,14 @@ export function HostView({ initialState, onOpenDiagnostics, onExit }: HostViewPr
   }, [state.round, state.phase, state.activeRound.mode]);
 
   const handleToggleWakeLock = () => {
+    if (wakeLock.enabled && hasLiveWebRtc) {
+      setConfirmDisableWakeLock(true);
+      return;
+    }
+    setConfirmDisableWakeLock(false);
     const nextEnabled = !wakeLock.enabled;
     saveUserPreferences({ wakeLockEnabled: nextEnabled });
-    wakeLock.toggle();
+    wakeLock.setEnabled(nextEnabled);
   };
 
   const offlinePlayerIds = new Set(
@@ -157,6 +182,18 @@ export function HostView({ initialState, onOpenDiagnostics, onExit }: HostViewPr
         wakeLock={{ ...wakeLock, toggle: handleToggleWakeLock }}
         onToggleDrawer={() => setSeatsDrawerOpen((v) => !v)}
       />
+
+      {confirmDisableWakeLock && wakeLock.enabled && hasLiveWebRtc && (
+        <WakeLockConfirmAlert
+          message="Turning off Keep Awake lets this device lock, which disconnects connected Live Wi-Fi players."
+          onKeepOn={() => setConfirmDisableWakeLock(false)}
+          onDisableAnyway={() => {
+            saveUserPreferences({ wakeLockEnabled: false });
+            wakeLock.setEnabled(false);
+            setConfirmDisableWakeLock(false);
+          }}
+        />
+      )}
 
       <HostDisconnectBanner
         disconnectedDevices={view.disconnectedDevices}

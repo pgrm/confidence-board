@@ -485,7 +485,15 @@ export class LocalWebRtcPeer {
     if (this.closed) throw new Error('Peer closed.');
     await this.pc.setRemoteDescription(answerDesc);
     if (this.closed) throw new Error('Peer closed.');
-    logDiag('info', 'webrtc', 'acceptAnswer:applied', { peerId: this.peerId });
+    const remoteStats = inspectSdpCandidates(answerDesc.sdp ?? '');
+    logDiag('info', 'webrtc', 'acceptAnswer:applied', {
+      peerId: this.peerId,
+      remoteKeptUdpHost: remoteStats.keptUdpHost,
+      remoteIpv4Lan: remoteStats.ipv4Lan,
+      remoteMdnsLocal: remoteStats.mdnsLocal,
+      remoteIpv4Other: remoteStats.ipv4Other,
+      remoteIpv6Global: remoteStats.ipv6Global,
+    });
     this.emitStatus('connecting');
   }
 

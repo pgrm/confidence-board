@@ -600,14 +600,17 @@ export function App() {
                   onChange={(e) => setHostName(e.target.value)}
                 />
               </label>
-              <ColorSwatchPicker
-                selected={hostColor}
-                onChange={(c) => {
-                  setHostColor(c);
-                  saveUserPreferences({ hostColor: c });
-                }}
-                ariaPrefix="Host color"
-              />
+              <div className="field" style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                <span className="tiny" style={{ fontWeight: 600 }}>Your color</span>
+                <ColorSwatchPicker
+                  selected={hostColor}
+                  onChange={(c) => {
+                    setHostColor(c);
+                    saveUserPreferences({ hostColor: c });
+                  }}
+                  ariaPrefix="Host color"
+                />
+              </div>
               <button type="submit" className="btn-primary btn-block">
                 Create Table (Host)
               </button>

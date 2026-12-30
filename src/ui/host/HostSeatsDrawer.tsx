@@ -62,7 +62,7 @@ export function HostSeatsDrawer({
           if (editingPlayerId === p.id) {
             return (
               <PlayerProfileEditor
-                key={p.id}
+                key={`${p.id}:${p.name}:${p.color}`}
                 title={`Edit ${p.name}`}
                 initialName={p.name}
                 initialColor={p.color}
@@ -100,9 +100,10 @@ export function HostSeatsDrawer({
                 <button
                   type="button"
                   className="btn-sm"
+                  title="Edit name & color"
                   onClick={() => setEditingPlayerId(p.id)}
                 >
-                  ✏️ Edit
+                  ✏️ Name / Color
                 </button>
                 {isWifiOffline && (
                   <button

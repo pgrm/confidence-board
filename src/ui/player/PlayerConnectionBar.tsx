@@ -74,7 +74,7 @@ export function PlayerConnectionBar({
               onClick={onEditProfile}
               aria-label="Edit name and color"
             >
-              ✏️ Edit Name
+              ✏️ Name &amp; Color
             </button>
           )}
         </div>

@@ -491,6 +491,10 @@ export class HostController {
     const res = applyClientRpc(this.state, rpc, this.deps.clock.now(), this.deps.ids.nextId);
     if (!res.accepted) {
       const err = res.error ?? 'Rejected update.';
+      const activePeer = this.peerPool.activePeers.get(rpc.deviceId);
+      if (activePeer?.isOpen) {
+        activePeer.send(buildHostSnapshot(this.state));
+      }
       this.flash('error', err);
       return { error: err };
     }

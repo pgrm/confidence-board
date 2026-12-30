@@ -55,6 +55,7 @@ export function PlayerProfileEditor({
           }}
         />
       </label>
+      <span className="tiny" style={{ fontWeight: 600 }}>Color</span>
       <ColorSwatchPicker
         selected={color}
         onChange={(c) => {

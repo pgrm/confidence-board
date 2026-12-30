@@ -1591,6 +1591,128 @@ describe('PlayerController deep module', () => {
     }
   });
 
+  it('syncs profile name/color bidirectionally in Lobby and reconciles rejected UPDATE_PROFILE', async () => {
+    const storage1 = createMemoryStorage();
+    const storage2 = createMemoryStorage();
+    const { factory, peers } = createFakePeerFactory();
+    const { compressSdp } = await import('../src/protocol/sdpCodec');
+    const answerSdp =
+      [
+        'v=0',
+        'o=- 1 2 IN IP4 127.0.0.1',
+        's=-',
+        't=0 0',
+        'a=group:BUNDLE 0',
+        'm=application 9 UDP/DTLS/SCTP webrtc-datachannel',
+        'c=IN IP4 0.0.0.0',
+        'a=ice-ufrag:AbCd1234',
+        'a=ice-pwd:EfGh5678IjKl9012MnOp3456',
+        'a=fingerprint:sha-256 00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF',
+        'a=setup:active',
+        'a=mid:0',
+        'a=sctp-port:5000',
+        'a=candidate:1 1 udp 2122260223 192.168.1.42 54321 typ host',
+        'a=end-of-candidates',
+      ].join('\r\n') + '\r\n';
+    const realAnswer = compressSdp({ type: 'answer', sdp: answerSdp });
+    const realOffer = compressSdp({ type: 'offer', sdp: answerSdp.replace('active', 'actpass') });
+
+    const origCreate = factory.create;
+    factory.create = (cb) => {
+      const p = origCreate(cb) as FakePeer;
+      p.answerToken = realAnswer;
+      return p;
+    };
+
+    const host = new HostController(createInitialRoom('Host', '#38bdf8'), {
+      storage: createMemoryStorage(),
+      peers: factory,
+      getBaseUrl: () => 'https://pgrm.github.io/confidence-board/',
+      nextOfferDelayMs: 0,
+    });
+    const roomId = host.getViewSnapshot().state.roomId;
+    await host.prepareLobbyJoinQr();
+    const hostPeer1 = peers[peers.length - 1]!;
+
+    const p1 = new PlayerController(createDefaultPlayerSession(undefined, storage1), {
+      storage: storage1,
+      peers: factory,
+    });
+    p1.setPendingOffer({ token: realOffer, roomId });
+    p1.updateSeatDraft(0, { name: 'Alice', color: '#f59e0b' });
+    const r1 = await p1.joinUnified();
+    const p1ClientPeer = peers[peers.length - 1]!;
+    expect(await host.ingestReturnOrClientQr(r1!.value)).toBeNull();
+    hostPeer1.simulateOpen();
+    p1ClientPeer.simulateOpen();
+
+    // Wire bidirectional live DataChannel delivery
+    const flushSnapshots = (fromHost: FakePeer, toClient: FakePeer) => {
+      const last = fromHost.sent[fromHost.sent.length - 1];
+      if (last) toClient.simulateMessage(last as import('../src/engine/types').HostSnapshot);
+    };
+    const hostPeer2 = peers[peers.length - 1]!;
+
+    // Phone 2 joins with Alice's color -> Host auto-adjusts & Phone 2 Lobby reflects assigned color
+    const p2 = new PlayerController(createDefaultPlayerSession(undefined, storage2), {
+      storage: storage2,
+      peers: factory,
+    });
+    p2.setPendingOffer({ token: realOffer, roomId });
+    p2.updateSeatDraft(0, { name: 'Bob', color: '#f59e0b' });
+    const r2 = await p2.joinUnified();
+    const p2ClientPeer = peers[peers.length - 1]!;
+    expect(await host.ingestReturnOrClientQr(r2!.value)).toBeNull();
+    hostPeer2.simulateOpen();
+    p2ClientPeer.simulateOpen();
+    flushSnapshots(hostPeer2, p2ClientPeer);
+    flushSnapshots(hostPeer1, p1ClientPeer);
+
+    const hostBob = host.getViewSnapshot().state.players.find((p) => p.name === 'Bob')!;
+    expect(hostBob.color.toLowerCase()).not.toBe('#f59e0b');
+    expect(p2.getViewSnapshot().ownedSeats[0]!.color).toBe(hostBob.color);
+
+    // Host edits Bob's name & color in Lobby -> Bob's Lobby ownedSeats & session.seats update immediately
+    expect(host.updatePlayerProfile(hostBob.id, { name: 'Bobby', color: '#84cc16' })).toBeNull();
+    flushSnapshots(hostPeer2, p2ClientPeer);
+    expect(p2.getViewSnapshot().ownedSeats[0]!.name).toBe('Bobby');
+    expect(p2.getViewSnapshot().ownedSeats[0]!.color).toBe('#84cc16');
+    expect(p2.getViewSnapshot().session.seats[0]!.name).toBe('Bobby');
+
+    // Phone 1 sends stale conflicting UPDATE_PROFILE -> Host rejects & sends authoritative snapshot back
+    const aliceId = p1.getViewSnapshot().ownedSeats[0]!.id;
+    const prevSent = hostPeer1.sent.length;
+    hostPeer1.simulateMessage({
+      v: 1,
+      roomId,
+      deviceId: p1.getViewSnapshot().session.deviceId,
+      seq: 99,
+      authToken: p1.getViewSnapshot().session.authToken,
+      type: 'UPDATE_PROFILE',
+      players: [{ id: aliceId, name: 'AliceBad', color: '#84cc16' }],
+    });
+    expect(hostPeer1.sent.length).toBeGreaterThan(prevSent);
+    // Simulate optimistic local color drift on p1 (stale snapshot) before receiving Host's authoritative same-rev snapshot
+    const curP1 = p1.getViewSnapshot().session;
+    p1ClientPeer.simulateMessage({
+      ...curP1.snapshot!,
+      players: curP1.snapshot!.players.map((pl) =>
+        pl.id === aliceId ? { ...pl, name: 'AliceBad', color: '#84cc16' } : pl,
+      ),
+    });
+    expect(p1.getViewSnapshot().ownedSeats[0]!.name).toBe('AliceBad');
+    p1ClientPeer.simulateMessage(
+      hostPeer1.sent[hostPeer1.sent.length - 1] as import('../src/engine/types').HostSnapshot,
+    );
+    expect(p1.getViewSnapshot().ownedSeats[0]!.name).toBe('Alice');
+    expect(p1.getViewSnapshot().ownedSeats[0]!.color).toBe('#f59e0b');
+    expect(p1.getViewSnapshot().banner?.kind).toBe('warn');
+
+    host.dispose();
+    p1.dispose();
+    p2.dispose();
+  });
+
   it('AsyncAttemptGuard invalidates superseded generations and tracks disposal', () => {
     const g = new AsyncAttemptGuard();
     const g1 = g.begin();

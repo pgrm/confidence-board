@@ -58,6 +58,7 @@ export function AddLocalSeatForm({
           + Add
         </button>
       </div>
+      <span className="tiny" style={{ fontWeight: 600 }}>Color</span>
       <ColorSwatchPicker
         selected={color}
         onChange={setColor}
