@@ -1,0 +1,37 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+version: 2
+language: "en-US"
+early_access: false
+tone_instructions: "Be concise, direct, and technical. Focus on real correctness bugs, security/validation issues, WebRTC/offline edge cases, and test gaps rather than stylistic nitpicks."
+
+reviews:
+  profile: "assertive"
+  request_changes_workflow: false
+  high_level_summary: true
+  sequence_diagrams: false
+  poem: false
+  review_status: true
+  collapse_walkthrough: true
+  auto_review:
+    enabled: true
+    drafts: false
+    base_branches:
+      - "main"
+  path_filters:
+    - "!**/package-lock.json"
+    - "!dist/**"
+    - "!**/*.min.js"
+  path_instructions:
+    - path: "src/engine/**"
+      instructions: "Verify pure deterministic game-state invariants: single-use tokens, idempotent RPC replay dedupe, strict authToken/seat-ownership checks, prototype-pollution safety (hasOwn/isSafeId), and snapshot masking of secret picks."
+    - path: "src/protocol/**"
+      instructions: "Audit runtime schema validation, base64url/UTF-8 decoding bounds, CRLF injection defenses in SDP compression, loopback filtering, and WebRTC DataChannel lifecycle cleanup."
+    - path: "src/session/**"
+      instructions: "Check synchronous state ownership, React 19 StrictMode activate/deactivate safety, peer cleanup on reconnect or transport switch, monotonic snapshot rev/roomId checks, and pendingBetTokens flushing."
+    - path: "src/ui/**"
+      instructions: "Check accessibility (ARIA labels, dialog focus, role=alert/status), offline/QR-RPC fallback usability, camera stream cleanup, and dark/light theme contrast (especially QR pure-white quiet zones)."
+    - path: ".github/workflows/**"
+      instructions: "Verify least-privilege permissions, concurrency groups, Node 20 compatibility, and reliable headless Chromium E2E execution."
+
+chat:
+  enabled: true

@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -8,7 +9,21 @@ import { chromium } from 'playwright-core';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
 const VITE_BIN = path.join(REPO_ROOT, 'node_modules', '.bin', 'vite');
-const CHROMIUM_PATH = process.env.CHROMIUM_PATH || '/usr/bin/chromium';
+
+function findBrowserExecutable() {
+  const candidates = [
+    process.env.CHROMIUM_PATH,
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+    '/usr/bin/google-chrome',
+  ].filter(Boolean);
+  for (const bin of candidates) {
+    if (fs.existsSync(bin)) return bin;
+  }
+  return undefined;
+}
+
+const CHROMIUM_PATH = findBrowserExecutable();
 
 function pickFreePort() {
   return new Promise((resolve, reject) => {
@@ -104,7 +119,7 @@ async function run() {
 
   try {
     browser = await chromium.launch({
-      executablePath: CHROMIUM_PATH,
+      ...(CHROMIUM_PATH ? { executablePath: CHROMIUM_PATH } : {}),
       headless: true,
       args: ['--no-sandbox', '--disable-dev-shm-usage'],
     });
