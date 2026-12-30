@@ -1,4 +1,4 @@
-import fc from 'fast-check';
+import * as fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
 import { buildHostSnapshot, createInitialRoom } from '../src/engine/reducer';
 import { decodeRpcQr, encodeRpcQr } from '../src/protocol/qrCodec';
