@@ -211,7 +211,10 @@ function packMessage(msg: ClientRpc | HostSnapshot): unknown {
     nl,
     rev,
   ];
-  const hasWins = Boolean(msg.tableWins && Object.keys(msg.tableWins).length > 0);
+  const hasWins = Boolean(
+    msg.tableWins &&
+      msg.players.some((p) => (msg.tableWins![p.id] ?? 0) > 0),
+  );
   const gameNumber = msg.gameNumber && msg.gameNumber > 1 ? msg.gameNumber : undefined;
   if (gameNumber !== undefined || hasWins) {
     baseTuple.push(gameNumber ?? 1);
@@ -618,12 +621,19 @@ export function encodeCombinedReturnQr(
   joinRpc: Extract<ClientRpc, { type: 'JOIN_DEVICE' }>,
   answerToken: string,
 ): string {
+  if (!joinRpc || joinRpc.type !== 'JOIN_DEVICE') {
+    throw new Error('Combined Return QR requires a JOIN_DEVICE payload.');
+  }
   const cleanAnswer = answerToken.trim();
   if (!/^W1:[A-Za-z0-9_-]+$/.test(cleanAnswer)) {
     throw new Error('Invalid WebRTC Answer token for combined Return QR.');
   }
   const joinToken = encodeRpcQr(joinRpc);
-  return `${COMBINED_QR_PREFIX}${joinToken}.${cleanAnswer}`;
+  const combined = `${COMBINED_QR_PREFIX}${joinToken}.${cleanAnswer}`;
+  if (combined.length > MAX_COMBINED_QR_LENGTH) {
+    throw new Error('Combined Return QR exceeds maximum size.');
+  }
+  return combined;
 }
 
 export function decodeCombinedReturnQr(
@@ -641,6 +651,9 @@ export function decodeCombinedReturnQr(
     throw new Error('Malformed combined Return QR.');
   }
   const [joinToken, answerToken] = parts;
+  if (!/^E1:[A-Za-z0-9_-]+$/.test(joinToken) || !/^W1:[A-Za-z0-9_-]+$/.test(answerToken)) {
+    throw new Error('Malformed combined Return QR segments.');
+  }
   const decodedJoin = decodeRpcQr(joinToken);
   if (!isClientRpc(decodedJoin) || decodedJoin.type !== 'JOIN_DEVICE') {
     throw new Error('Combined Return QR is missing a valid player join payload.');
@@ -702,7 +715,9 @@ export function isHostSnapshot(msg: unknown): msg is HostSnapshot {
   if (msg['gameNumber'] !== undefined && !isSafeInt(msg['gameNumber'], 1)) return false;
   if (msg['tableWins'] !== undefined) {
     if (!isPlainObj(msg['tableWins'])) return false;
-    for (const [pid, w] of Object.entries(msg['tableWins'])) {
+    const entries = Object.entries(msg['tableWins']);
+    if (entries.length > MAX_PLAYERS_PER_ROOM * 4) return false;
+    for (const [pid, w] of entries) {
       if (!isSafeId(pid) || !isSafeInt(w, 0)) return false;
     }
   }

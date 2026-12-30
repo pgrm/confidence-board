@@ -14,12 +14,13 @@ export function AlertBanner({ banner, onDismiss, onOpenDiagnostics }: AlertBanne
       role={banner.kind === 'error' ? 'alert' : 'status'}
       style={{ flexWrap: 'wrap' }}
     >
-      <span>{banner.text}</span>
+      <span style={{ flex: '1 1 200px', minWidth: 0 }}>{banner.text}</span>
       <div className="row" style={{ gap: 6 }}>
         {banner.showDiagnostics && onOpenDiagnostics && (
           <button
             type="button"
             className="btn-sm"
+            aria-label="Open connection diagnostics"
             onClick={onOpenDiagnostics}
           >
             Why?

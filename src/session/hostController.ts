@@ -102,6 +102,7 @@ export class HostController {
   private activePairingSlotId: string | null = null;
   private lobbyQrError: string | null = null;
   private lobbyQrPreparing = false;
+  private lobbyQrPrepGen = 0;
   private disposed = false;
   private cachedSnapshot: HostViewSnapshot;
 
@@ -259,6 +260,11 @@ export class HostController {
         this.activePeers.delete(target.deviceId);
         peer.close();
       }
+      for (const [slotId, slot] of Array.from(this.pendingSlots.entries())) {
+        if (slot.boundDeviceId === target.deviceId) {
+          this.cleanupPendingSlot(slotId);
+        }
+      }
     }
     this.setState(next);
   }
@@ -363,7 +369,7 @@ export class HostController {
       }
     }
     this.setState(next);
-    this.flash('success', 'Game 1 started — remote device seats are now locked.');
+    this.flash('success', `Game ${next.gameNumber || 1} started — remote device seats are now locked.`);
   }
 
   selectMode(mode: RoundMode): void {
@@ -444,21 +450,25 @@ export class HostController {
   }
 
   // ---------------------------------------------------------------------------
-  // Incoming RPC Processing (Shared by WebRTC DataChannels & QR-RPC)
+  // Incoming RPC Processing (Shared by Live Wi-Fi & Offline QR)
   // ---------------------------------------------------------------------------
 
-  private applyIncomingRpc(rpc: ClientRpc, pendingSlot?: PendingSlot): string | null {
+  private applyIncomingRpc(
+    rpc: ClientRpc,
+    pendingSlot?: PendingSlot,
+  ): { error: string | null; duplicate?: boolean } {
     // Enforce WebRTC channel -> deviceId binding to block spoofing across peers
     if (pendingSlot && pendingSlot.boundDeviceId !== null) {
       if (rpc.type === 'JOIN_DEVICE' || rpc.deviceId !== pendingSlot.boundDeviceId) {
-        return 'Rejected spoofed or duplicate join on an already-bound WebRTC channel.';
+        return { error: 'Rejected spoofed or duplicate join on an already-bound Live Wi-Fi channel.' };
       }
     }
 
     const res = applyClientRpc(this.state, rpc, this.deps.clock.now(), this.deps.ids.nextId);
     if (!res.accepted) {
-      this.flash('error', res.error ?? 'Rejected RPC.');
-      return res.error ?? 'Rejected RPC.';
+      const err = res.error ?? 'Rejected update.';
+      this.flash('error', err);
+      return { error: err };
     }
 
     // Bind and promote pending WebRTC peer ONLY after JOIN_DEVICE succeeds
@@ -466,7 +476,7 @@ export class HostController {
     if (pendingSlot && rpc.type === 'JOIN_DEVICE') {
       const previous = this.activePeers.get(rpc.deviceId);
       if (res.duplicate && previous && previous.isOpen && previous !== pendingSlot.peer) {
-        return 'Rejected duplicate join while an active connection exists for this device.';
+        return { error: 'Rejected duplicate join while an active connection exists for this device.' };
       }
       pendingSlot.boundDeviceId = rpc.deviceId;
       this.pendingSlots.delete(pendingSlot.slotId);
@@ -509,7 +519,7 @@ export class HostController {
       this.flash('success', `Locked in ${rpc.entries.length} bet${rpc.entries.length === 1 ? '' : 's'} (hidden until Reveal).`);
     }
     this.emit();
-    return null;
+    return { error: null, duplicate: res.duplicate };
   }
 
   ingestClientQr(raw: string): string | null {
@@ -518,7 +528,7 @@ export class HostController {
       if (!isClientRpc(decoded)) {
         return 'That is a Host Sync QR, not a Player Return or Pick QR.';
       }
-      return this.applyIncomingRpc(decoded);
+      return this.applyIncomingRpc(decoded).error;
     } catch (err) {
       return err instanceof Error ? err.message : 'Could not decode QR code.';
     }
@@ -553,8 +563,17 @@ export class HostController {
 
     const { joinRpc, answerToken } = decoded;
     // Step 1: Register immediately in Offline QR mode so the player can play even if Wi-Fi fails
-    const regErr = this.applyIncomingRpc({ ...joinRpc, transport: 'qr' });
-    if (regErr) return regErr;
+    const reg = this.applyIncomingRpc({ ...joinRpc, transport: 'qr' });
+    if (reg.error) return reg.error;
+    // Do not steal/destroy the next player's pending Lobby Offer on duplicate scan!
+    if (reg.duplicate) return null;
+
+    // Close any stale open live peer when a higher-seq C1: resets transport to Offline QR
+    const existingPeer = this.activePeers.get(joinRpc.deviceId);
+    if (existingPeer) {
+      this.activePeers.delete(joinRpc.deviceId);
+      existingPeer.close();
+    }
 
     const names = joinRpc.players.map((p) => p.name).join(', ');
 
@@ -587,7 +606,12 @@ export class HostController {
 
     try {
       await slot.peer.acceptAnswerToken(answerToken);
-      if (this.disposed || !this.pendingSlots.has(slot.slotId)) {
+      if (this.disposed) return null;
+      if (!this.pendingSlots.has(slot.slotId)) {
+        // Peer may have promoted synchronously during acceptAnswerToken; still prepare next QR
+        if (this.state.phase === 'lobby') {
+          void this.prepareLobbyJoinQr(false);
+        }
         return null;
       }
       slot.step = 'connecting';
@@ -618,17 +642,18 @@ export class HostController {
         `${names} joined! Upgrading to Live Wi-Fi in the background...`,
       );
       if (this.state.phase === 'lobby') {
-        void this.prepareLobbyJoinQr(true);
+        void this.prepareLobbyJoinQr(false);
       }
       return null;
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to apply Answer SDP.';
       const stats = slot.peer.getDiagnostics?.().candidateStats ?? null;
       this.cleanupPendingSlot(slot.slotId);
+      const isOfferMismatch = /ufrag|state|remote|mismatch|already/i.test(msg);
       recordDiagnosis(
         classifyConnectionFailure({
           webrtcSupported: this.deps.peers.isSupported(),
-          stage: 'offer_mismatch',
+          stage: isOfferMismatch ? 'offer_mismatch' : 'sdp_or_api',
           candidateStats: stats,
           errorMessage: msg,
           now: this.deps.clock.now(),
@@ -640,7 +665,7 @@ export class HostController {
         true,
       );
       if (this.state.phase === 'lobby') {
-        void this.prepareLobbyJoinQr(true);
+        void this.prepareLobbyJoinQr(false);
       }
       return null;
     }
@@ -671,14 +696,17 @@ export class HostController {
       return;
     }
 
+    const gen = ++this.lobbyQrPrepGen;
     this.lobbyQrPreparing = true;
     this.lobbyQrError = null;
     this.emit();
     try {
       await this.startWebRtcPairing(true);
     } finally {
-      this.lobbyQrPreparing = false;
-      this.emit();
+      if (this.lobbyQrPrepGen === gen) {
+        this.lobbyQrPreparing = false;
+        this.emit();
+      }
     }
   }
 
@@ -731,13 +759,21 @@ export class HostController {
 
           if (status === 'open') {
             if (slot.boundDeviceId) {
+              // Drop upgrading peer if player was removed in Lobby before ICE finished
+              if (!hasOwn(this.state.devices, slot.boundDeviceId)) {
+                this.cleanupPendingSlot(slot.slotId);
+                return;
+              }
               // Promote pre-registered C1: peer to activePeers when Live Wi-Fi opens
               if (this.pendingSlots.has(slot.slotId)) {
                 if (slot.timeoutId) clearTimeout(slot.timeoutId);
+                const preNames = slot.preRegisteredNames;
+                slot.preRegisteredNames = undefined;
                 this.pendingSlots.delete(slot.slotId);
                 const prev = this.activePeers.get(slot.boundDeviceId);
                 if (prev && prev !== peer) prev.close();
                 this.activePeers.set(slot.boundDeviceId, peer);
+                const prevRev = this.state.rev;
                 const next = setDeviceTransport(
                   this.state,
                   slot.boundDeviceId,
@@ -746,9 +782,11 @@ export class HostController {
                   this.deps.clock.now(),
                 );
                 this.setState(next);
-                peer.send(buildHostSnapshot(this.state));
-                if (slot.preRegisteredNames) {
-                  this.flash('success', `${slot.preRegisteredNames} connected over Live Wi-Fi!`);
+                if (next.rev === prevRev) {
+                  peer.send(buildHostSnapshot(this.state));
+                }
+                if (preNames) {
+                  this.flash('success', `${preNames} connected over Live Wi-Fi!`);
                 }
                 return;
               }
@@ -801,27 +839,21 @@ export class HostController {
           try {
             if (!isClientRpc(msg)) return;
             const activeBound = slot.boundDeviceId;
-            if (activeBound && !slot.preRegisteredNames) {
+            if (activeBound) {
               if (msg.type === 'JOIN_DEVICE' || msg.deviceId !== activeBound) {
-                this.flash('warn', 'Ignored unexpected message from paired WebRTC peer.');
-                return;
-              }
-              this.applyIncomingRpc(msg);
-            } else if (activeBound && slot.preRegisteredNames) {
-              if (msg.deviceId !== activeBound) {
-                this.flash('warn', 'Ignored unexpected message from paired WebRTC peer.');
+                this.flash('warn', 'Ignored unexpected message from paired Live Wi-Fi peer.');
                 return;
               }
               this.applyIncomingRpc(msg);
             } else {
-              const err = this.applyIncomingRpc(msg, slot);
+              const res = this.applyIncomingRpc(msg, slot);
               // Close rejected unbound peer immediately so Player sees disconnect instead of false "Connected"
-              if (err && slot.boundDeviceId === null) {
+              if (res.error && slot.boundDeviceId === null) {
                 this.cleanupPendingSlot(slotId);
               }
             }
           } catch {
-            this.flash('warn', 'Ignored malformed message over WebRTC.');
+            this.flash('warn', 'Ignored malformed message over Live Wi-Fi.');
           }
         },
         onWarning: () => {
@@ -1004,6 +1036,8 @@ export class HostController {
   /** React unmount cleanup: closes live sockets while keeping subscribers intact for StrictMode remount. */
   deactivate(): void {
     this.disposed = true;
+    this.lobbyQrPrepGen += 1;
+    this.lobbyQrPreparing = false;
     for (const slot of this.pendingSlots.values()) {
       if (slot.timeoutId) clearTimeout(slot.timeoutId);
       slot.peer.close();

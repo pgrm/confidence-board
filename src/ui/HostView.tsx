@@ -42,6 +42,7 @@ export function HostView({ initialState, onOpenDiagnostics, onExit }: HostViewPr
   );
   const [enlargedJoinOpen, setEnlargedJoinOpen] = useState(false);
   const [midGameRepairOpen, setMidGameRepairOpen] = useState(false);
+  const [confirmEndTable, setConfirmEndTable] = useState(false);
   const [seatsDrawerOpen, setSeatsDrawerOpen] = useState(false);
   const [correctAnswerInput, setCorrectAnswerInput] = useState('');
   const [correctNumberRaw, setCorrectNumberRaw] = useState('');
@@ -68,6 +69,7 @@ export function HostView({ initialState, onOpenDiagnostics, onExit }: HostViewPr
     setCorrectAnswerInput('');
     setCorrectNumberRaw('');
     setConfirmEmptyReveal(false);
+    setConfirmEndTable(false);
   }, [state.round, state.phase, state.activeRound.mode]);
 
   const handleToggleWakeLock = () => {
@@ -467,16 +469,26 @@ export function HostView({ initialState, onOpenDiagnostics, onExit }: HostViewPr
               <button type="button" onClick={() => controller.returnToTableLobby()}>
                 Back to Table Lobby
               </button>
-              <button
-                type="button"
-                className="btn-danger"
-                onClick={() => {
-                  controller.resetAndClear();
-                  onExit();
-                }}
-              >
-                End Table
-              </button>
+              {confirmEndTable ? (
+                <button
+                  type="button"
+                  className="btn-danger"
+                  onClick={() => {
+                    controller.resetAndClear();
+                    onExit();
+                  }}
+                >
+                  Confirm End Table
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn-danger"
+                  onClick={() => setConfirmEndTable(true)}
+                >
+                  End Table
+                </button>
+              )}
             </div>
             <details>
               <summary>Round history ({state.history.length} rounds)</summary>
@@ -530,7 +542,7 @@ export function HostView({ initialState, onOpenDiagnostics, onExit }: HostViewPr
           midGameRepairOpen &&
           state.phase !== 'lobby' &&
           view.pairingStep === 'show_offer' &&
-          Boolean(view.pendingPairing)
+          Boolean(view.pendingPairing?.offerQrValue)
         }
         title="Re-pair Live Wi-Fi (1/2)"
         subtitle="Have the player scan this QR with their phone camera (or in-app), then tap Step 2 below."
@@ -547,14 +559,18 @@ export function HostView({ initialState, onOpenDiagnostics, onExit }: HostViewPr
         open={view.pairingStep === 'scan_answer'}
         title="Scan Player Answer QR (2/2)"
         subtitle="Point at the Answer QR displayed on the player's phone."
-        onScan={(raw) => controller.acceptPairingAnswer(raw)}
+        onScan={async (raw) => {
+          const err = await controller.acceptPairingAnswer(raw);
+          if (!err) setMidGameRepairOpen(false);
+          return err;
+        }}
         onClose={() => controller.backToOfferDisplay()}
       />
 
       <QrScanModal
         open={scanRpcOpen}
         title="Scan Player QR"
-        subtitle="Accepts combined Return QRs (C1:), Offline QR joins, single picks, or batched phone picks."
+        subtitle="Accepts combined Return QRs, Offline QR joins, single picks, or batched phone picks."
         onScan={async (raw) => {
           const err = await controller.ingestReturnOrClientQr(raw);
           if (!err) setScanRpcOpen(false);

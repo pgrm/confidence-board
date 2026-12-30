@@ -718,6 +718,12 @@ describe('PlayerController deep module', () => {
     const bobDevId = host.getViewSnapshot().state.players.find((p) => p.name === 'Bob')!.deviceId;
     expect(host.getViewSnapshot().state.devices[bobDevId]?.transport).toBe('qr');
 
+    // Double-scanning Bob's duplicate C1: QR must NOT steal or destroy the regenerated Offer QR!
+    const offerBeforeDup = host.getViewSnapshot().lobbyJoinQr.value;
+    expect(offerBeforeDup).toContain('#r=');
+    await host.ingestReturnOrClientQr(returnQr!.value);
+    expect(host.getViewSnapshot().lobbyJoinQr.value).toBe(offerBeforeDup);
+
     // When Host's pending peer opens -> upgrades Bob automatically to Live Wi-Fi!
     peers[0]!.simulateOpen();
     expect(host.getViewSnapshot().state.devices[bobDevId]?.transport).toBe('webrtc');

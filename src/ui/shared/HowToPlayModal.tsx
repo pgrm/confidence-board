@@ -41,8 +41,8 @@ export function HowToPlayModal({ open, onClose }: HowToPlayModalProps) {
           <h3>Table vs. Games</h3>
           <p className="muted">
             Create one <strong>Table</strong> for your group. Players stay connected across multiple{' '}
-            <strong>Games</strong> — tap <em>Play Next Game</em> after standings to reset tokens
-            while keeping cumulative wins &amp; points!
+            <strong>Games</strong> — tap <em>Play Game N+1 (Keep Players)</em> after standings to
+            reset tokens while keeping cumulative wins &amp; points!
           </p>
         </div>
 
@@ -78,8 +78,8 @@ export function HowToPlayModal({ open, onClose }: HowToPlayModalProps) {
           <h3>Round Modes &amp; Tokens</h3>
           <ul className="guide-list muted">
             <li>
-              Each player holds tokens <strong>1–10</strong> (single-use per game). Keep your token
-              if correct; discard it if wrong.
+              Each player holds a set of single-use tokens per game (default <strong>1–10</strong>).
+              Keep your token if correct; discard it if wrong.
             </li>
             <li>
               <strong>True / False</strong>, <strong>More or Less</strong>, and{' '}
@@ -98,8 +98,8 @@ export function HowToPlayModal({ open, onClose }: HowToPlayModalProps) {
           <p className="muted">
             Hotel, train, and guest Wi-Fi often block phone-to-phone traffic (AP isolation). Best
             fixes: use a personal <strong>Phone Hotspot</strong> (zero internet needed) or simply
-            continue in <strong>Offline QR</strong> mode. Tap <strong>🩺</strong> anytime to see
-            why a connection failed or copy a bug report.
+            continue in <strong>Offline QR</strong> mode. Tap the <strong>Diagnostics (🩺)</strong>{' '}
+            button anytime to see why a connection failed or copy a bug report.
           </p>
         </div>
 

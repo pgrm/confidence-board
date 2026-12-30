@@ -98,15 +98,17 @@ describe('diagnostics & root-cause classifier', () => {
     ).toBe('bug');
   });
 
-  it('redacts secret-like fields, caps ring buffer at 200, formats reports, and builds GitHub issue URL', () => {
+  it('redacts secret-like fields & inline IPs/tokens, caps ring buffer at 200, bounds GitHub URL <= 2000 chars', () => {
     logDiag('info', 'webrtc', 'test_redact', {
       authToken: 'super_secret',
       sdp: 'v=0...',
+      msg: 'Failed reaching 192.168.1.42 and abcdef.local with E1:SECRETTOKEN',
       elapsedMs: 120,
     });
     expect(getDiagnosticEvents()[0]?.detail).toEqual({
       authToken: '[redacted]',
       sdp: '[redacted]',
+      msg: 'Failed reaching 192.168.x.x and mdns:.local with [token]',
       elapsedMs: 120,
     });
 
@@ -119,6 +121,7 @@ describe('diagnostics & root-cause classifier', () => {
       webrtcSupported: true,
       stage: 'ice_timeout',
       candidateStats: inspectSdpCandidates('a=candidate:1 1 udp 1 192.168.1.42 5000 typ host'),
+      errorMessage: 'Timeout reaching 192.168.1.42',
     });
     recordDiagnosis(diag);
     expect(getLatestDiagnosis()?.code).toBe('LAN_BLOCKED_OR_ISOLATED');
@@ -127,9 +130,11 @@ describe('diagnostics & root-cause classifier', () => {
     expect(report).toContain('Confidence Board Diagnostic Report');
     expect(report).toContain('LAN_BLOCKED_OR_ISOLATED');
     expect(report).not.toContain('192.168.1.42');
+    expect(report).not.toContain('SECRETTOKEN');
 
     const url = buildGitHubBugReportUrl(diag, { role: 'host', roomId: 'K7M2P9' });
     expect(url).toContain('https://github.com/pgrm/confidence-board/issues/new');
     expect(url).toContain('LAN_BLOCKED_OR_ISOLATED');
+    expect(url.length).toBeLessThanOrEqual(2000);
   });
 });

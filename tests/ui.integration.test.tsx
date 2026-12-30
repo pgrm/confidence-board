@@ -407,7 +407,7 @@ describe('UI integration flows', () => {
 
     await user.click(screen.getByRole('button', { name: 'Open Diagnostics' }));
     expect(screen.getByText('Diagnostics & Bug Report')).toBeInTheDocument();
-    expect(screen.getByRole('link', { name: 'Open GitHub Issue' })).toHaveAttribute(
+    expect(screen.getByRole('link', { name: /Open GitHub Issue/ })).toHaveAttribute(
       'href',
       expect.stringContaining('github.com/pgrm/confidence-board/issues/new'),
     );

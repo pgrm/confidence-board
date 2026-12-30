@@ -560,7 +560,7 @@ async function run() {
       await h5.getByRole('button', { name: 'Open Diagnostics' }).click();
       await h5.getByText('Diagnostics & Bug Report').waitFor();
       await h5.locator('dialog[open] summary', { hasText: 'View Event Log' }).click();
-      await h5.getByText(/webrtc:offer:ready/).waitFor({ timeout: 5000 });
+      await h5.getByText(/webrtc:offer:ready/).first().waitFor({ timeout: 5000 });
       await h5.locator('dialog[open] button[aria-label="Close"]').click();
 
       // Also verify How to Play guide opens cleanly

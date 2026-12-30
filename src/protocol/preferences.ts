@@ -83,6 +83,7 @@ export function loadUserPreferences(
       throw new Error('bad prefs');
     }
     const obj = parsed as Record<string, unknown>;
+    if (obj['v'] !== 1) throw new Error('unsupported prefs version');
     const tokenValues = sanitizeTokens(obj['tokenValues']);
     const rawRounds = obj['totalRounds'];
     const totalRounds =
@@ -157,7 +158,10 @@ export function saveUserPreferences(
     totalRounds: nextRounds,
     wakeLockEnabled:
       patch.wakeLockEnabled !== undefined ? Boolean(patch.wakeLockEnabled) : current.wakeLockEnabled,
-    lastHostMode: patch.lastHostMode ?? current.lastHostMode,
+    lastHostMode:
+      patch.lastHostMode === 'display' || patch.lastHostMode === 'play'
+        ? patch.lastHostMode
+        : current.lastHostMode,
   };
   adapter.setItem(PREFERENCES_KEY, JSON.stringify(next));
   return next;

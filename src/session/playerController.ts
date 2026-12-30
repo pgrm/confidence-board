@@ -124,6 +124,7 @@ export class PlayerController {
   private peer: PeerLike | null = null;
   private connectTimerId: ReturnType<typeof setTimeout> | null = null;
   private hasSentJoinOnPeer = false;
+  private wasRegisteredOnHost = false;
   private rtcStatus: PeerConnectionStatus = 'idle';
   private answerQrToken: string | null = null;
   private pendingOffer: { token: string; roomId?: string } | null = null;
@@ -211,7 +212,7 @@ export class PlayerController {
       if (remoteOwned.length === 0) {
         const draftIds = new Set(s.seats.map((seat) => seat.id));
         const seatExistsOnHost = snap.players.some((p) => draftIds.has(p.id));
-        if (seatExistsOnHost) {
+        if (seatExistsOnHost || this.wasRegisteredOnHost) {
           ownedSeats = [];
           takenOverAll = true;
         } else {
@@ -545,6 +546,7 @@ export class PlayerController {
     // Only clear lastJoinQr once Host has actually registered at least one of this device's seats
     const registeredOnHost = incoming.players.some((p) => p.deviceId === prev.deviceId);
     if (registeredOnHost) {
+      this.wasRegisteredOnHost = true;
       this.lastJoinQr = null;
     }
 
@@ -809,36 +811,27 @@ export class PlayerController {
       subtitle:
         'Host scans this once — you join immediately, and Live Wi-Fi connects automatically if available.',
       value: combinedValue,
+      kind: 'join_return',
     };
     this.pendingOffer = null;
+    this.pendingSync = null;
     this.lastJoinQr = qrPayload;
     this.updateSession(this.session);
 
-    // 14s client-side fallback timer if Wi-Fi fails to upgrade
+    // Long pre-scan safety cap (120s) so Host taking >14s to aim camera never kills a valid Answer
     this.clearConnectTimer();
     this.connectTimerId = setTimeout(() => {
       this.connectTimerId = null;
       if (!this.disposed && this.peer === peer && !peer.isOpen) {
-        const stats = peer.getDiagnostics?.().candidateStats ?? null;
         peer.close();
         this.peer = null;
         this.rtcStatus = 'idle';
-        recordDiagnosis(
-          classifyConnectionFailure({
-            webrtcSupported: true,
-            stage: 'ice_timeout',
-            candidateStats: stats,
-            errorMessage: 'Combined Return QR WebRTC upgrade timed out after 14s',
-            now: this.deps.clock.now(),
-          }),
-        );
         this.flash(
           'warn',
-          "Continuing in Offline QR mode — Live Wi-Fi couldn't connect.",
-          true,
+          'Continuing in Offline QR mode — Live Wi-Fi offer expired before connecting.',
         );
       }
-    }, 14000);
+    }, 120000);
 
     return qrPayload;
   }
@@ -882,6 +875,7 @@ export class PlayerController {
       title: 'Show Return QR to Host',
       subtitle: `Show this Offline QR to the Host to register ${cleanSeats.map((s) => s.name).join(', ')}.`,
       value: encodeRpcQr(rpc),
+      kind: 'join_return',
     };
     this.lastJoinQr = qrPayload;
     this.updateSession(this.session);
@@ -987,7 +981,7 @@ export class PlayerController {
       .trim()
       .toUpperCase();
     if (!cleanRoom) {
-      return 'Enter the 6-character Room Code before pairing.';
+      return 'Enter the 6-character Table Code before pairing.';
     }
 
     // Protect a healthy live WebRTC connection from being torn down by a malformed Offer or Answer QR
@@ -1108,11 +1102,14 @@ export class PlayerController {
   }
 
   switchTransport(kind: RemoteTransportKind): void {
-    if (kind === 'qr' && this.peer) {
-      this.peer.close();
-      this.peer = null;
-      this.hasSentJoinOnPeer = false;
-      this.rtcStatus = 'idle';
+    if (kind === 'qr') {
+      this.clearConnectTimer();
+      if (this.peer) {
+        this.peer.close();
+        this.peer = null;
+        this.hasSentJoinOnPeer = false;
+        this.rtcStatus = 'idle';
+      }
     }
     this.updateSession({ ...this.session, transport: kind });
     if (kind === 'qr') {
