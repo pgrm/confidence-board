@@ -29,4 +29,10 @@ npm run preview  # preview built PWA
 
 ## Offline Caching & Deployment
 
-Push to `main` to build and deploy `dist/` via `.github/workflows/deploy.yml` (GitHub Pages HTTPS). Open the URL once on each phone before your trip so the Service Worker precaches the app and offline `jsQR` scanner.
+Push to `main` to build, verify (unit + Chromium E2E), and publish `dist/` to the root of the `gh-pages` branch via `.github/workflows/deploy.yml` (with `.nojekyll`). Open the URL once on each phone before your trip so the Service Worker precaches the app and offline `jsQR` scanner.
+
+### PR Previews
+
+Open same-repo PRs (excluding bots and forks) automatically deploy to `/pr-preview/pr-<N>/` on `gh-pages` after the full `ci.yml` verify job passes, post a sticky comment with the live URL and short commit SHA, and are cleaned up on PR close by `.github/workflows/pr-preview-cleanup.yml`. Preview builds disable the Service Worker, isolate game/session `localStorage` keys per PR (`pr<N>:`), share theme preference, and display a `PR #<N>` pill in the top bar.
+
+**One-time GitHub setup:** After the first `gh-pages` push, set **Settings → Pages → Build and deployment → Source** to **Deploy from a branch** (`gh-pages`, `/ (root)`).

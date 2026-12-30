@@ -1,11 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { createDisplayOnlyRoom, createInitialRoom } from './engine/reducer';
 import type { RoomState } from './engine/types';
-import {
-  forceRefreshLatestVersion,
-  getRunningAppVersion,
-  watchServiceWorkerUpdates,
-} from './protocol/appUpdate';
+import { forceRefreshLatestVersion, getRunningAppVersion, watchServiceWorkerUpdates } from './protocol/appUpdate';
 import { loadUserPreferences, saveUserPreferences } from './protocol/preferences';
 import { decodeRpcQr, isHostSnapshot } from './protocol/qrCodec';
 import { ROOM_CODE_RE, parseQrLinkOrToken } from './protocol/qrLink';
@@ -13,6 +9,8 @@ import { decompressSdp } from './protocol/sdpCodec';
 import {
   clearHostState,
   clearPlayerSession,
+  getPreviewPrNumber,
+  getPreviewSha,
   loadHostStateResult,
   loadPlayerSessionResult,
   loadThemePreference,
@@ -209,6 +207,8 @@ export function App() {
   const savedRef = useRef(saved);
   savedRef.current = saved;
 
+  const previewPr = getPreviewPrNumber();
+  const previewSha = getPreviewSha();
   const [initialPrefs] = useState(() => loadUserPreferences());
   const [hostName, setHostName] = useState(initialPrefs.hostName);
   const [hostColor, setHostColor] = useState<string>(initialPrefs.hostColor);
@@ -221,7 +221,9 @@ export function App() {
   const [livePlayerRoomId, setLivePlayerRoomId] = useState<string | null>(null);
   const [theme, setTheme] = useState<ThemePreference>(() => loadThemePreference());
   const [swReady, setSwReady] = useState<boolean>(() =>
-    typeof navigator !== 'undefined' ? Boolean(navigator.serviceWorker?.controller) : false,
+    !previewPr && typeof navigator !== 'undefined'
+      ? Boolean(navigator.serviceWorker?.controller)
+      : false,
   );
   const [offline, setOffline] = useState<boolean>(() =>
     typeof navigator !== 'undefined' ? !navigator.onLine : false,
@@ -315,16 +317,19 @@ export function App() {
     const onOffline = () => setOffline(true);
     window.addEventListener('online', onOnline);
     window.addEventListener('offline', onOffline);
-    if (navigator.serviceWorker) {
-      navigator.serviceWorker.ready.then(() => setSwReady(true)).catch(() => {});
+    let stopUpdateWatch = () => {};
+    if (!previewPr) {
+      if (navigator.serviceWorker) {
+        navigator.serviceWorker.ready.then(() => setSwReady(true)).catch(() => {});
+      }
+      stopUpdateWatch = watchServiceWorkerUpdates(() => setUpdateAvailable(true));
     }
-    const stopUpdateWatch = watchServiceWorkerUpdates(() => setUpdateAvailable(true));
     return () => {
       stopUpdateWatch();
       window.removeEventListener('online', onOnline);
       window.removeEventListener('offline', onOffline);
     };
-  }, []);
+  }, [previewPr]);
 
   const handleForceRefresh = () => {
     setRefreshing(true);
@@ -419,6 +424,8 @@ export function App() {
       <AppHeader
         offline={offline}
         swReady={swReady}
+        previewPr={previewPr}
+        previewSha={previewSha}
         appVersion={appVersion}
         updateAvailable={updateAvailable}
         confirmForceRefresh={confirmForceRefresh}

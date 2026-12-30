@@ -3,6 +3,8 @@ import type { ThemePreference } from '../../protocol/storage';
 interface AppHeaderProps {
   offline: boolean;
   swReady: boolean;
+  previewPr?: string | null;
+  previewSha?: string | null;
   appVersion: string;
   updateAvailable: boolean;
   confirmForceRefresh: boolean;
@@ -19,6 +21,8 @@ interface AppHeaderProps {
 export function AppHeader({
   offline,
   swReady,
+  previewPr = null,
+  previewSha = null,
   appVersion,
   updateAvailable,
   confirmForceRefresh,
@@ -39,9 +43,22 @@ export function AppHeader({
           <span>Confidence Board</span>
         </div>
         <div className="row" style={{ gap: 6, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
-          <span className={`pill ${offline ? 'pill-warn' : swReady ? 'pill-success' : ''}`}>
-            {offline ? 'Offline' : swReady ? 'Offline Ready' : 'Online'}
-          </span>
+          {previewPr ? (
+            <span
+              className="pill pill-warn"
+              title={
+                previewSha
+                  ? `Preview build for PR #${previewPr} (${previewSha})`
+                  : `Preview build for PR #${previewPr}`
+              }
+            >
+              {offline ? `Offline · PR #${previewPr}` : `PR #${previewPr}`}
+            </span>
+          ) : (
+            <span className={`pill ${offline ? 'pill-warn' : swReady ? 'pill-success' : ''}`}>
+              {offline ? 'Offline' : swReady ? 'Offline Ready' : 'Online'}
+            </span>
+          )}
           <span className="tiny" style={{ fontFamily: 'ui-monospace, monospace' }}>
             v{appVersion}
           </span>
