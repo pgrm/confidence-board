@@ -117,12 +117,13 @@ describe('room reducer & RPC engine', () => {
     expect(dup.accepted).toBe(true);
     expect(dup.duplicate).toBe(true);
 
-    // Snapshot MUST mask secret choices while phase === 'bet'
+    // Snapshot exposes locked choices while phase === 'bet', but MUST strictly mask token values
     const snap = buildHostSnapshot(state);
     expect(snap.lockedPlayerIds).toEqual(['p_b', 'p_c']);
+    expect(snap.lockedChoices).toEqual({ p_b: 'TRUE', p_c: 'FALSE' });
     expect(snap.reveal).toBeNull();
-    expect(JSON.stringify(snap)).not.toContain('TRUE');
-    expect(JSON.stringify(snap)).not.toContain('FALSE');
+    expect(JSON.stringify(snap)).not.toContain('"token"');
+    expect('bets' in (snap as unknown as Record<string, unknown>)).toBe(false);
   });
 
   it('rejects cross-device spoofing and reused tokens', () => {

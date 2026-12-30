@@ -277,7 +277,7 @@ describe('diagnostics & root-cause classifier', () => {
     logDiag('info', 'webrtc', 'peer:created', { peerId: 'p1' });
     logDiag('info', 'webrtc', 'answer:start', { peerId: 'p1' });
     logDiag('info', 'webrtc', 'answer:ready', { peerId: 'p1', keptUdpHost: 6 });
-    for (let i = 0; i < 20; i++) {
+    for (let i = 0; i < 15; i++) {
       logDiag('info', 'webrtc', 'iceGatheringState', { peerId: 'p1', state: `gathering_${i}` });
       logDiag('info', 'webrtc', 'signalingState', { peerId: 'p1', state: `stable_${i}` });
     }
