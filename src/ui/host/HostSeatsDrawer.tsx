@@ -50,7 +50,9 @@ export function HostSeatsDrawer({
                   <span className="tiny">({p.score} pts)</span>
                   <div className="tiny">
                     {isHostSeat
-                      ? 'Host phone'
+                      ? displayOnly
+                        ? 'Table Display'
+                        : 'Host phone'
                       : dev?.transport === 'webrtc'
                         ? dev.connected
                           ? 'Local Wi-Fi (connected)'

@@ -43,11 +43,17 @@ export function HostHeader({
           {displayOnly && wakeLock?.supported && (
             <button
               type="button"
-              className={`btn-sm ${wakeLock.enabled ? 'btn-success' : ''}`}
+              className={`btn-sm ${
+                wakeLock.active ? 'btn-success' : wakeLock.enabled ? 'btn-warn' : ''
+              }`}
               aria-pressed={wakeLock.enabled}
               onClick={wakeLock.toggle}
             >
-              {wakeLock.enabled ? 'Keep Awake: On' : 'Keep Awake: Off'}
+              {wakeLock.active
+                ? 'Keep Awake: On'
+                : wakeLock.enabled
+                  ? 'Keep Awake: Unavailable'
+                  : 'Keep Awake: Off'}
             </button>
           )}
           <button type="button" className="btn-sm" onClick={onToggleDrawer}>

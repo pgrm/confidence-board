@@ -99,14 +99,6 @@ body {
   max-width: 980px;
 }
 
-.app-shell-table .room-code {
-  font-size: 2.1rem;
-}
-
-.app-shell-table .qr-frame canvas {
-  width: min(76vw, 340px) !important;
-}
-
 .app-shell-table .choice-btn,
 .app-shell-table .nl-slot {
   font-size: 1.08rem;
@@ -119,6 +111,14 @@ body {
 }
 
 @media (min-width: 760px) {
+  .app-shell-table .room-code {
+    font-size: 2.1rem;
+  }
+
+  .app-shell-table .qr-frame canvas {
+    width: min(76vw, 340px) !important;
+  }
+
   .table-board-grid {
     grid-template-columns: minmax(0, 1.35fr) minmax(260px, 0.85fr);
     align-items: start;

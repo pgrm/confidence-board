@@ -612,19 +612,26 @@ describe('PlayerController deep module', () => {
       players: [{ id: 'p_dana', name: 'Dana', color: '#10b981' }],
     });
     expect(host.getViewSnapshot().state.players).toHaveLength(1);
+    host.removeLocalPlayer('p_dana');
+    expect(host.getViewSnapshot().state.players).toHaveLength(1);
     host.takeOverPlayer('p_dana');
     expect(host.getViewSnapshot().state.players[0]!.deviceId).toBe('d_dana');
     host.dispose();
   });
 
-  it('PlayerController extracts roomId from deep-link Offer URL, rejects mismatched rooms, and handles pendingOffer', async () => {
+  it('PlayerController extracts roomId from deep-link Offer URL, protects live peer from bad SDP, and clears stale pendingOffer on room edit', async () => {
     const storage = createMemoryStorage();
-    const { factory } = createFakePeerFactory();
+    const { factory, peers } = createFakePeerFactory();
     const player = new PlayerController(createDefaultPlayerSession(), { storage, peers: factory });
 
-    // Pending offer pre-fills roomId & acceptPendingOffer produces Answer QR
+    // Pending offer pre-fills roomId, cleared if user edits Room Code to a different room
     player.setPendingOffer({ token: 'W1:FAKEOFFER', roomId: 'k7m2p9' });
     expect(player.getViewSnapshot().session.roomId).toBe('K7M2P9');
+    player.setRoomId('OTHER1');
+    expect(player.getViewSnapshot().pendingOffer).toBeNull();
+
+    // Restore & accept pending offer -> produces Answer QR
+    player.setPendingOffer({ token: 'W1:FAKEOFFER', roomId: 'k7m2p9' });
     expect(player.getViewSnapshot().pendingOffer).toEqual({
       token: 'W1:FAKEOFFER',
       roomId: 'K7M2P9',
@@ -634,6 +641,12 @@ describe('PlayerController deep module', () => {
     expect(err).toBeNull();
     expect(player.getViewSnapshot().pendingOffer).toBeNull();
     expect(player.getViewSnapshot().answerQrToken).toBe('W1:FAKEANSWER');
+
+    // Live healthy peer MUST NOT be closed by a corrupt Offer QR
+    peers[0]!.simulateOpen();
+    const badErr = await player.acceptOfferQr('W1:CORRUPT!!!');
+    expect(badErr).toBeTruthy();
+    expect(peers[0]!.closed).toBe(false);
 
     // Direct acceptOfferQr with deep-link URL for a different room while joined -> rejected
     const joinedPlayer = new PlayerController(

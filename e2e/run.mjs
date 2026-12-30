@@ -536,9 +536,22 @@ async function run() {
         `Expected deep-link Sync URL, got: ${syncUrl5.slice(0, 80)}`,
       );
       await p5.goto(syncUrl5);
+      await p5.getByRole('region', { name: 'Incoming Sync Link' }).waitFor({ timeout: 5000 });
+      await p5.getByRole('button', { name: 'Apply Sync Link' }).click();
       await p5.getByText(/Synced! Round 1/i).waitFor({ timeout: 5000 });
       await p5.getByText('KEEP +10').waitFor({ timeout: 5000 });
-      console.log(`PASS [5] Table Display Only (1024x768) + deep-link Offer (${offerUrl5.length} chars) & Sync URL`);
+
+      // Assert zero horizontal overflow on iPad landscape (1024x768) and narrow mobile (390x844)
+      const overflowLandscape = await h5.evaluate(
+        () => document.documentElement.scrollWidth > window.innerWidth,
+      );
+      assert.equal(overflowLandscape, false, 'Table Display must not overflow horizontally at 1024x768');
+      await h5.setViewportSize({ width: 390, height: 844 });
+      const overflowMobile = await h5.evaluate(
+        () => document.documentElement.scrollWidth > window.innerWidth,
+      );
+      assert.equal(overflowMobile, false, 'Table Display must not overflow horizontally at 390x844');
+      console.log(`PASS [5] Table Display Only (1024x768 & 390x844) + deep-link Offer (${offerUrl5.length} chars) & 1-tap Sync URL`);
 
       await h5Ctx.close();
       await p5Ctx.close();

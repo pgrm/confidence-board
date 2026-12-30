@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { createDisplayOnlyRoom, createInitialRoom } from './engine/reducer';
 import { PLAYER_COLORS, type RoomState } from './engine/types';
 import { decodeRpcQr, isHostSnapshot } from './protocol/qrCodec';
-import { parseQrLinkOrToken } from './protocol/qrLink';
+import { ROOM_CODE_RE, parseQrLinkOrToken } from './protocol/qrLink';
 import { decompressSdp } from './protocol/sdpCodec';
 import {
   clearHostState,
@@ -79,8 +79,12 @@ function parseIncomingHash(hash: string): ParsedHashResult | null {
     if (!isHostSnapshot(decoded)) {
       return { error: 'That link contains a Player RPC QR, not a Host Sync/Room QR.' };
     }
+    const cleanRoom = decoded.roomId.toUpperCase();
+    if (!ROOM_CODE_RE.test(cleanRoom)) {
+      return { error: 'Table Sync link contains an invalid Room Code.' };
+    }
     return {
-      invite: { kind: 'rpc', token: parsed.token, roomId: decoded.roomId.toUpperCase() },
+      invite: { kind: 'rpc', token: parsed.token, roomId: cleanRoom },
     };
   } catch (err) {
     return {
@@ -101,8 +105,9 @@ interface InitialAppState {
 
 function computeInitialAppState(): InitialAppState {
   const saved = readSavedSessions();
-  const hashResult =
-    typeof window !== 'undefined' ? parseIncomingHash(window.location.hash) : null;
+  const initialHash =
+    typeof window !== 'undefined' ? window.location.hash : '';
+  const hashResult = parseIncomingHash(initialHash);
 
   if (!hashResult) {
     return {
@@ -158,9 +163,9 @@ function computeInitialAppState(): InitialAppState {
     };
   }
 
-  // Case A: Fresh player -> open Join Lobby with room pre-filled
-  const fresh = createDefaultPlayerSession();
-  fresh.roomId = inviteRoom;
+  // Case A: Fresh player -> open Join Lobby preserving any unjoined seat drafts
+  const basePlayer = saved.player && !saved.player.joined ? saved.player : createDefaultPlayerSession();
+  const fresh: PlayerSession = { ...basePlayer, roomId: inviteRoom };
   return {
     view: { kind: 'player', session: fresh, instanceKey: 1 },
     saved,
@@ -241,7 +246,9 @@ export function App() {
     }
 
     if (curView.kind === 'player') {
-      if (!curView.session.joined || curView.session.roomId.toUpperCase() === inviteRoom) {
+      // Read live persisted session so joining inside PlayerView isn't masked by stale view.session
+      const livePlayer = loadPlayerSessionResult().value ?? curView.session;
+      if (!livePlayer.joined || livePlayer.roomId.toUpperCase() === inviteRoom) {
         setIncomingInvite(invite);
       } else {
         setConfirmSwitchInvite(invite);
@@ -249,34 +256,37 @@ export function App() {
       return;
     }
 
-    const savedPlayer = curSaved.player?.joined ? curSaved.player : null;
-    if (savedPlayer && savedPlayer.roomId.toUpperCase() === inviteRoom) {
+    const savedPlayer = loadPlayerSessionResult().value ?? curSaved.player;
+    const savedJoinedPlayer = savedPlayer?.joined ? savedPlayer : null;
+    if (savedJoinedPlayer && savedJoinedPlayer.roomId.toUpperCase() === inviteRoom) {
       setIncomingInvite(invite);
       setView({
         kind: 'player',
-        session: savedPlayer,
+        session: savedJoinedPlayer,
         instanceKey: instanceKeyRef.current++,
       });
       return;
     }
 
-    if (savedPlayer && savedPlayer.roomId.toUpperCase() !== inviteRoom) {
+    if (savedJoinedPlayer && savedJoinedPlayer.roomId.toUpperCase() !== inviteRoom) {
       setConfirmSwitchInvite(invite);
       return;
     }
 
-    const fresh = createDefaultPlayerSession();
-    fresh.roomId = inviteRoom;
+    const baseDraft = savedPlayer && !savedPlayer.joined ? savedPlayer : createDefaultPlayerSession();
     setIncomingInvite(invite);
     setView({
       kind: 'player',
-      session: fresh,
+      session: { ...baseDraft, roomId: inviteRoom },
       instanceKey: instanceKeyRef.current++,
     });
   }, []);
 
   useEffect(() => {
-    clearWindowHash();
+    // Only clear window.location.hash on mount if it was actually an invite link
+    if (parseIncomingHash(window.location.hash)) {
+      clearWindowHash();
+    }
     const onHashChange = () => handleHashInvite(window.location.hash);
     window.addEventListener('hashchange', onHashChange);
     return () => window.removeEventListener('hashchange', onHashChange);
@@ -309,16 +319,22 @@ export function App() {
   const handleConfirmSwitch = () => {
     if (!confirmSwitchInvite) return;
     const invite = confirmSwitchInvite;
+    const switchingFromHost = viewRef.current.kind === 'host';
     setConfirmSwitchInvite(null);
     setInviteError(null);
-    clearPlayerSession();
-    setSaved((prev) => ({ ...prev, player: null }));
-    const fresh = createDefaultPlayerSession();
-    fresh.roomId = invite.roomId?.toUpperCase() ?? '';
+    // Only clear saved Player session when replacing a conflicting Player room
+    if (!switchingFromHost) {
+      clearPlayerSession();
+      setSaved((prev) => ({ ...prev, player: null }));
+    }
+    const baseDraft =
+      switchingFromHost && savedRef.current.player && !savedRef.current.player.joined
+        ? savedRef.current.player
+        : createDefaultPlayerSession();
     setIncomingInvite(invite);
     setView({
       kind: 'player',
-      session: fresh,
+      session: { ...baseDraft, roomId: invite.roomId?.toUpperCase() ?? '' },
       instanceKey: instanceKeyRef.current++,
     });
   };
@@ -391,9 +407,18 @@ export function App() {
         <div className="card" role="region" aria-label="Switch Room Confirmation">
           <h3>Invite link detected for Room {confirmSwitchInvite.roomId}</h3>
           <p className="muted">
-            You have a {conflictLabel}. Switch to join Room{' '}
-            <strong>{confirmSwitchInvite.roomId}</strong> instead? (This replaces your saved Player
-            session; any saved Host room stays intact.)
+            {view.kind === 'host' ? (
+              <>
+                You have an {conflictLabel}. Switching pauses active Wi-Fi connections until you
+                resume the table and re-pair (your saved Host room stays intact).
+              </>
+            ) : (
+              <>
+                You have a {conflictLabel}. Switch to join Room{' '}
+                <strong>{confirmSwitchInvite.roomId}</strong> instead? (This replaces your saved
+                Player session; any saved Host room stays intact.)
+              </>
+            )}
           </p>
           <div className="grid-2">
             <button

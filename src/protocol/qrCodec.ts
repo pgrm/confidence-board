@@ -18,7 +18,7 @@ import {
   type RoundMode,
 } from '../engine/types';
 import { base64UrlToBytes, bytesToBase64Url, decodeUtf8Fatal, encodeUtf8 } from './base64url';
-import { extractRpcToken } from './qrLink';
+import { isOversizedQrLink, parseQrLinkOrToken } from './qrLink';
 
 export { SDP_QR_PREFIX, compressSdp, decompressSdp } from './sdpCodec';
 
@@ -578,7 +578,14 @@ export function decodeRpcQr(raw: string): ClientRpc | HostSnapshot {
   if (typeof raw !== 'string') {
     throw new Error('Not a Confidence Board RPC code.');
   }
-  const trimmed = extractRpcToken(raw) ?? raw.trim();
+  if (isOversizedQrLink(raw)) {
+    throw new Error('RPC QR payload exceeds maximum size.');
+  }
+  const parsedLink = parseQrLinkOrToken(raw);
+  if (parsedLink?.kind === 'offer') {
+    throw new Error('That is a WebRTC pairing Offer QR, not a Sync or RPC code.');
+  }
+  const trimmed = parsedLink?.kind === 'rpc' ? parsedLink.token : raw.trim();
   if (!trimmed.startsWith(RPC_QR_PREFIX)) {
     throw new Error('Not a Confidence Board RPC code (expected E1: prefix).');
   }

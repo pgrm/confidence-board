@@ -29,7 +29,8 @@ function isWakeLockSupported(): boolean {
 
 /**
  * Manages the Screen Wake Lock API safely for Table Display Only mode.
- * Re-acquires on tab visibility return and always releases on disable/unmount.
+ * Uses a monotonic generation counter so concurrent acquire() calls (StrictMode,
+ * rapid toggles, visibilitychange) never leak or prematurely release a newer sentinel.
  */
 export function useWakeLock(allowed = true): WakeLockState {
   const [supported] = useState<boolean>(() => isWakeLockSupported());
@@ -37,6 +38,8 @@ export function useWakeLock(allowed = true): WakeLockState {
   const [active, setActive] = useState(false);
   const sentinelRef = useRef<WakeLockSentinelLike | null>(null);
   const releaseHandlerRef = useRef<(() => void) | null>(null);
+  const generationRef = useRef(0);
+  const inFlightRef = useRef(false);
 
   const releaseCurrent = useCallback(async () => {
     const sentinel = sentinelRef.current;
@@ -56,11 +59,34 @@ export function useWakeLock(allowed = true): WakeLockState {
     }
   }, []);
 
-  const acquire = useCallback(async () => {
-    if (!supported || !allowed || sentinelRef.current) return;
-    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-    try {
-      const sentinel = await (navigator as NavigatorWithWakeLock).wakeLock!.request('screen');
+  const acquire = useCallback(
+    async (gen: number) => {
+      if (!supported || !allowed || sentinelRef.current || inFlightRef.current) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      inFlightRef.current = true;
+      let sentinel: WakeLockSentinelLike | null = null;
+      try {
+        sentinel = await (navigator as NavigatorWithWakeLock).wakeLock!.request('screen');
+      } catch {
+        if (generationRef.current === gen) {
+          setActive(false);
+        }
+        return;
+      } finally {
+        inFlightRef.current = false;
+      }
+
+      if (generationRef.current !== gen || sentinel.released) {
+        if (!sentinel.released) {
+          try {
+            await sentinel.release();
+          } catch {
+            // ignore
+          }
+        }
+        return;
+      }
+
       const onRelease = () => {
         if (sentinelRef.current === sentinel) {
           sentinelRef.current = null;
@@ -72,30 +98,27 @@ export function useWakeLock(allowed = true): WakeLockState {
       releaseHandlerRef.current = onRelease;
       sentinel.addEventListener('release', onRelease);
       setActive(true);
-    } catch {
-      setActive(false);
-    }
-  }, [supported, allowed]);
+    },
+    [supported, allowed],
+  );
 
   useEffect(() => {
+    const gen = ++generationRef.current;
     if (!enabled || !allowed || !supported) {
       void releaseCurrent();
       return;
     }
 
-    let cancelled = false;
-    void acquire().then(() => {
-      if (cancelled) void releaseCurrent();
-    });
+    void acquire(gen);
 
     const onVisibility = () => {
-      if (document.visibilityState === 'visible') {
-        void acquire();
+      if (document.visibilityState === 'visible' && generationRef.current === gen) {
+        void acquire(gen);
       }
     };
     document.addEventListener('visibilitychange', onVisibility);
     return () => {
-      cancelled = true;
+      generationRef.current++;
       document.removeEventListener('visibilitychange', onVisibility);
       void releaseCurrent();
     };

@@ -34,7 +34,9 @@ export function HostView({ initialState, onExit }: HostViewProps) {
   const wakeLock = useWakeLock(displayOnly);
 
   const [scanRpcOpen, setScanRpcOpen] = useState(false);
-  const [syncQr, setSyncQr] = useState<{ title: string; value: string } | null>(null);
+  const [syncQr, setSyncQr] = useState<{ title: string; subtitle?: string; value: string } | null>(
+    null,
+  );
   const [seatsDrawerOpen, setSeatsDrawerOpen] = useState(false);
   const [correctAnswerInput, setCorrectAnswerInput] = useState('');
   const [correctNumberRaw, setCorrectNumberRaw] = useState('');
@@ -47,8 +49,8 @@ export function HostView({ initialState, onExit }: HostViewProps) {
     setConfirmEmptyReveal(false);
   }, [state.round, state.phase, state.activeRound.mode]);
 
-  const openSyncQr = (title = 'Table State-Sync QR') => {
-    setSyncQr({ title, value: controller.encodeSyncQr() });
+  const openSyncQr = (title = 'Table State-Sync QR', subtitle?: string) => {
+    setSyncQr({ title, subtitle, value: controller.encodeSyncQr() });
   };
 
   const handleStartReveal = (allowEmpty = false) => {
@@ -124,7 +126,12 @@ export function HostView({ initialState, onExit }: HostViewProps) {
           state={state}
           onPairWebRtc={() => void controller.startWebRtcPairing()}
           onScanQrJoin={() => setScanRpcOpen(true)}
-          onShowRoomQr={() => openSyncQr('Lobby Room QR')}
+          onShowRoomQr={() =>
+            openSyncQr(
+              'Lobby Room QR',
+              'Scan with a phone camera to open the app with this Room Code pre-filled, or scan in-app.',
+            )
+          }
           onAddLocalPlayer={(name, color) => controller.addLocalPlayer(name, color)}
           onRemoveLocalPlayer={(id) => controller.removeLocalPlayer(id)}
           onApplyTokens={(csv) => controller.updateTokensFromText(csv)}
@@ -471,7 +478,10 @@ export function HostView({ initialState, onExit }: HostViewProps) {
       <QrDisplayModal
         open={Boolean(syncQr)}
         title={syncQr?.title ?? ''}
-        subtitle="Scan with a phone camera (opens the app + Room Code) or in-app to sync scores, tokens, and Number Line slots."
+        subtitle={
+          syncQr?.subtitle ??
+          'Scan with a phone camera (opens the app + Room Code) or in-app to sync scores, tokens, and Number Line slots.'
+        }
         value={syncQr?.value ?? ''}
         onClose={() => setSyncQr(null)}
       />

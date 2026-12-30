@@ -16,7 +16,7 @@ import {
   toggleFriendshipOverride,
 } from '../src/engine/reducer';
 import { DEFAULT_TOKEN_VALUES } from '../src/engine/types';
-import { isValidRoomState } from '../src/protocol/storage';
+import { isValidRoomState, loadHostStateResult } from '../src/protocol/storage';
 
 describe('room reducer & RPC engine', () => {
   it('supports shared multi-seat Player Device join in lobby and locks seats after Round 1', () => {
@@ -322,10 +322,39 @@ describe('room reducer & RPC engine', () => {
     expect(startGame(display)).toBe(display);
     // Cannot add local seats in displayOnly
     expect(addHostLocalPlayer(display, 'Local')).toBe(display);
-    // Cannot pass validation when players: [] outside lobby or when displayOnly is false
+    // Cannot pass validation when players: [] outside lobby, displayOnly invalid, or host-owned seat present
     expect(isValidRoomState({ ...display, phase: 'mode_select' })).toBe(false);
+    expect(isValidRoomState({ ...display, phase: 'finished' })).toBe(false);
     expect(isValidRoomState({ ...display, displayOnly: false })).toBe(false);
     expect(isValidRoomState({ ...display, displayOnly: 'yes' })).toBe(false);
+    expect(
+      isValidRoomState({
+        ...display,
+        players: [
+          {
+            id: 'p_bad',
+            name: 'Sneaky',
+            color: '#38bdf8',
+            deviceId: display.hostDeviceId,
+            usedTokens: [],
+            keptTokens: [],
+            discardedTokens: [],
+            score: 0,
+          },
+        ],
+      }),
+    ).toBe(false);
+
+    // Legacy saved room without displayOnly backfills to false
+    const legacy = createInitialRoom('Alice');
+    delete (legacy as { displayOnly?: boolean }).displayOnly;
+    const mem = new Map<string, string>([['cb_host_state_v1', JSON.stringify(legacy)]]);
+    const loaded = loadHostStateResult({
+      getItem: (k) => mem.get(k) ?? null,
+      setItem: (k, v) => void mem.set(k, v),
+      removeItem: (k) => void mem.delete(k),
+    });
+    expect(loaded.value?.displayOnly).toBe(false);
 
     // Remote player joins -> still cannot add local seats, remove seats, or take over!
     display = applyClientRpc(display, {

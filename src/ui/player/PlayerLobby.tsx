@@ -113,7 +113,7 @@ export function PlayerLobby({
       {hasPendingOffer && (
         <div className="alert alert-success" role="status">
           Wi-Fi Offer loaded for Room <strong>{pendingOfferRoomId || roomId || 'table'}</strong> —
-          enter your name(s) below and tap <strong>Generate Answer QR</strong>.
+          enter your name(s) above and tap <strong>Generate Answer QR (Step 2/2)</strong>.
         </div>
       )}
 

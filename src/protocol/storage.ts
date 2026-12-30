@@ -106,6 +106,7 @@ export function isValidRoomState(v: unknown): v is RoomState {
   if (!isValidConfig(v['config'])) return false;
 
   if (!isPlainObject(v['devices'])) return false;
+  if (!Object.prototype.hasOwnProperty.call(v['devices'], v['hostDeviceId'])) return false;
   for (const [id, dev] of Object.entries(v['devices'])) {
     if (!isSafeId(id) || !isPlainObject(dev) || typeof dev['isHost'] !== 'boolean') return false;
   }
@@ -127,6 +128,7 @@ export function isValidRoomState(v: unknown): v is RoomState {
       typeof p['name'] !== 'string' ||
       typeof p['color'] !== 'string' ||
       !isSafeId(p['deviceId']) ||
+      (v['displayOnly'] === true && p['deviceId'] === v['hostDeviceId']) ||
       !Array.isArray(p['usedTokens']) ||
       !Array.isArray(p['keptTokens']) ||
       !Array.isArray(p['discardedTokens']) ||

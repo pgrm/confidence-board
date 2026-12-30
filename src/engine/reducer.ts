@@ -400,6 +400,7 @@ export function selectRoundMode(state: RoomState, mode: RoundMode): RoomState {
 }
 
 export function submitHostLocalEstimates(state: RoomState, entries: EstimateEntry[]): RoomState {
+  if (state.displayOnly) return state;
   if (state.phase !== 'estimate' || state.activeRound.mode !== 'number_line') return state;
   const nextEstimates = { ...state.activeRound.estimates };
   const seen = new Set<string>();
@@ -428,6 +429,7 @@ export function submitHostLocalEstimates(state: RoomState, entries: EstimateEntr
 }
 
 export function submitHostLocalBets(state: RoomState, entries: BetEntry[]): RoomState {
+  if (state.displayOnly) return state;
   if (state.phase !== 'bet') return state;
   const nextBets = { ...state.activeRound.bets };
   const validTokens = new Set(state.config.tokenValues);

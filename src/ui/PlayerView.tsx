@@ -61,19 +61,19 @@ export function PlayerView({
     lastHandledInviteIdRef.current = incomingInvite.id;
 
     const currentSession = controller.getViewSnapshot().session;
-    if (!currentSession.joined) {
-      if (incomingInvite.kind === 'offer') {
-        controller.setPendingOffer({
-          token: incomingInvite.token,
-          roomId: incomingInvite.roomId,
-        });
-      } else {
-        controller.ingestHostSyncQr(incomingInvite.token);
-      }
-    } else if (incomingInvite.kind === 'offer') {
-      void controller.acceptOfferQr(incomingInvite.token, incomingInvite.roomId);
+    if (incomingInvite.kind === 'offer') {
+      // Never auto-accept Offer hashes (blocks zero-click disconnect/authToken exfiltration & StrictMode abort)
+      controller.setPendingOffer({
+        token: incomingInvite.token,
+        roomId: incomingInvite.roomId,
+      });
+    } else if (!currentSession.joined) {
+      const err = controller.ingestHostSyncQr(incomingInvite.token);
+      if (err) controller.flashError(err);
     } else {
-      controller.ingestHostSyncQr(incomingInvite.token);
+      // Joined player: require one-tap confirmation before applying unauthenticated Sync hash
+      const err = controller.stagePendingSync(incomingInvite.token);
+      if (err) controller.flashError(err);
     }
     onInviteConsumed?.();
   }, [incomingInvite, controller, onInviteConsumed]);
@@ -156,6 +156,67 @@ export function PlayerView({
           )}
 
           <AlertBanner banner={view.banner} onDismiss={() => controller.dismissBanner()} />
+
+          {view.pendingOffer && (
+            <div className="card" role="region" aria-label="Incoming Wi-Fi Offer">
+              <h3>
+                Wi-Fi Pairing Offer for Room {view.pendingOffer.roomId ?? session.roomId}
+              </h3>
+              <p className="muted">
+                {isRtcOpen
+                  ? 'You are already connected over Wi-Fi. Accepting drops the current connection and pairs with the new offer (only accept offers from your Host).'
+                  : 'Tap below to generate an Answer QR for the Host to scan (only accept offers from your Host).'}
+              </p>
+              <div className="grid-2">
+                <button
+                  type="button"
+                  onClick={() => controller.setPendingOffer(null)}
+                >
+                  Dismiss
+                </button>
+                <button
+                  type="button"
+                  className="btn-primary"
+                  onClick={() => {
+                    void controller.acceptPendingOffer();
+                  }}
+                >
+                  Accept Offer &amp; Pair
+                </button>
+              </div>
+            </div>
+          )}
+
+          {view.pendingSync && (
+            <div className="card" role="region" aria-label="Incoming Sync Link">
+              <h3>
+                Sync Link for Room {view.pendingSync.snapshot.roomId}
+              </h3>
+              <p className="muted">
+                Round {view.pendingSync.snapshot.round || 'Lobby'} ·{' '}
+                {view.pendingSync.snapshot.phase.replace('_', ' ')} (rev{' '}
+                {view.pendingSync.snapshot.rev}). Sync links are unauthenticated — only apply if
+                scanned from your Host.
+              </p>
+              <div className="grid-2">
+                <button
+                  type="button"
+                  onClick={() => controller.clearPendingSync()}
+                >
+                  Dismiss
+                </button>
+                <button
+                  type="button"
+                  className="btn-primary"
+                  onClick={() => {
+                    controller.applyPendingSync();
+                  }}
+                >
+                  Apply Sync Link
+                </button>
+              </div>
+            </div>
+          )}
 
           {takenOverAll ? (
             <div className="card">

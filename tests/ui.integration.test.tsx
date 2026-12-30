@@ -237,7 +237,7 @@ describe('UI integration flows', () => {
     });
 
     try {
-      render(<App />);
+      const firstApp = render(<App />);
       await user.click(screen.getByRole('button', { name: 'Launch Table Display' }));
 
       expect(screen.getByText('Table Display')).toBeInTheDocument();
@@ -249,7 +249,7 @@ describe('UI integration flows', () => {
 
       const awakeBtn = screen.getByRole('button', { name: 'Keep Awake: Off' });
       await user.click(awakeBtn);
-      expect(screen.getByRole('button', { name: 'Keep Awake: On' })).toHaveAttribute(
+      expect(await screen.findByRole('button', { name: 'Keep Awake: On' })).toHaveAttribute(
         'aria-pressed',
         'true',
       );
@@ -259,6 +259,7 @@ describe('UI integration flows', () => {
       expect(screen.queryByRole('button', { name: 'Take Over' })).not.toBeInTheDocument();
       expect(screen.queryByPlaceholderText('Player name')).not.toBeInTheDocument();
       await user.click(screen.getByRole('button', { name: 'End / Exit Table' }));
+      firstApp.unmount();
 
       // Seed a displayOnly room with 1 remote player and confirm Take Over stays hidden
       let displayRoom = createDisplayOnlyRoom();
@@ -313,7 +314,7 @@ describe('UI integration flows', () => {
     second.unmount();
     localStorage.clear();
 
-    // 3. Returning player for SAME room opens Sync deep link -> auto-syncs into active game
+    // 3. Returning player for SAME room opens Sync deep link -> asks for 1-tap confirmation (anti rev-poisoning)
     const returning = createDefaultPlayerSession();
     returning.roomId = host.roomId;
     returning.joined = true;
@@ -335,13 +336,28 @@ describe('UI integration flows', () => {
     window.history.replaceState(null, '', activeSyncLink.slice(window.location.origin.length));
     const third = render(<App />);
     expect(screen.getByText(host.roomId)).toBeInTheDocument();
+    expect(screen.getByRole('region', { name: 'Incoming Sync Link' })).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Apply Sync Link' }));
     expect(screen.getByText(/Synced! Round 1/i)).toBeInTheDocument();
     third.unmount();
 
-    // 4. Existing player for DIFFERENT room opens Offer link -> confirmation prompt
+    // 4. Returning player opens same-room Offer deep link under StrictMode -> asks for 1-tap confirmation (not auto-aborted)
+    const sameRoomOffer = buildOfferQrLink(host.roomId, offerToken, base);
+    window.history.replaceState(null, '', sameRoomOffer.slice(window.location.origin.length));
+    const fourth = render(
+      <StrictMode>
+        <App />
+      </StrictMode>,
+    );
+    expect(screen.getByRole('region', { name: 'Incoming Wi-Fi Offer' })).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Dismiss' }));
+    expect(screen.queryByRole('region', { name: 'Incoming Wi-Fi Offer' })).not.toBeInTheDocument();
+    fourth.unmount();
+
+    // 5. Existing player for DIFFERENT room opens Offer link -> confirmation prompt
     const otherOfferLink = buildOfferQrLink('OTHER9', offerToken, base);
     window.history.replaceState(null, '', otherOfferLink.slice(window.location.origin.length));
-    render(<App />);
+    const fifth = render(<App />);
     expect(screen.getByText('Invite link detected for Room OTHER9')).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Keep Current Session' }));
     expect(screen.queryByText('Invite link detected for Room OTHER9')).not.toBeInTheDocument();
@@ -356,5 +372,11 @@ describe('UI integration flows', () => {
     await user.click(screen.getByRole('button', { name: 'Switch to Room OTHER9' }));
     expect(screen.getByDisplayValue('OTHER9')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Generate Answer QR (Step 2/2)' })).toBeInTheDocument();
+    fifth.unmount();
+
+    // 6. Corrupt hash displays role="alert" error banner
+    window.history.replaceState(null, '', `${window.location.pathname}#r=BADROOM&w=W1:NOTVALID`);
+    render(<App />);
+    expect(screen.getByRole('alert')).toHaveTextContent(/Offer|Invalid|Corrupt/i);
   });
 });

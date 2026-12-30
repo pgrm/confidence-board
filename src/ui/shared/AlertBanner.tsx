@@ -8,7 +8,10 @@ interface AlertBannerProps {
 export function AlertBanner({ banner, onDismiss }: AlertBannerProps) {
   if (!banner) return null;
   return (
-    <div className={`alert alert-${banner.kind} row-between`} role="status">
+    <div
+      className={`alert alert-${banner.kind} row-between`}
+      role={banner.kind === 'error' ? 'alert' : 'status'}
+    >
       <span>{banner.text}</span>
       <button
         type="button"

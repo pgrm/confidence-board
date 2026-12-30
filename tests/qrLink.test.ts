@@ -84,9 +84,22 @@ describe('qrLink deep-link helpers', () => {
         `https://pgrm.github.io/confidence-board/#r=ab12cd&w=${encodeURIComponent(offerToken)}`,
       ),
     ).toEqual({ token: offerToken, roomId: 'AB12CD' });
+    // Query-string `?` payloads are rejected to keep tokens off HTTP logs & referrers
     expect(
       extractOfferPayload(`https://pgrm.github.io/confidence-board/?r=AB12CD&w=${offerToken}`),
-    ).toEqual({ token: offerToken, roomId: 'AB12CD' });
+    ).toBeNull();
+    // Duplicate params or co-occurring w+e are rejected as ambiguous
+    expect(parseQrLinkOrToken(`#r=AAA111&r=BBB222&w=${offerToken}`)).toBeNull();
+    expect(parseQrLinkOrToken(`#w=${offerToken}&e=E1:AAAA`)).toBeNull();
+    // Case-insensitive HTTP(S) check
+    expect(isDeepLinkUrl(`HTTPS://pgrm.github.io/confidence-board/#r=AB12CD&w=${offerToken}`)).toBe(
+      true,
+    );
+    expect(isDeepLinkUrl(`#r=AB12CD&w=${offerToken}`)).toBe(false);
+
+    // Malformed percent-encoding & stray `+` (decoded as space)
+    expect(parseQrLinkOrToken('#r=%ZZ&w=W1:BAD')).toEqual({ kind: 'offer', token: 'W1:BAD' });
+    expect(extractOfferPayload(`#r=AB12CD&w=W1:a+b`)?.token).toBe('W1:a b');
 
     const syncToken = encodeRpcQr(buildHostSnapshot(createInitialRoom('Alice')));
     expect(extractRpcToken(syncToken)).toBe(syncToken);
@@ -94,6 +107,22 @@ describe('qrLink deep-link helpers', () => {
       syncToken,
     );
     expect(extractRpcToken(`#e=${encodeURIComponent(syncToken)}`)).toBe(syncToken);
+    expect(
+      extractRpcToken(`https://pgrm.github.io/confidence-board/?e=${syncToken}`),
+    ).toBeNull();
+
+    // Specific error messages when wrong link kind is fed to codec
+    expect(() => decodeRpcQr(`https://pgrm.github.io/confidence-board/#r=AB12CD&w=${offerToken}`)).toThrow(
+      /WebRTC pairing Offer/i,
+    );
+    expect(() => decompressSdp(`https://pgrm.github.io/confidence-board/#e=${syncToken}`)).toThrow(
+      /Sync\/RPC/i,
+    );
+    // Token parameter injection guard on builders
+    expect(buildOfferQrLink('AB12CD', 'W1:abc&e=E1:evil', 'https://example.com/')).toBe(
+      'W1:abc&e=E1:evil',
+    );
+    expect(buildSyncQrLink('E1:abc#frag', 'https://example.com/')).toBe('E1:abc#frag');
 
     expect(parseQrLinkOrToken('javascript:alert(1)#e=E1:ABC')).toBeNull();
     expect(parseQrLinkOrToken('')).toBeNull();

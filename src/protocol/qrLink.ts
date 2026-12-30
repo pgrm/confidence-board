@@ -3,6 +3,7 @@ export type ParsedQrLink =
   | { kind: 'rpc'; token: string };
 
 export const ROOM_CODE_RE = /^[A-Z0-9]{1,12}$/;
+const TOKEN_SAFE_RE = /^(?:W1|E1):[A-Za-z0-9_-]+$/;
 const MAX_QR_LINK_LENGTH = 20480;
 
 /**
@@ -16,7 +17,7 @@ export function getAppBaseUrl(
   if (!loc || typeof loc.origin !== 'string' || typeof loc.pathname !== 'string') {
     return null;
   }
-  if (!loc.origin.startsWith('http://') && !loc.origin.startsWith('https://')) {
+  if (!/^https?:\/\//i.test(loc.origin)) {
     return null;
   }
   return normalizeHttpBaseUrl(`${loc.origin}${loc.pathname}`);
@@ -49,7 +50,7 @@ export function buildOfferQrLink(
   baseUrl?: string | null,
 ): string {
   const token = offerToken.trim();
-  if (!token.startsWith('W1:')) return token;
+  if (!token.startsWith('W1:') || !TOKEN_SAFE_RE.test(token)) return token;
   const room = roomId.trim().toUpperCase();
   const cleanBase = normalizeHttpBaseUrl(baseUrl);
   if (!cleanBase || !ROOM_CODE_RE.test(room)) return token;
@@ -63,13 +64,13 @@ export function buildOfferQrLink(
  */
 export function buildSyncQrLink(syncToken: string, baseUrl?: string | null): string {
   const token = syncToken.trim();
-  if (!token.startsWith('E1:')) return token;
+  if (!token.startsWith('E1:') || !TOKEN_SAFE_RE.test(token)) return token;
   const cleanBase = normalizeHttpBaseUrl(baseUrl);
   if (!cleanBase) return token;
   return `${cleanBase}#e=${token}`;
 }
 
-function parseParams(paramStr: string): ParsedQrLink | null {
+function parseFragmentParams(paramStr: string): ParsedQrLink | null {
   if (!paramStr) return null;
   let params: URLSearchParams;
   try {
@@ -78,14 +79,21 @@ function parseParams(paramStr: string): ParsedQrLink | null {
     return null;
   }
 
-  const w = params.get('w')?.trim();
+  // Reject ambiguous duplicate parameters or co-occurring offer+rpc tokens
+  const rAll = params.getAll('r');
+  const wAll = params.getAll('w');
+  const eAll = params.getAll('e');
+  if (rAll.length > 1 || wAll.length > 1 || eAll.length > 1) return null;
+  if (wAll.length > 0 && eAll.length > 0) return null;
+
+  const w = wAll[0]?.trim();
   if (w && w.startsWith('W1:')) {
-    const r = params.get('r')?.trim().toUpperCase();
+    const r = rAll[0]?.trim().toUpperCase();
     const roomId = r && ROOM_CODE_RE.test(r) ? r : undefined;
     return roomId ? { kind: 'offer', token: w, roomId } : { kind: 'offer', token: w };
   }
 
-  const e = params.get('e')?.trim();
+  const e = eAll[0]?.trim();
   if (e && e.startsWith('E1:')) {
     return { kind: 'rpc', token: e };
   }
@@ -95,7 +103,8 @@ function parseParams(paramStr: string): ParsedQrLink | null {
 
 /**
  * Extracts either a WebRTC Offer (`W1:...` + optional `roomId`) or RPC/Sync (`E1:...`)
- * token from a raw code, a `#fragment`, or a full HTTP(S) deep-link URL.
+ * token from a raw code, a `#fragment`, or a full HTTP(S) deep-link URL (`#` fragment only;
+ * query strings `?` are intentionally ignored so payloads never hit server logs/referrers).
  * Never throws on arbitrary input.
  */
 export function parseQrLinkOrToken(raw: string): ParsedQrLink | null {
@@ -110,13 +119,13 @@ export function parseQrLinkOrToken(raw: string): ParsedQrLink | null {
     return { kind: 'rpc', token: trimmed };
   }
   if (trimmed.startsWith('#')) {
-    return parseParams(trimmed.slice(1));
+    return parseFragmentParams(trimmed.slice(1));
   }
 
   try {
     const url = new URL(trimmed);
     if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
-    return parseParams(url.hash.slice(1)) ?? parseParams(url.search.slice(1));
+    return parseFragmentParams(url.hash.slice(1));
   } catch {
     return null;
   }
@@ -137,6 +146,10 @@ export function extractRpcToken(raw: string): string | null {
 export function isDeepLinkUrl(raw: string): boolean {
   if (typeof raw !== 'string') return false;
   const trimmed = raw.trim();
-  if (!trimmed.startsWith('http://') && !trimmed.startsWith('https://')) return false;
+  if (!/^https?:\/\//i.test(trimmed)) return false;
   return parseQrLinkOrToken(trimmed) !== null;
+}
+
+export function isOversizedQrLink(raw: string): boolean {
+  return typeof raw === 'string' && raw.trim().length > MAX_QR_LINK_LENGTH;
 }

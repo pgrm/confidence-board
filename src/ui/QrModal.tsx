@@ -84,8 +84,8 @@ export function QrDisplayModal({
   const parsedLink = isDeepLinkUrl(value) ? parseQrLinkOrToken(value) : null;
   const encodingLabel = parsedLink
     ? parsedLink.kind === 'offer'
-      ? 'Deep-link URL + compressed WebRTC pairing SDP (scan with phone camera or in-app)'
-      : 'Deep-link URL + table snapshot (scan with phone camera or in-app)'
+      ? 'Deep-link URL (#fragment, stays client-side) + compressed WebRTC SDP (not encrypted)'
+      : 'Deep-link URL (#fragment, stays client-side) + obfuscated anti-peek snapshot (not encrypted)'
     : value.startsWith('W1:')
       ? 'Compressed WebRTC pairing SDP (not encrypted)'
       : value.startsWith('E1:')
@@ -117,6 +117,10 @@ export function QrDisplayModal({
         {qrError ? (
           <div className="alert alert-error" role="alert">
             {qrError}
+          </div>
+        ) : !value ? (
+          <div className="alert alert-warn" role="status">
+            Generating QR code...
           </div>
         ) : (
           <div className="qr-frame" role="img" aria-label={title ? `${title} QR code` : 'QR Code'}>
@@ -400,7 +404,7 @@ export function QrScanModal({ open, title, subtitle, onScan, onClose }: QrScanMo
           <form id={manualFormId} onSubmit={handleManualSubmit} className="stack">
             <textarea
               rows={3}
-              placeholder="Paste E1:..., W1:..., or https://... invite link"
+              placeholder="Paste E1:..., W1:..., or http(s)://... invite link"
               value={manualText}
               onChange={(e) => setManualText(e.target.value)}
             />

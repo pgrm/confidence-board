@@ -62,7 +62,7 @@ export function HostLobby({
         <div className="row-between">
           <h2>Players ({state.players.length})</h2>
           <span className="pill">
-            {deviceCount} {displayOnly ? 'remote ' : ''}phone(s)
+            {deviceCount} {displayOnly ? 'remote ' : ''}phone{deviceCount === 1 ? '' : 's'}
           </span>
         </div>
         <div className="stack">
@@ -84,7 +84,9 @@ export function HostLobby({
                     <strong>{p.name}</strong>
                     <div className="tiny">
                       {p.deviceId === state.hostDeviceId
-                        ? 'Host phone'
+                        ? displayOnly
+                          ? 'Table Display'
+                          : 'Host phone'
                         : `${dev?.label ?? 'Player'} · ${dev?.transport === 'webrtc' ? 'Wi-Fi' : 'QR'}`}
                     </div>
                   </div>
