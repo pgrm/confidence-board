@@ -72,7 +72,7 @@ describe('qrLink deep-link helpers', () => {
     expect(buildSyncQrLink(syncToken, null)).toBe(syncToken);
   });
 
-  it('parses raw codes, #fragments, percent-encoded colons, and query-string fallbacks', () => {
+  it('parses raw codes, #fragments, percent-encoded colons, and rejects query-string fallbacks', () => {
     const offerToken = compressSdp({ type: 'offer', sdp: SAMPLE_OFFER_SDP });
     expect(extractOfferPayload(offerToken)).toEqual({ token: offerToken });
     expect(extractOfferPayload(`#r=AB12CD&w=${offerToken}`)).toEqual({

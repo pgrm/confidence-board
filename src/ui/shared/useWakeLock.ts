@@ -40,6 +40,8 @@ export function useWakeLock(allowed = true): WakeLockState {
   const releaseHandlerRef = useRef<(() => void) | null>(null);
   const generationRef = useRef(0);
   const inFlightRef = useRef(false);
+  const retryWantedRef = useRef(false);
+  const wantedRef = useRef(false);
 
   const releaseCurrent = useCallback(async () => {
     const sentinel = sentinelRef.current;
@@ -61,9 +63,14 @@ export function useWakeLock(allowed = true): WakeLockState {
 
   const acquire = useCallback(
     async (gen: number) => {
-      if (!supported || !allowed || sentinelRef.current || inFlightRef.current) return;
+      if (!supported || !allowed || sentinelRef.current) return;
+      if (inFlightRef.current) {
+        retryWantedRef.current = true;
+        return;
+      }
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       inFlightRef.current = true;
+      retryWantedRef.current = false;
       let sentinel: WakeLockSentinelLike | null = null;
       try {
         sentinel = await (navigator as NavigatorWithWakeLock).wakeLock!.request('screen');
@@ -83,6 +90,10 @@ export function useWakeLock(allowed = true): WakeLockState {
           } catch {
             // ignore
           }
+        }
+        if (retryWantedRef.current && wantedRef.current && generationRef.current > gen) {
+          retryWantedRef.current = false;
+          void acquire(generationRef.current);
         }
         return;
       }
@@ -104,7 +115,10 @@ export function useWakeLock(allowed = true): WakeLockState {
 
   useEffect(() => {
     const gen = ++generationRef.current;
-    if (!enabled || !allowed || !supported) {
+    const isWanted = enabled && allowed && supported;
+    wantedRef.current = isWanted;
+    if (!isWanted) {
+      retryWantedRef.current = false;
       void releaseCurrent();
       return;
     }
@@ -119,6 +133,7 @@ export function useWakeLock(allowed = true): WakeLockState {
     document.addEventListener('visibilitychange', onVisibility);
     return () => {
       generationRef.current++;
+      wantedRef.current = false;
       document.removeEventListener('visibilitychange', onVisibility);
       void releaseCurrent();
     };

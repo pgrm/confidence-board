@@ -376,7 +376,22 @@ describe('UI integration flows', () => {
 
     // 6. Corrupt hash displays role="alert" error banner
     window.history.replaceState(null, '', `${window.location.pathname}#r=BADROOM&w=W1:NOTVALID`);
-    render(<App />);
+    const sixth = render(<App />);
     expect(screen.getByRole('alert')).toHaveTextContent(/Offer|Invalid|Corrupt/i);
+    sixth.unmount();
+    localStorage.clear();
+
+    // 7. Unjoined player joins in-place inside PlayerView, then hashchange for another room -> confirmation prompt!
+    render(<App />);
+    await user.click(screen.getByRole('button', { name: 'Join Existing Room' }));
+    await user.type(screen.getByPlaceholderText('e.g. K7M2P9'), 'AAA111');
+    await user.click(screen.getByRole('button', { name: /Join via QR-RPC/ }));
+    const joinModal = screen.getByRole('dialog');
+    await user.click(within(joinModal).getAllByRole('button', { name: 'Close' })[0]!);
+    await act(async () => {
+      window.history.replaceState(null, '', otherOfferLink.slice(window.location.origin.length));
+      window.dispatchEvent(new HashChangeEvent('hashchange'));
+    });
+    expect(await screen.findByText('Invite link detected for Room OTHER9')).toBeInTheDocument();
   });
 });
