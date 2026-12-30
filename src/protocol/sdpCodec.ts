@@ -1,4 +1,5 @@
 import { base64UrlToBytes, bytesToBase64Url, decodeUtf8Fatal, encodeUtf8 } from './base64url';
+import type { CandidateStats } from './diagnostics';
 import { isOversizedQrLink, parseQrLinkOrToken } from './qrLink';
 
 export const SDP_QR_PREFIX = 'W1:';
@@ -146,6 +147,52 @@ function randomSessionId(): string {
   return val.toString();
 }
 
+export function inspectSdpCandidates(sdp: string): CandidateStats {
+  const stats: CandidateStats = {
+    totalRaw: 0,
+    keptUdpHost: 0,
+    ipv4Lan: 0,
+    mdnsLocal: 0,
+    ipv4Other: 0,
+    ipv6Global: 0,
+    ipv6LinkLocal: 0,
+    loopbackFiltered: 0,
+    tcpFiltered: 0,
+    srflxOrRelay: 0,
+  };
+  for (const line of sdp.split(/\r?\n/)) {
+    if (!line.startsWith('a=candidate:')) continue;
+    stats.totalRaw += 1;
+    const body = line.slice('a=candidate:'.length).trim();
+    const parts = body.split(/\s+/);
+    const transport = parts[2]?.toLowerCase();
+    const addr = parts[4] ?? '';
+    const typValue = parts[7]?.toLowerCase();
+    if (transport === 'tcp') {
+      stats.tcpFiltered += 1;
+      continue;
+    }
+    if (typValue === 'srflx' || typValue === 'relay' || typValue === 'prflx') {
+      stats.srflxOrRelay += 1;
+      continue;
+    }
+    const check = isValidHostUdpCandidate(body);
+    if (!check.valid) continue;
+    const score = candidateScore(addr);
+    if (score >= 99) {
+      stats.loopbackFiltered += 1;
+      continue;
+    }
+    stats.keptUdpHost += 1;
+    if (score === 0) stats.ipv4Lan += 1;
+    else if (score === 1) stats.mdnsLocal += 1;
+    else if (score === 2) stats.ipv4Other += 1;
+    else if (score === 3) stats.ipv6Global += 1;
+    else if (score === 4) stats.ipv6LinkLocal += 1;
+  }
+  return stats;
+}
+
 export function compressSdp(desc: RTCSessionDescriptionInit): string {
   const sdp = desc.sdp ?? '';
   const type = desc.type === 'answer' ? 'a' : 'o';
@@ -186,7 +233,7 @@ export function compressSdp(desc: RTCSessionDescriptionInit): string {
 
   if (cands.length === 0) {
     throw new Error(
-      'No local Wi-Fi UDP candidates found. Ensure Local Network permission is granted, or use QR-RPC backup mode.',
+      'No local Wi-Fi UDP candidates found. Ensure Local Network permission is granted, or continue in Offline QR mode.',
     );
   }
 

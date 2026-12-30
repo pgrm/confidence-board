@@ -1,8 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
+  COMBINED_QR_PREFIX,
   compressSdp,
+  decodeCombinedReturnQr,
   decodeRpcQr,
   decompressSdp,
+  encodeCombinedReturnQr,
   encodeRpcQr,
   isClientRpc,
   isHostSnapshot,
@@ -186,5 +189,50 @@ describe('qrCodec W1 minimal SDP compression', () => {
       },
     };
     expect(isHostSnapshot(badSnap)).toBe(false);
+  });
+
+  it('round-trips C1 combined Return QR and rejects malformed/offer-typed payloads', () => {
+    const answerSdp = [
+      'v=0',
+      'o=- 1 2 IN IP4 127.0.0.1',
+      's=-',
+      't=0 0',
+      'a=group:BUNDLE 0',
+      'm=application 9 UDP/DTLS/SCTP webrtc-datachannel',
+      'c=IN IP4 0.0.0.0',
+      'a=ice-ufrag:AbCd1234',
+      'a=ice-pwd:EfGh5678IjKl9012MnOp3456',
+      'a=fingerprint:sha-256 00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF',
+      'a=setup:active',
+      'a=mid:0',
+      'a=sctp-port:5000',
+      'a=candidate:1 1 udp 2122260223 192.168.1.42 54321 typ host',
+      'a=end-of-candidates',
+    ].join('\r\n') + '\r\n';
+    const answerToken = compressSdp({ type: 'answer', sdp: answerSdp });
+    const joinRpc = {
+      v: 1 as const,
+      roomId: 'K7M2P9',
+      deviceId: 'd_bob1',
+      seq: 1,
+      authToken: 'secret_bob_12345',
+      type: 'JOIN_DEVICE' as const,
+      transport: 'qr' as const,
+      label: 'Bob',
+      players: [{ id: 'p_bob1', name: 'Bob', color: '#f59e0b' }],
+    };
+
+    const combined = encodeCombinedReturnQr(joinRpc, answerToken);
+    expect(combined.startsWith(COMBINED_QR_PREFIX)).toBe(true);
+    const decoded = decodeCombinedReturnQr(combined);
+    expect(decoded).toEqual({ joinRpc, answerToken });
+
+    // Non-C1 returns null
+    expect(decodeCombinedReturnQr(encodeRpcQr(joinRpc))).toBeNull();
+    // Wrong SDP type (offer instead of answer) throws
+    const offerToken = compressSdp({ type: 'offer', sdp: answerSdp.replace('active', 'actpass') });
+    expect(() => decodeCombinedReturnQr(encodeCombinedReturnQr(joinRpc, offerToken))).toThrow(
+      /Answer/i,
+    );
   });
 });

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { createDisplayOnlyRoom, createInitialRoom } from './engine/reducer';
-import { PLAYER_COLORS, type RoomState } from './engine/types';
+import type { RoomState } from './engine/types';
+import { loadUserPreferences, saveUserPreferences } from './protocol/preferences';
 import { decodeRpcQr, isHostSnapshot } from './protocol/qrCodec';
 import { ROOM_CODE_RE, parseQrLinkOrToken } from './protocol/qrLink';
 import { decompressSdp } from './protocol/sdpCodec';
@@ -19,6 +20,8 @@ import { HostView } from './ui/HostView';
 import { PlayerView, type IncomingPlayerInvite } from './ui/PlayerView';
 import { AlertBanner } from './ui/shared/AlertBanner';
 import { ColorSwatchPicker } from './ui/shared/ColorSwatchPicker';
+import { DiagnosticsModal } from './ui/shared/DiagnosticsModal';
+import { HowToPlayModal } from './ui/shared/HowToPlayModal';
 
 type ViewMode =
   | { kind: 'home' }
@@ -200,8 +203,11 @@ export function App() {
   const savedRef = useRef(saved);
   savedRef.current = saved;
 
-  const [hostName, setHostName] = useState('');
-  const [hostColor, setHostColor] = useState<string>(PLAYER_COLORS[0]);
+  const [initialPrefs] = useState(() => loadUserPreferences());
+  const [hostName, setHostName] = useState(initialPrefs.hostName);
+  const [hostColor, setHostColor] = useState<string>(initialPrefs.hostColor);
+  const [guideOpen, setGuideOpen] = useState(false);
+  const [diagOpen, setDiagOpen] = useState(false);
   const [theme, setTheme] = useState<ThemePreference>(() => loadThemePreference());
   const [swReady, setSwReady] = useState<boolean>(() =>
     typeof navigator !== 'undefined' ? Boolean(navigator.serviceWorker?.controller) : false,
@@ -345,12 +351,23 @@ export function App() {
 
   const handleHostStart = (e: React.FormEvent) => {
     e.preventDefault();
-    const room = createInitialRoom(hostName.trim() || 'Host', hostColor);
+    const prefs = loadUserPreferences();
+    const cleanName = hostName.trim();
+    saveUserPreferences({ hostName: cleanName, hostColor, lastHostMode: 'play' });
+    const room = createInitialRoom(cleanName || 'Host', hostColor, {
+      tokenValues: prefs.tokenValues,
+      totalRounds: prefs.totalRounds,
+    });
     setView({ kind: 'host', state: room });
   };
 
   const handleDisplayOnlyStart = () => {
-    const room = createDisplayOnlyRoom();
+    const prefs = loadUserPreferences();
+    saveUserPreferences({ lastHostMode: 'display' });
+    const room = createDisplayOnlyRoom({
+      tokenValues: prefs.tokenValues,
+      totalRounds: prefs.totalRounds,
+    });
     setView({ kind: 'host', state: room });
   };
 
@@ -380,10 +397,28 @@ export function App() {
           <span className="brand-mark">10</span>
           <span>Confidence Board</span>
         </div>
-        <div className="row">
+        <div className="row" style={{ gap: 6 }}>
           <span className={`pill ${offline ? 'pill-warn' : swReady ? 'pill-success' : ''}`}>
             {offline ? 'Offline' : swReady ? 'Offline Ready' : 'Online'}
           </span>
+          <button
+            type="button"
+            className="btn-sm"
+            onClick={() => setGuideOpen(true)}
+            aria-label="How to Play"
+            title="How to Play"
+          >
+            ? Guide
+          </button>
+          <button
+            type="button"
+            className="btn-sm"
+            onClick={() => setDiagOpen(true)}
+            aria-label="Open Diagnostics"
+            title="Diagnostics & Bug Report"
+          >
+            🩺
+          </button>
           <button
             type="button"
             className="btn-sm"
@@ -440,9 +475,12 @@ export function App() {
             <h1>Travel-Ready Table Companion</h1>
             <p className="muted">
               Bring only your question cards. Track single-use confidence tokens, numeric estimates,
-              and hidden bets purely locally via <strong>Wi-Fi WebRTC</strong> or{' '}
-              <strong>offline QR codes</strong>.
+              and hidden bets locally via <strong>Live Wi-Fi</strong> with automatic{' '}
+              <strong>Offline QR</strong> fallback.
             </p>
+            <button type="button" className="btn-sm" onClick={() => setGuideOpen(true)}>
+              First time? How it works (2 scans)
+            </button>
           </div>
 
           {saved.corruptCleared && (
@@ -580,8 +618,8 @@ export function App() {
           <div className="card">
             <h2>Join a Table</h2>
             <p className="muted">
-              Connect via local Wi-Fi WebRTC or offline QR-RPC. You can even share this phone with
-              friends before Round 1 starts.
+              Scan the Host&apos;s Join QR with your phone camera, or enter the Table Code here.
+              You can also share this phone with friends before Game 1 starts.
             </p>
             <button type="button" className="btn-block" onClick={handleJoinStart}>
               Join Existing Room
@@ -596,7 +634,11 @@ export function App() {
       )}
 
       {view.kind === 'host' && (
-        <HostView initialState={view.state} onExit={returnHome} />
+        <HostView
+          initialState={view.state}
+          onOpenDiagnostics={() => setDiagOpen(true)}
+          onExit={returnHome}
+        />
       )}
 
       {view.kind === 'player' && (
@@ -605,9 +647,32 @@ export function App() {
           initialSession={view.session}
           incomingInvite={incomingInvite}
           onInviteConsumed={handleInviteConsumed}
+          onOpenDiagnostics={() => setDiagOpen(true)}
           onExit={returnHome}
         />
       )}
+
+      <HowToPlayModal open={guideOpen} onClose={() => setGuideOpen(false)} />
+      <DiagnosticsModal
+        open={diagOpen}
+        role={
+          view.kind === 'host'
+            ? view.state.displayOnly
+              ? 'table_display'
+              : 'host'
+            : view.kind === 'player'
+              ? 'player'
+              : 'home'
+        }
+        roomId={
+          view.kind === 'host'
+            ? view.state.roomId
+            : view.kind === 'player'
+              ? view.session.roomId
+              : undefined
+        }
+        onClose={() => setDiagOpen(false)}
+      />
     </div>
   );
 }

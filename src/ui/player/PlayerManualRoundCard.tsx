@@ -25,7 +25,7 @@ export function PlayerManualRoundCard({
   return (
     <details className="card" open>
       <summary style={{ fontWeight: 700, fontSize: '0.96rem', color: 'var(--text)' }}>
-        Round Control (QR-RPC / Skip Sync QR) — R{round}
+        Round Control (Offline QR) — R{round}
       </summary>
       <div className="stack" style={{ marginTop: 8 }}>
         <p className="tiny">

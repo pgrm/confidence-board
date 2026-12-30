@@ -1,29 +1,44 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import QRCode from 'qrcode';
 import type { RoomState } from '../../engine/types';
 import { AddLocalSeatForm } from './AddLocalSeatForm';
+import { TableLeaderboardCard } from './TableLeaderboardCard';
 
 interface HostLobbyProps {
   state: RoomState;
-  onPairWebRtc: () => void;
-  onScanQrJoin: () => void;
-  onShowRoomQr: () => void;
+  joinQr: {
+    value: string;
+    hasWebRtcOffer: boolean;
+    ready: boolean;
+    error: string | null;
+  };
+  onRefreshJoinQr: () => void;
+  onEnlargeJoinQr: () => void;
+  onScanReturnQr: () => void;
+  onShowSyncQr: () => void;
   onAddLocalPlayer: (name: string, color: string) => boolean;
-  onRemoveLocalPlayer: (playerId: string) => void;
+  onRemovePlayer: (playerId: string) => void;
   onApplyTokens: (csv: string) => boolean;
   onStartGame: () => void;
+  onOpenDiagnostics?: () => void;
 }
 
 export function HostLobby({
   state,
-  onPairWebRtc,
-  onScanQrJoin,
-  onShowRoomQr,
+  joinQr,
+  onRefreshJoinQr,
+  onEnlargeJoinQr,
+  onScanReturnQr,
+  onShowSyncQr,
   onAddLocalPlayer,
-  onRemoveLocalPlayer,
+  onRemovePlayer,
   onApplyTokens,
   onStartGame,
+  onOpenDiagnostics,
 }: HostLobbyProps) {
   const [customTokensText, setCustomTokensText] = useState(state.config.tokenValues.join(','));
+  const [copiedLink, setCopiedLink] = useState(false);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
   const displayOnly = Boolean(state.displayOnly);
   const deviceCount = displayOnly
     ? Object.values(state.devices).filter((d) => !d.isHost).length
@@ -33,34 +48,102 @@ export function HostLobby({
     setCustomTokensText(state.config.tokenValues.join(','));
   }, [state.config.tokenValues]);
 
+  useEffect(() => {
+    if (!canvasRef.current || !joinQr.value) return;
+    const dpr = typeof window !== 'undefined' ? Math.max(2, Math.ceil(window.devicePixelRatio || 1)) : 2;
+    QRCode.toCanvas(canvasRef.current, joinQr.value, {
+      errorCorrectionLevel: joinQr.value.length > 320 ? 'L' : 'M',
+      margin: 2,
+      scale: dpr * 2,
+      color: { dark: '#000000', light: '#ffffff' },
+    }).catch(() => {});
+  }, [joinQr.value]);
+
+  const handleCopyLink = async () => {
+    if (!joinQr.value) return;
+    try {
+      await navigator.clipboard.writeText(joinQr.value);
+      setCopiedLink(true);
+      setTimeout(() => setCopiedLink(false), 1800);
+    } catch {
+      // ignore
+    }
+  };
+
   return (
     <>
       <div className="card" style={{ textAlign: 'center' }}>
         <span className="tiny">
-          {displayOnly ? 'TABLE DISPLAY — SHARE THIS ROOM CODE' : 'SHARE THIS ROOM CODE'}
+          {displayOnly ? 'TABLE DISPLAY — TABLE CODE' : 'TABLE CODE'}
         </span>
         <div className="room-code">{state.roomId}</div>
-        <p className="muted">
-          {displayOnly
-            ? 'Lay this screen in the center of the table. Players scan Pair Wi-Fi (QR) or Room Info QR with their phone camera to open the app and join directly.'
-            : 'Each phone chooses 1 or more seats before Round 1 starts. Player phones lock seats on start; Host can add or take over anytime.'}
-        </p>
-        <div className="grid-2">
-          <button type="button" className="btn-primary" onClick={onPairWebRtc}>
-            Pair Wi-Fi (QR)
+
+        <ol className="step-strip">
+          <li>
+            <strong>1.</strong> Friend scans this QR with phone camera
+          </li>
+          <li>
+            <strong>2.</strong> Tap <em>Scan Return QR</em> below
+          </li>
+          <li>
+            <strong>3.</strong> Start Game {state.gameNumber || 1}
+          </li>
+        </ol>
+
+        {joinQr.value ? (
+          <div
+            className="qr-frame"
+            role="img"
+            aria-label="Table Join QR code"
+            style={{ cursor: 'pointer' }}
+            onClick={onEnlargeJoinQr}
+          >
+            <canvas ref={canvasRef} aria-hidden="true" />
+          </div>
+        ) : (
+          <div className="card-subtle" style={{ minHeight: 160, justifyContent: 'center' }}>
+            <span className="muted">Preparing Join QR...</span>
+          </div>
+        )}
+
+        <div className="row" style={{ justifyContent: 'center', flexWrap: 'wrap' }}>
+          <span className={`pill ${joinQr.hasWebRtcOffer ? 'pill-success' : 'pill-warn'}`}>
+            {joinQr.hasWebRtcOffer
+              ? 'Live Wi-Fi + Offline QR Ready'
+              : joinQr.ready
+                ? 'Offline QR Mode'
+                : 'Preparing Wi-Fi...'}
+          </span>
+          {joinQr.error && onOpenDiagnostics && (
+            <button type="button" className="btn-sm" onClick={onOpenDiagnostics}>
+              Why no Wi-Fi?
+            </button>
+          )}
+        </div>
+
+        <button type="button" className="btn-primary btn-block" onClick={onScanReturnQr}>
+          📷 Scan Player&apos;s Return QR
+        </button>
+
+        <div className="row" style={{ justifyContent: 'center', flexWrap: 'wrap' }}>
+          <button type="button" className="btn-sm" onClick={onEnlargeJoinQr} disabled={!joinQr.value}>
+            Enlarge QR
           </button>
-          <button type="button" onClick={onScanQrJoin}>
-            Scan QR-RPC Join
+          <button type="button" className="btn-sm" onClick={onRefreshJoinQr}>
+            Refresh QR
+          </button>
+          <button type="button" className="btn-sm" onClick={handleCopyLink} disabled={!joinQr.value}>
+            {copiedLink ? 'Copied Link ✓' : 'Copy Link'}
+          </button>
+          <button type="button" className="btn-sm" onClick={onShowSyncQr}>
+            Sync QR
           </button>
         </div>
-        <button type="button" className="btn-sm" onClick={onShowRoomQr}>
-          Show Room Info QR
-        </button>
       </div>
 
       <div className="card">
         <div className="row-between">
-          <h2>Players ({state.players.length})</h2>
+          <h2>Players at Table ({state.players.length})</h2>
           <span className="pill">
             {deviceCount} {displayOnly ? 'remote ' : ''}phone{deviceCount === 1 ? '' : 's'}
           </span>
@@ -69,13 +152,16 @@ export function HostLobby({
           {state.players.length === 0 && (
             <div className="card-subtle" style={{ textAlign: 'center' }}>
               <p className="muted">
-                No players joined yet. Show the <strong>Pair Wi-Fi (QR)</strong> or{' '}
-                <strong>Show Room Info QR</strong> so friends can scan with their camera and join.
+                No players joined yet. Have friends scan the <strong>Join QR</strong> above and
+                show their Return QR back to you.
               </p>
             </div>
           )}
           {state.players.map((p) => {
             const dev = state.devices[p.deviceId];
+            const isHostSeat = p.deviceId === state.hostDeviceId;
+            const canRemove =
+              displayOnly || !isHostSeat || (isHostSeat && state.players.length > 1);
             return (
               <div key={p.id} className="player-row">
                 <div className="row">
@@ -83,19 +169,25 @@ export function HostLobby({
                   <div>
                     <strong>{p.name}</strong>
                     <div className="tiny">
-                      {p.deviceId === state.hostDeviceId
+                      {isHostSeat
                         ? displayOnly
                           ? 'Table Display'
                           : 'Host phone'
-                        : `${dev?.label ?? 'Player'} · ${dev?.transport === 'webrtc' ? 'Wi-Fi' : 'QR'}`}
+                        : `${dev?.label ?? 'Player'} · ${
+                            dev?.transport === 'webrtc'
+                              ? dev.connected
+                                ? 'Live Wi-Fi'
+                                : 'Live Wi-Fi (offline)'
+                              : 'Offline QR'
+                          }`}
                     </div>
                   </div>
                 </div>
-                {!displayOnly && p.deviceId === state.hostDeviceId && state.players.length > 1 && (
+                {canRemove && (
                   <button
                     type="button"
                     className="btn-sm btn-danger"
-                    onClick={() => onRemoveLocalPlayer(p.id)}
+                    onClick={() => onRemovePlayer(p.id)}
                     aria-label={`Remove ${p.name}`}
                   >
                     ✕
@@ -115,7 +207,7 @@ export function HostLobby({
         )}
 
         <details>
-          <summary>Token values & round settings</summary>
+          <summary>Token values &amp; round settings</summary>
           <div className="stack" style={{ marginTop: 8 }}>
             <label className="field">
               Token values (comma-separated)
@@ -146,9 +238,17 @@ export function HostLobby({
           disabled={state.players.length === 0}
           onClick={onStartGame}
         >
-          Start Game ({state.players.length} Player{state.players.length === 1 ? '' : 's'})
+          Start Game {state.gameNumber || 1} ({state.players.length} Player
+          {state.players.length === 1 ? '' : 's'})
         </button>
       </div>
+
+      {state.completedGames.length > 0 && (
+        <TableLeaderboardCard
+          players={state.players}
+          completedGames={state.completedGames}
+        />
+      )}
     </>
   );
 }

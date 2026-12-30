@@ -661,4 +661,81 @@ describe('PlayerController deep module', () => {
     player.dispose();
     joinedPlayer.dispose();
   });
+
+  it('supports unified C1 combined Return QR join -> immediate registration -> Live Wi-Fi upgrade AND Offline QR fallback', async () => {
+    const storage = createMemoryStorage();
+    const { factory, peers } = createFakePeerFactory();
+    const { compressSdp } = await import('../src/protocol/sdpCodec');
+    const answerSdp = [
+      'v=0',
+      'o=- 1 2 IN IP4 127.0.0.1',
+      's=-',
+      't=0 0',
+      'a=group:BUNDLE 0',
+      'm=application 9 UDP/DTLS/SCTP webrtc-datachannel',
+      'c=IN IP4 0.0.0.0',
+      'a=ice-ufrag:AbCd1234',
+      'a=ice-pwd:EfGh5678IjKl9012MnOp3456',
+      'a=fingerprint:sha-256 00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF',
+      'a=setup:active',
+      'a=mid:0',
+      'a=sctp-port:5000',
+      'a=candidate:1 1 udp 2122260223 192.168.1.42 54321 typ host',
+      'a=end-of-candidates',
+    ].join('\r\n') + '\r\n';
+    const realAnswer = compressSdp({ type: 'answer', sdp: answerSdp });
+    const realOffer = compressSdp({ type: 'offer', sdp: answerSdp.replace('active', 'actpass') });
+
+    const host = new HostController(createInitialRoom('Alice'), {
+      storage,
+      peers: factory,
+      getBaseUrl: () => 'https://pgrm.github.io/confidence-board/',
+    });
+    const roomId = host.getViewSnapshot().state.roomId;
+
+    // Host auto-prepares inline Join QR
+    await host.prepareLobbyJoinQr();
+    expect(host.getViewSnapshot().lobbyJoinQr.hasWebRtcOffer).toBe(true);
+    expect(host.getViewSnapshot().lobbyJoinQr.value).toContain(`#r=${roomId}&w=`);
+
+    // Player loads Offer & calls joinUnified() -> emits C1: Return QR
+    const player = new PlayerController(createDefaultPlayerSession(), { storage, peers: factory });
+    player.setPendingOffer({ token: realOffer, roomId });
+    player.updateSeatDraft(0, { name: 'Bob' });
+    const origCreate = factory.create;
+    factory.create = (cb) => {
+      const p = origCreate(cb) as FakePeer;
+      p.answerToken = realAnswer;
+      return p;
+    };
+    const returnQr = await player.joinUnified();
+    expect(returnQr?.value.startsWith('C1:')).toBe(true);
+
+    // Host scans C1: ONCE -> Bob is registered immediately in Offline QR mode
+    const err = await host.ingestReturnOrClientQr(returnQr!.value);
+    expect(err).toBeNull();
+    expect(host.getViewSnapshot().state.players.some((p) => p.name === 'Bob')).toBe(true);
+    const bobDevId = host.getViewSnapshot().state.players.find((p) => p.name === 'Bob')!.deviceId;
+    expect(host.getViewSnapshot().state.devices[bobDevId]?.transport).toBe('qr');
+
+    // When Host's pending peer opens -> upgrades Bob automatically to Live Wi-Fi!
+    peers[0]!.simulateOpen();
+    expect(host.getViewSnapshot().state.devices[bobDevId]?.transport).toBe('webrtc');
+    expect(host.getViewSnapshot().state.devices[bobDevId]?.connected).toBe(true);
+
+    // Second friend gets graceful Offline QR fallback + diagnostics banner when Answer fails!
+    const player2 = new PlayerController(createDefaultPlayerSession(), { storage, peers: factory });
+    player2.setPendingOffer({ token: realOffer, roomId });
+    player2.updateSeatDraft(0, { name: 'Carol' });
+    const returnQr2 = await player2.joinUnified();
+    const pendingHostSlotPeer = peers[peers.length - 2]!;
+    pendingHostSlotPeer.failAcceptAnswer = true;
+    await host.ingestReturnOrClientQr(returnQr2!.value);
+    expect(host.getViewSnapshot().state.players.some((p) => p.name === 'Carol')).toBe(true);
+    expect(host.getViewSnapshot().banner?.showDiagnostics).toBe(true);
+
+    host.dispose();
+    player.dispose();
+    player2.dispose();
+  });
 });

@@ -19,11 +19,14 @@ import {
 } from '../engine/types';
 import { base64UrlToBytes, bytesToBase64Url, decodeUtf8Fatal, encodeUtf8 } from './base64url';
 import { isOversizedQrLink, parseQrLinkOrToken } from './qrLink';
+import { decompressSdp } from './sdpCodec';
 
 export { SDP_QR_PREFIX, compressSdp, decompressSdp } from './sdpCodec';
 
 export const RPC_QR_PREFIX = 'E1:';
+export const COMBINED_QR_PREFIX = 'C1:';
 const MAX_RPC_QR_LENGTH = 16384;
+const MAX_COMBINED_QR_LENGTH = 20480;
 
 // ---------------------------------------------------------------------------
 // Deterministic xorshift32 PRNG & Base64url helpers (casual anti-peek obfuscation)
@@ -187,7 +190,7 @@ function packMessage(msg: ClientRpc | HostSnapshot): unknown {
       : msg.config.totalRounds
     : [msg.config.totalRounds, msg.config.tokenValues];
 
-  return [
+  const baseTuple: unknown[] = [
     's',
     msg.roomId,
     msg.rev,
@@ -208,6 +211,15 @@ function packMessage(msg: ClientRpc | HostSnapshot): unknown {
     nl,
     rev,
   ];
+  const hasWins = Boolean(msg.tableWins && Object.keys(msg.tableWins).length > 0);
+  const gameNumber = msg.gameNumber && msg.gameNumber > 1 ? msg.gameNumber : undefined;
+  if (gameNumber !== undefined || hasWins) {
+    baseTuple.push(gameNumber ?? 1);
+    if (hasWins && msg.tableWins) {
+      baseTuple.push(msg.players.map((p) => msg.tableWins![p.id] ?? 0));
+    }
+  }
+  return baseTuple;
 }
 
 function unpackMessage(raw: unknown): ClientRpc | HostSnapshot {
@@ -351,7 +363,7 @@ function unpackMessage(raw: unknown): ClientRpc | HostSnapshot {
   }
 
   if (kind === 's') {
-    if (raw.length !== 12) throw new Error('Invalid HostSnapshot tuple.');
+    if (raw.length < 12 || raw.length > 14) throw new Error('Invalid HostSnapshot tuple.');
     const [
       ,
       roomId,
@@ -365,6 +377,8 @@ function unpackMessage(raw: unknown): ClientRpc | HostSnapshot {
       lockedIdxs,
       nlMarkersRaw,
       revRaw,
+      gameNumRaw,
+      tableWinsRaw,
     ] = raw;
 
     if (typeof roomId !== 'string' || !roomId || roomId.length > 12) {
@@ -544,10 +558,32 @@ function unpackMessage(raw: unknown): ClientRpc | HostSnapshot {
       };
     }
 
+    let gameNumber: number | undefined;
+    if (gameNumRaw !== undefined) {
+      if (!isSafeInt(gameNumRaw, 1)) throw new Error('Invalid gameNumber in snapshot.');
+      if (gameNumRaw > 1) gameNumber = gameNumRaw;
+    }
+
+    let tableWins: Record<string, number> | undefined;
+    if (tableWinsRaw !== undefined) {
+      if (!Array.isArray(tableWinsRaw) || tableWinsRaw.length !== players.length) {
+        throw new Error('Invalid tableWins in snapshot.');
+      }
+      const winsMap: Record<string, number> = {};
+      for (let i = 0; i < players.length; i++) {
+        const w = tableWinsRaw[i];
+        if (!isSafeInt(w, 0)) throw new Error('Invalid tableWins count in snapshot.');
+        if (w > 0) winsMap[players[i]!.id] = w;
+      }
+      if (Object.keys(winsMap).length > 0) tableWins = winsMap;
+    }
+
     return {
       v: 1,
       roomId,
       rev,
+      ...(gameNumber !== undefined ? { gameNumber } : {}),
+      ...(tableWins !== undefined ? { tableWins } : {}),
       round,
       phase,
       mode,
@@ -572,6 +608,48 @@ export function encodeRpcQr(msg: ClientRpc | HostSnapshot, saltOverride?: Uint8A
   combined.set(salt, 0);
   combined.set(masked, salt.length);
   return `${RPC_QR_PREFIX}${bytesToBase64Url(combined)}`;
+}
+
+/**
+ * Packs a Player JOIN_DEVICE RPC (E1:...) and WebRTC Answer SDP (W1:...) into a single
+ * scannable Return QR so the Host registers the player immediately while upgrading to Live Wi-Fi.
+ */
+export function encodeCombinedReturnQr(
+  joinRpc: Extract<ClientRpc, { type: 'JOIN_DEVICE' }>,
+  answerToken: string,
+): string {
+  const cleanAnswer = answerToken.trim();
+  if (!/^W1:[A-Za-z0-9_-]+$/.test(cleanAnswer)) {
+    throw new Error('Invalid WebRTC Answer token for combined Return QR.');
+  }
+  const joinToken = encodeRpcQr(joinRpc);
+  return `${COMBINED_QR_PREFIX}${joinToken}.${cleanAnswer}`;
+}
+
+export function decodeCombinedReturnQr(
+  raw: string,
+): { joinRpc: Extract<ClientRpc, { type: 'JOIN_DEVICE' }>; answerToken: string } | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith(COMBINED_QR_PREFIX)) return null;
+  if (trimmed.length > MAX_COMBINED_QR_LENGTH) {
+    throw new Error('Combined Return QR exceeds maximum size.');
+  }
+  const body = trimmed.slice(COMBINED_QR_PREFIX.length);
+  const parts = body.split('.');
+  if (parts.length !== 2 || !parts[0] || !parts[1]) {
+    throw new Error('Malformed combined Return QR.');
+  }
+  const [joinToken, answerToken] = parts;
+  const decodedJoin = decodeRpcQr(joinToken);
+  if (!isClientRpc(decodedJoin) || decodedJoin.type !== 'JOIN_DEVICE') {
+    throw new Error('Combined Return QR is missing a valid player join payload.');
+  }
+  const answerDesc = decompressSdp(answerToken);
+  if (answerDesc.type !== 'answer') {
+    throw new Error('Combined Return QR is missing a valid WebRTC Answer.');
+  }
+  return { joinRpc: decodedJoin, answerToken };
 }
 
 export function decodeRpcQr(raw: string): ClientRpc | HostSnapshot {
@@ -621,6 +699,13 @@ export function isHostSnapshot(msg: unknown): msg is HostSnapshot {
   if (msg['v'] !== 1) return false;
   if (typeof msg['roomId'] !== 'string' || !msg['roomId'] || msg['roomId'].length > 12) return false;
   if (!isSafeInt(msg['rev'], 1) || !isSafeInt(msg['round'], 0)) return false;
+  if (msg['gameNumber'] !== undefined && !isSafeInt(msg['gameNumber'], 1)) return false;
+  if (msg['tableWins'] !== undefined) {
+    if (!isPlainObj(msg['tableWins'])) return false;
+    for (const [pid, w] of Object.entries(msg['tableWins'])) {
+      if (!isSafeId(pid) || !isSafeInt(w, 0)) return false;
+    }
+  }
   if (typeof msg['phase'] !== 'string' || !VALID_PHASE_SET.has(msg['phase'])) return false;
   if (msg['mode'] !== null && (typeof msg['mode'] !== 'string' || !VALID_MODE_SET.has(msg['mode']))) {
     return false;

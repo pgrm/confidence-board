@@ -7,15 +7,15 @@ interface PlayerLobbyProps {
   seats: PlayerSeatDraft[];
   bannerSlot?: React.ReactNode;
   pendingOfferRoomId?: string | null;
-  onAcceptPendingOffer?: () => void;
+  joining?: boolean;
+  onJoinTable: () => void;
   onBack: () => void;
   onChangeRoomId: (roomId: string) => void;
-  onScanRoomQr: () => void;
+  onScanJoinQr: () => void;
   onAddSeat: () => void;
   onUpdateSeat: (idx: number, patch: Partial<PlayerSeatDraft>) => void;
   onRemoveSeat: (idx: number) => void;
-  onJoinQr: () => void;
-  onJoinWebRtc: () => void;
+  onJoinOfflineOnly?: () => void;
 }
 
 export function PlayerLobby({
@@ -23,17 +23,18 @@ export function PlayerLobby({
   seats,
   bannerSlot,
   pendingOfferRoomId = null,
-  onAcceptPendingOffer,
+  joining = false,
+  onJoinTable,
   onBack,
   onChangeRoomId,
-  onScanRoomQr,
+  onScanJoinQr,
   onAddSeat,
   onUpdateSeat,
   onRemoveSeat,
-  onJoinQr,
-  onJoinWebRtc,
+  onJoinOfflineOnly,
 }: PlayerLobbyProps) {
   const hasPendingOffer = pendingOfferRoomId !== null;
+
   return (
     <div className="card">
       <div className="row-between">
@@ -43,8 +44,20 @@ export function PlayerLobby({
         </button>
       </div>
 
+      <ol className="step-strip">
+        <li>
+          <strong>1.</strong> Scan Host Join QR or type Table Code
+        </li>
+        <li>
+          <strong>2.</strong> Confirm your name &amp; tap <em>Join Table</em>
+        </li>
+        <li>
+          <strong>3.</strong> Show Return QR back to Host once
+        </li>
+      </ol>
+
       <label className="field">
-        Room Code (6 letters/numbers from Host)
+        Table Code (from Host screen)
         <div className="row">
           <input
             type="text"
@@ -58,8 +71,8 @@ export function PlayerLobby({
               fontWeight: 700,
             }}
           />
-          <button type="button" onClick={onScanRoomQr} style={{ whiteSpace: 'nowrap' }}>
-            Scan QR
+          <button type="button" onClick={onScanJoinQr} style={{ whiteSpace: 'nowrap' }}>
+            📷 Scan QR
           </button>
         </div>
       </label>
@@ -75,8 +88,8 @@ export function PlayerLobby({
         )}
       </div>
       <p className="tiny">
-        Pass-and-play is supported on player phones too! All seats on this phone submit together in{' '}
-        <strong>one single QR code</strong>. Seat setup locks once Round 1 starts.
+        Sharing one phone? Add friends here before Game 1 starts. Picks stay hidden between players
+        and bundle into <strong>one QR code</strong>.
       </p>
 
       <div className="stack">
@@ -112,32 +125,33 @@ export function PlayerLobby({
 
       {hasPendingOffer && (
         <div className="alert alert-success" role="status">
-          Wi-Fi Offer loaded for Room <strong>{pendingOfferRoomId || roomId || 'table'}</strong> —
-          enter your name(s) above and tap <strong>Generate Answer QR (Step 2/2)</strong>.
+          Table <strong>{pendingOfferRoomId || roomId}</strong> ready — confirm your name(s) above
+          and tap <strong>Join Table</strong>. Live Wi-Fi connects automatically when supported,
+          otherwise it keeps playing with Offline QR.
         </div>
       )}
 
       {bannerSlot}
 
       <div className="stack">
-        {hasPendingOffer && onAcceptPendingOffer ? (
-          <>
-            <button type="button" className="btn-primary btn-block" onClick={onAcceptPendingOffer}>
-              Generate Answer QR (Step 2/2)
-            </button>
-            <button type="button" className="btn-block" onClick={onJoinQr}>
-              Join via QR-RPC Instead
-            </button>
-          </>
-        ) : (
-          <>
-            <button type="button" className="btn-primary btn-block" onClick={onJoinQr}>
-              Join via QR-RPC (Works Anywhere Offline)
-            </button>
-            <button type="button" className="btn-block" onClick={onJoinWebRtc}>
-              Join via Local Wi-Fi WebRTC (Scan Offer QR)
-            </button>
-          </>
+        <button
+          type="button"
+          className="btn-primary btn-block"
+          disabled={joining}
+          onClick={onJoinTable}
+        >
+          {joining
+            ? 'Preparing Return QR...'
+            : hasPendingOffer
+              ? 'Join Table (Show Return QR)'
+              : roomId.trim()
+                ? 'Join Table (Offline QR)'
+                : 'Scan Host Join QR'}
+        </button>
+        {hasPendingOffer && onJoinOfflineOnly && (
+          <button type="button" className="btn-sm btn-block" onClick={onJoinOfflineOnly}>
+            Skip Wi-Fi — Join via Offline QR Only
+          </button>
         )}
       </div>
     </div>
