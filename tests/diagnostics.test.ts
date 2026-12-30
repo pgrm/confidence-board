@@ -103,12 +103,14 @@ describe('diagnostics & root-cause classifier', () => {
       authToken: 'super_secret',
       sdp: 'v=0...',
       msg: 'Failed reaching 192.168.1.42 and abcdef.local with E1:SECRETTOKEN',
+      combined: 'Bad QR C1:E1:SECRETJOIN_1.W1:SECRETANS_2',
       elapsedMs: 120,
     });
     expect(getDiagnosticEvents()[0]?.detail).toEqual({
       authToken: '[redacted]',
       sdp: '[redacted]',
       msg: 'Failed reaching 192.168.x.x and mdns:.local with [token]',
+      combined: 'Bad QR [token]',
       elapsedMs: 120,
     });
 

@@ -470,16 +470,25 @@ export function HostView({ initialState, onOpenDiagnostics, onExit }: HostViewPr
                 Back to Table Lobby
               </button>
               {confirmEndTable ? (
-                <button
-                  type="button"
-                  className="btn-danger"
-                  onClick={() => {
-                    controller.resetAndClear();
-                    onExit();
-                  }}
-                >
-                  Confirm End Table
-                </button>
+                <div className="row" style={{ gap: 6 }}>
+                  <button
+                    type="button"
+                    className="btn-sm"
+                    onClick={() => setConfirmEndTable(false)}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-sm btn-danger"
+                    onClick={() => {
+                      controller.resetAndClear();
+                      onExit();
+                    }}
+                  >
+                    Confirm End
+                  </button>
+                </div>
               ) : (
                 <button
                   type="button"
