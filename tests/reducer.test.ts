@@ -4,13 +4,17 @@ import {
   applyClientRpc,
   buildHostSnapshot,
   commitRoundAndAdvance,
+  computeTableLeaderboard,
   createDisplayOnlyRoom,
   createInitialRoom,
   removeHostLocalPlayer,
+  removePlayerInLobby,
+  returnToTableLobby,
   revealRound,
   selectRoundMode,
   setDeviceTransport,
   startGame,
+  startNextGame,
   submitHostLocalBets,
   takeOverPlayerOnHost,
   toggleFriendshipOverride,
@@ -378,5 +382,120 @@ describe('room reducer & RPC engine', () => {
     expect(display.phase).toBe('mode_select');
     expect(display.activeRound.readerPlayerId).toBe('p_dana');
     expect(takeOverPlayerOnHost(display, 'p_dana')).toBe(display);
+  });
+
+  it('tracks multi-game history, resets tokens for Game 2, isolates seq keys, and aggregates Table Leaderboard', () => {
+    let state = createInitialRoom('Alice', undefined, { totalRounds: 1, tokenValues: [5] });
+    state = applyClientRpc(state, {
+      v: 1,
+      roomId: state.roomId,
+      deviceId: 'd_bob',
+      seq: 1,
+      authToken: 'secret_bob_1234',
+      type: 'JOIN_DEVICE',
+      transport: 'webrtc',
+      label: 'Bob',
+      players: [{ id: 'p_bob', name: 'Bob', color: '#f59e0b' }],
+    }).state;
+    const aliceId = state.players[0]!.id;
+
+    // Game 1: Bob wins (5 vs 0)
+    state = startGame(state);
+    state = selectRoundMode(state, 'true_false');
+    state = applyClientRpc(state, {
+      v: 1,
+      roomId: state.roomId,
+      deviceId: 'd_bob',
+      round: 1,
+      seq: 2,
+      authToken: 'secret_bob_1234',
+      type: 'SUBMIT_BETS',
+      entries: [{ playerId: 'p_bob', choice: 'TRUE', token: 5 }],
+    }).state;
+    state = revealRound(state, 'TRUE');
+    state = commitRoundAndAdvance(state, 1000);
+    expect(state.phase).toBe('finished');
+    expect(state.completedGames).toHaveLength(1);
+    expect(state.completedGames[0]!.standings[0]!.playerId).toBe('p_bob');
+
+    // Start Game 2 (keeping players & WebRTC device!)
+    state = startNextGame(state);
+    expect(state.gameNumber).toBe(2);
+    expect(state.round).toBe(1);
+    expect(state.phase).toBe('mode_select');
+    expect(state.players.every((p) => p.score === 0 && p.usedTokens.length === 0)).toBe(true);
+    expect(state.devices['d_bob']?.transport).toBe('webrtc');
+
+    // Snapshot carries gameNumber & tableWins
+    const snap2 = buildHostSnapshot(state);
+    expect(snap2.gameNumber).toBe(2);
+    expect(snap2.tableWins).toEqual({ p_bob: 1 });
+
+    // Game 2 Round 1: replaying Game 1's Round 1 bet QR (seq=2) is rejected as a duplicate!
+    state = selectRoundMode(state, 'true_false');
+    const staleReplay = applyClientRpc(state, {
+      v: 1,
+      roomId: state.roomId,
+      deviceId: 'd_bob',
+      round: 1,
+      seq: 2,
+      authToken: 'secret_bob_1234',
+      type: 'SUBMIT_BETS',
+      entries: [{ playerId: 'p_bob', choice: 'FALSE', token: 5 }],
+    });
+    expect(staleReplay.accepted).toBe(true);
+    expect(staleReplay.duplicate).toBe(true);
+    expect(staleReplay.state.activeRound.bets['p_bob']).toBeUndefined();
+
+    // Game 2 Round 1: an UNPROCESSED Game 1 pick (seq=99, omitted/legacy gameNumber=1) is rejected!
+    const unprocessedG1 = applyClientRpc(staleReplay.state, {
+      v: 1,
+      roomId: state.roomId,
+      deviceId: 'd_bob',
+      round: 1,
+      seq: 99,
+      authToken: 'secret_bob_1234',
+      type: 'SUBMIT_BETS',
+      entries: [{ playerId: 'p_bob', choice: 'TRUE', token: 5 }],
+    });
+    expect(unprocessedG1.accepted).toBe(false);
+    expect(unprocessedG1.error).toMatch(/Game mismatch.*Host Sync QR/i);
+    expect(unprocessedG1.state.activeRound.bets['p_bob']).toBeUndefined();
+
+    // Game 2 Round 1: a new increasing seq=3 submission bound to gameNumber=2 is accepted.
+    const g2Bet = applyClientRpc(unprocessedG1.state, {
+      v: 1,
+      roomId: state.roomId,
+      deviceId: 'd_bob',
+      gameNumber: 2,
+      round: 1,
+      seq: 3,
+      authToken: 'secret_bob_1234',
+      type: 'SUBMIT_BETS',
+      entries: [{ playerId: 'p_bob', choice: 'FALSE', token: 5 }],
+    });
+    expect(g2Bet.accepted).toBe(true);
+    expect(g2Bet.duplicate).toBeUndefined();
+    state = submitHostLocalBets(g2Bet.state, [{ playerId: aliceId, choice: 'TRUE', token: 5 }]);
+    state = revealRound(state, 'TRUE');
+    state = commitRoundAndAdvance(state, 2000);
+
+    // Table Leaderboard shows Alice & Bob tied 1 win each, 5 total pts each!
+    const lb = computeTableLeaderboard(state.players, state.completedGames);
+    expect(lb).toHaveLength(2);
+    expect(lb.every((e) => e.gamesWon === 1 && e.gamesPlayed === 2 && e.totalPoints === 5 && e.rank === 1)).toBe(true);
+
+    // Return to Table Lobby unlocks seats & allows removing Bob (cleans up device entry)
+    state = returnToTableLobby(state);
+    expect(state.phase).toBe('lobby');
+    expect(state.gameNumber).toBe(3);
+    expect(state.devices['d_bob']?.lockedSeats).toBe(false);
+    state = removePlayerInLobby(state, 'p_bob');
+    expect(state.players).toHaveLength(1);
+    expect(state.devices['d_bob']).toBeUndefined();
+
+    // Corrupt completedGames entries are rejected by storage validator
+    expect(isValidRoomState({ ...state, completedGames: [null] })).toBe(false);
+    expect(isValidRoomState({ ...state, completedGames: [{ gameNumber: 1, standings: null }] })).toBe(false);
   });
 });

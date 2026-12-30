@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { extractOfferPayload } from '../protocol/qrLink';
 import type { PlayerSession } from '../protocol/storage';
 import type { QrPayload } from '../session/deps';
 import { usePlayerController } from '../session/hooks';
@@ -24,6 +25,8 @@ interface PlayerViewProps {
   initialSession: PlayerSession;
   incomingInvite?: IncomingPlayerInvite | null;
   onInviteConsumed?: () => void;
+  onRoomIdChange?: (roomId: string) => void;
+  onOpenDiagnostics?: () => void;
   onExit: () => void;
 }
 
@@ -31,6 +34,8 @@ export function PlayerView({
   initialSession,
   incomingInvite = null,
   onInviteConsumed,
+  onRoomIdChange,
+  onOpenDiagnostics,
   onExit,
 }: PlayerViewProps) {
   const { controller, view } = usePlayerController(initialSession);
@@ -52,8 +57,20 @@ export function PlayerView({
 
   const [scanSyncOpen, setScanSyncOpen] = useState(false);
   const [scanOfferOpen, setScanOfferOpen] = useState(false);
+  const [joining, setJoining] = useState(false);
   const [rpcQrModal, setRpcQrModal] = useState<QrPayload | null>(null);
   const lastHandledInviteIdRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    onRoomIdChange?.(session.roomId);
+  }, [session.roomId, onRoomIdChange]);
+
+  // Auto-close Return QR modal as soon as Live Wi-Fi upgrades successfully
+  useEffect(() => {
+    if (isRtcOpen && rpcQrModal?.kind === 'join_return') {
+      setRpcQrModal(null);
+    }
+  }, [isRtcOpen, rpcQrModal]);
 
   useEffect(() => {
     if (!incomingInvite) return;
@@ -88,9 +105,12 @@ export function PlayerView({
   };
 
   const snap = session.snapshot;
+  const showWaitingCard =
+    session.joined && snap?.phase === 'lobby' && !session.manualOverrideActive;
   const showManualControls =
     !isRtcOpen &&
     !takenOverAll &&
+    activePhase !== 'lobby' &&
     activePhase !== 'finished' &&
     activePhase !== 'reveal' &&
     activePhase !== 'estimate_reveal';
@@ -101,31 +121,46 @@ export function PlayerView({
         <PlayerLobby
           roomId={session.roomId}
           seats={session.seats}
+          joining={joining}
           pendingOfferRoomId={
             view.pendingOffer ? view.pendingOffer.roomId ?? session.roomId : null
           }
-          onAcceptPendingOffer={() => {
-            void controller.acceptPendingOffer();
+          onJoinTable={() => {
+            if (!view.pendingOffer && !session.roomId.trim()) {
+              setScanOfferOpen(true);
+              return;
+            }
+            setJoining(true);
+            void controller
+              .joinUnified()
+              .then((qr) => {
+                if (qr) setRpcQrModal(qr);
+              })
+              .finally(() => setJoining(false));
           }}
-          bannerSlot={
-            <AlertBanner banner={view.banner} onDismiss={() => controller.dismissBanner()} />
-          }
-          onBack={handleLeave}
-          onChangeRoomId={(id) => controller.setRoomId(id)}
-          onScanRoomQr={() => setScanSyncOpen(true)}
-          onAddSeat={() => controller.addSeatDraft()}
-          onUpdateSeat={(idx, patch) => controller.updateSeatDraft(idx, patch)}
-          onRemoveSeat={(idx) => controller.removeSeatDraft(idx)}
-          onJoinQr={() => {
+          onJoinOfflineOnly={() => {
             const qr = controller.joinViaQr();
             if (qr) setRpcQrModal(qr);
           }}
-          onJoinWebRtc={openWebRtcScanner}
+          bannerSlot={
+            <AlertBanner
+              banner={view.banner}
+              onDismiss={() => controller.dismissBanner()}
+              onOpenDiagnostics={onOpenDiagnostics}
+            />
+          }
+          onBack={handleLeave}
+          onChangeRoomId={(id) => controller.setRoomId(id)}
+          onScanJoinQr={() => setScanOfferOpen(true)}
+          onAddSeat={() => controller.addSeatDraft()}
+          onUpdateSeat={(idx, patch) => controller.updateSeatDraft(idx, patch)}
+          onRemoveSeat={(idx) => controller.removeSeatDraft(idx)}
         />
       ) : (
         <>
           <PlayerConnectionBar
             roomId={session.roomId}
+            gameNumber={snap?.gameNumber ?? 1}
             isRtcOpen={isRtcOpen}
             hasSnapshot={Boolean(snap)}
             ownedSeats={ownedSeats}
@@ -137,8 +172,8 @@ export function PlayerView({
             <div className="alert alert-warn stack">
               <span>
                 {view.rtcStatus === 'idle'
-                  ? 'Local Wi-Fi is not connected after reload. Re-pair via Offer QR or continue with QR-RPC.'
-                  : 'Local Wi-Fi dropped — re-pair or send your picks via QR code without losing progress.'}
+                  ? 'Live Wi-Fi is not connected after reload. Re-pair via Host QR or continue with Offline QR.'
+                  : 'Live Wi-Fi dropped — re-pair or send your picks via Offline QR without losing progress.'}
               </span>
               <div className="grid-2">
                 <button type="button" className="btn-sm btn-primary" onClick={openWebRtcScanner}>
@@ -149,13 +184,17 @@ export function PlayerView({
                   className="btn-sm"
                   onClick={() => controller.switchTransport('qr')}
                 >
-                  Use QR-RPC
+                  Use Offline QR
                 </button>
               </div>
             </div>
           )}
 
-          <AlertBanner banner={view.banner} onDismiss={() => controller.dismissBanner()} />
+          <AlertBanner
+            banner={view.banner}
+            onDismiss={() => controller.dismissBanner()}
+            onOpenDiagnostics={onOpenDiagnostics}
+          />
 
           {view.pendingOffer && (
             <div className="card" role="region" aria-label="Incoming Wi-Fi Offer">
@@ -244,7 +283,7 @@ export function PlayerView({
                 />
               )}
 
-              {activePhase === 'estimate' && (
+              {activePhase === 'estimate' && !showWaitingCard && (
                 <SeatInputSection
                   handoffKey={currentRoundKey}
                   seats={ownedSeats.map((s) => ({
@@ -295,7 +334,7 @@ export function PlayerView({
                 </div>
               )}
 
-              {activePhase === 'bet' && (
+              {activePhase === 'bet' && !showWaitingCard && (
                 <SeatInputSection
                   handoffKey={currentRoundKey}
                   seats={ownedSeats.map((s) => ({
@@ -366,12 +405,34 @@ export function PlayerView({
                 <PlayerRevealCard snapshot={snap} ownedSeats={ownedSeats} />
               )}
 
+              {showWaitingCard && (
+                <div className="card">
+                  <h2>Back in Table Lobby</h2>
+                  <p className="muted">
+                    Waiting for the Host to start Game {snap?.gameNumber ?? 1}...{' '}
+                    {isRtcOpen
+                      ? 'Your Live Wi-Fi connection stays active.'
+                      : 'Scan the Host Sync QR once Game ' + (snap?.gameNumber ?? 1) + ' starts.'}
+                  </p>
+                </div>
+              )}
+
               {activePhase === 'finished' && snap && (
-                <StandingsCard
-                  standings={[...snap.players].sort((a, b) => b.score - a.score)}
-                  actionLabel="Back to Home"
-                  onAction={handleLeave}
-                />
+                <div className="stack">
+                  <StandingsCard
+                    standings={[...snap.players].sort((a, b) => b.score - a.score)}
+                    actionLabel="Scan Next Game Sync QR"
+                    onAction={() => setScanSyncOpen(true)}
+                  >
+                    <p className="muted" style={{ textAlign: 'center' }}>
+                      Stay connected — waiting for the Host to start the next game or return to the
+                      Table Lobby.
+                    </p>
+                  </StandingsCard>
+                  <button type="button" className="btn-sm btn-danger btn-block" onClick={handleLeave}>
+                    Leave Table
+                  </button>
+                </div>
               )}
             </>
           )}
@@ -401,9 +462,26 @@ export function PlayerView({
 
       <QrScanModal
         open={scanOfferOpen}
-        title="Scan Host WebRTC Offer QR (1/2)"
-        subtitle="Point at the Offer QR displayed on the Host phone."
+        title="Scan Host Join QR"
+        subtitle="Point at the Join QR displayed on the Host or Table Display screen."
         onScan={async (raw) => {
+          const current = controller.getViewSnapshot().session;
+          if (!current.joined) {
+            const trimmed = raw.trim();
+            // Accept either an Offer URL/W1: or a Sync/Room URL/E1:
+            if (trimmed.includes('#e=') || trimmed.startsWith('E1:')) {
+              const err = controller.ingestHostSyncQr(raw);
+              if (!err) setScanOfferOpen(false);
+              return err;
+            }
+            const extracted = extractOfferPayload(raw);
+            if (!extracted) {
+              return 'Expected a Host Join QR (W1:/#r=...&w=...) or Room Sync QR (E1:/#e=...).';
+            }
+            controller.setPendingOffer(extracted);
+            setScanOfferOpen(false);
+            return null;
+          }
           const err = await controller.acceptOfferQr(raw);
           if (!err) setScanOfferOpen(false);
           return err;

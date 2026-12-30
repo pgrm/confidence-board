@@ -3,6 +3,8 @@ import type { WakeLockState } from '../shared/useWakeLock';
 
 interface HostHeaderProps {
   roomId: string;
+  gameNumber?: number;
+  hasCompletedGames?: boolean;
   round: number;
   totalRounds: number;
   phase: string;
@@ -14,6 +16,8 @@ interface HostHeaderProps {
 
 export function HostHeader({
   roomId,
+  gameNumber = 1,
+  hasCompletedGames = false,
   round,
   totalRounds,
   phase,
@@ -27,12 +31,15 @@ export function HostHeader({
       <div className="row-between" style={{ flexWrap: 'wrap' }}>
         <div className="row" style={{ flexWrap: 'wrap' }}>
           <div>
-            <span className="tiny">ROOM</span>{' '}
+            <span className="tiny">TABLE</span>{' '}
             <strong style={{ fontFamily: 'ui-monospace, monospace', letterSpacing: '0.1em' }}>
               {roomId}
             </strong>
           </div>
           {displayOnly && <span className="pill">Table Display</span>}
+          {(hasCompletedGames || gameNumber > 1) && (
+            <span className="pill pill-success">Game {gameNumber}</span>
+          )}
         </div>
         <div className="row" style={{ flexWrap: 'wrap' }}>
           {round > 0 && phase !== 'finished' && (

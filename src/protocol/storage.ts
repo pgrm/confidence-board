@@ -70,6 +70,8 @@ export interface PlayerSession {
   pendingBetTokens?: { round: number; byPlayerId: Record<string, number> };
   /** Explicit offline manual override when skipping Host->Player sync QRs */
   manualOverrideActive?: boolean;
+  /** Tracks whether the Host has ever registered a seat for this device in this room */
+  wasRegisteredOnHost?: boolean;
   manualRound: number;
   manualMode: RoundMode;
   manualPhase: 'estimate' | 'bet';
@@ -101,6 +103,48 @@ export function isValidRoomState(v: unknown): v is RoomState {
   if (typeof v['rev'] !== 'number' || !Number.isSafeInteger(v['rev']) || v['rev'] < 1) return false;
   if (!isSafeId(v['hostDeviceId'])) return false;
   if (v['displayOnly'] !== undefined && typeof v['displayOnly'] !== 'boolean') return false;
+  if (
+    v['gameNumber'] !== undefined &&
+    (typeof v['gameNumber'] !== 'number' || !Number.isSafeInteger(v['gameNumber']) || v['gameNumber'] < 1)
+  ) {
+    return false;
+  }
+  if (v['completedGames'] !== undefined) {
+    if (!Array.isArray(v['completedGames'])) return false;
+    for (const g of v['completedGames']) {
+      if (
+        !isPlainObject(g) ||
+        typeof g['gameNumber'] !== 'number' ||
+        !Number.isSafeInteger(g['gameNumber']) ||
+        g['gameNumber'] < 1 ||
+        typeof g['finishedAt'] !== 'number' ||
+        !Number.isFinite(g['finishedAt']) ||
+        typeof g['totalRounds'] !== 'number' ||
+        !Number.isSafeInteger(g['totalRounds']) ||
+        g['totalRounds'] < 1 ||
+        !Array.isArray(g['standings']) ||
+        !Array.isArray(g['history'])
+      ) {
+        return false;
+      }
+      for (const s of g['standings']) {
+        if (
+          !isPlainObject(s) ||
+          !isSafeId(s['playerId']) ||
+          typeof s['name'] !== 'string' ||
+          typeof s['color'] !== 'string' ||
+          typeof s['score'] !== 'number' ||
+          !Number.isFinite(s['score']) ||
+          typeof s['rank'] !== 'number' ||
+          !Number.isSafeInteger(s['rank']) ||
+          s['rank'] < 1 ||
+          typeof s['won'] !== 'boolean'
+        ) {
+          return false;
+        }
+      }
+    }
+  }
   if (typeof v['round'] !== 'number' || !Number.isSafeInteger(v['round']) || v['round'] < 0) return false;
   if (typeof v['phase'] !== 'string' || !PHASE_SET.has(v['phase'])) return false;
   if (!isValidConfig(v['config'])) return false;
@@ -203,6 +247,12 @@ export function isValidPlayerSession(v: unknown): v is PlayerSession {
       }
     }
   }
+  if (v['manualOverrideActive'] !== undefined && typeof v['manualOverrideActive'] !== 'boolean') {
+    return false;
+  }
+  if (v['wasRegisteredOnHost'] !== undefined && typeof v['wasRegisteredOnHost'] !== 'boolean') {
+    return false;
+  }
   if (typeof v['manualRound'] !== 'number' || !Number.isSafeInteger(v['manualRound']) || v['manualRound'] < 1) {
     return false;
   }
@@ -226,6 +276,13 @@ export function loadHostStateResult(adapter: StorageAdapter = browserStorageAdap
       const normalized: RoomState = {
         ...parsed,
         displayOnly: Boolean(parsed.displayOnly),
+        gameNumber:
+          typeof parsed.gameNumber === 'number' &&
+          Number.isSafeInteger(parsed.gameNumber) &&
+          parsed.gameNumber >= 1
+            ? parsed.gameNumber
+            : 1,
+        completedGames: Array.isArray(parsed.completedGames) ? parsed.completedGames : [],
         readerCursor:
           typeof parsed.readerCursor === 'number' &&
           Number.isSafeInteger(parsed.readerCursor) &&

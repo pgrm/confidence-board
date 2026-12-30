@@ -1,5 +1,6 @@
 import { randomId } from '../engine/reducer';
 import type { ClientRpc, HostSnapshot } from '../engine/types';
+import type { CandidateStats } from '../protocol/diagnostics';
 import { getAppBaseUrl } from '../protocol/qrLink';
 import {
   browserStorageAdapter,
@@ -20,6 +21,11 @@ export interface PeerLike {
   acceptAnswerToken(answerToken: string): Promise<void>;
   send(msg: ClientRpc | HostSnapshot): boolean;
   close(notify?: boolean): void;
+  getDiagnostics?(): {
+    candidateStats: CandidateStats | null;
+    iceState: string;
+    connectionState: string;
+  };
 }
 
 export interface PeerFactory {
@@ -46,12 +52,14 @@ export interface SessionDeps {
 export interface Banner {
   kind: 'success' | 'warn' | 'error';
   text: string;
+  showDiagnostics?: boolean;
 }
 
 export interface QrPayload {
   title: string;
   subtitle: string;
   value: string;
+  kind?: 'join_return' | 'rpc';
 }
 
 export const defaultPeerFactory: PeerFactory = {

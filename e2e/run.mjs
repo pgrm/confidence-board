@@ -140,7 +140,8 @@ async function readRawQrCode(page) {
   const val = await page.locator('dialog[open] textarea[readonly]').inputValue();
   assert.ok(
     val &&
-      (val.startsWith('W1:') ||
+      (val.startsWith('C1:') ||
+        val.startsWith('W1:') ||
         val.startsWith('E1:') ||
         val.includes('#r=') ||
         val.includes('#e=E1:')),
@@ -213,7 +214,7 @@ async function run() {
         }
       });
       await pwaPage.reload();
-      await pwaPage.getByText('Offline Ready').waitFor({ timeout: 5000 });
+      await pwaPage.getByText('Offline Ready', { exact: true }).waitFor({ timeout: 5000 });
       await pwaCtx.setOffline(true);
       await pwaPage.reload();
       await pwaPage.getByText('Travel-Ready Table Companion').waitFor({ timeout: 5000 });
@@ -238,31 +239,33 @@ async function run() {
       const roomCode = (await hostPage.locator('.room-code').textContent()).trim();
       assert.match(roomCode, /^[0-9A-Z]{6}$/);
 
-      await hostPage.getByRole('button', { name: 'Pair Wi-Fi (QR)' }).click();
+      await hostPage.getByText('Live Wi-Fi + Offline QR Ready').waitFor({ timeout: 10000 });
+      await hostPage.getByRole('button', { name: 'Enlarge QR' }).click();
       await hostPage.locator('dialog[open] textarea[readonly]').waitFor({ state: 'attached' });
       const offerCode = await readRawQrCode(hostPage);
       assert.ok(
         offerCode.includes('#r=') && offerCode.includes('&w=W1:'),
         `Expected URL-wrapped W1: WebRTC Offer, got: ${offerCode.slice(0, 80)}`,
       );
+      await closeOpenDialog(hostPage);
 
-      await playerPage.getByRole('button', { name: 'Join Existing Room' }).click();
-      await playerPage.getByPlaceholder('e.g. K7M2P9').fill(roomCode);
+      // Player opens Host's single Join QR URL directly -> 1 Return QR (C1:) joins AND upgrades to Live Wi-Fi!
+      await playerPage.goto(offerCode);
       await playerPage.getByPlaceholder('Player 1 name').fill('Bob');
-      await playerPage.getByRole('button', { name: /Join via Local Wi-Fi WebRTC/ }).click();
-      await pasteQrCode(playerPage, offerCode);
-      await playerPage.locator('dialog[open] h2', { hasText: 'Show Answer QR to Host (2/2)' }).waitFor();
-      const answerCode = await readRawQrCode(playerPage);
-      assert.ok(answerCode.startsWith('W1:'), 'Expected compact raw W1: WebRTC Answer');
+      await playerPage.getByRole('button', { name: /Join Table \(Show Return QR\)/ }).click();
+      await playerPage.locator('dialog[open] h2', { hasText: 'Show Return QR to Host' }).waitFor();
+      const returnCode = await readRawQrCode(playerPage);
+      assert.ok(returnCode.startsWith('C1:'), `Expected C1: combined Return QR, got: ${returnCode.slice(0, 40)}`);
+      console.log(`INFO Combined C1 Return QR size: ${returnCode.length} chars`);
 
-      await hostPage.getByRole('button', { name: 'Step 2: Scan Answer QR' }).click();
-      await pasteQrCode(hostPage, answerCode);
+      await hostPage.getByRole('button', { name: /Scan Player's Return QR/ }).click();
+      await pasteQrCode(hostPage, returnCode);
 
-      await playerPage.getByText('Wi-Fi Connected').waitFor({ timeout: 10000 });
-      await hostPage.getByText(/Bob joined via Local Wi-Fi!/).waitFor({ timeout: 10000 });
-      console.log('PASS [1a] Real Chromium WebRTC DataChannel connected via W1: SDP pairing');
+      await playerPage.getByText('Live Wi-Fi Connected').waitFor({ timeout: 10000 });
+      await hostPage.getByText(/Bob connected over Live Wi-Fi!/).waitFor({ timeout: 10000 });
+      console.log('PASS [1a] Unified 1-QR Join (C1:) joined immediately & upgraded to Live Wi-Fi');
 
-      await hostPage.getByRole('button', { name: /Start Game \(2 Players\)/ }).click();
+      await hostPage.getByRole('button', { name: /Start Game 1 \(2 Players\)/ }).click();
       await hostPage.getByRole('button', { name: 'True / False' }).click();
 
       await playerPage.getByRole('button', { name: 'True' }).waitFor({ timeout: 5000 });
@@ -318,7 +321,7 @@ async function run() {
       await playerPage.getByRole('button', { name: 'Resume' }).click();
       await playerPage.getByRole('button', { name: 'Reconnect Wi-Fi' }).waitFor({ timeout: 5000 });
 
-      await playerPage.getByRole('button', { name: 'Use QR-RPC' }).click();
+      await playerPage.getByRole('button', { name: 'Use Offline QR' }).click();
       await playerPage.getByRole('button', { name: 'More' }).click();
       await playerPage.getByRole('button', { name: 'Token 7' }).click();
       await playerPage.getByRole('button', { name: 'Lock In Bet (7)' }).click();
@@ -330,7 +333,7 @@ async function run() {
       await hostPage.getByRole('button', { name: /Scan Player QR/ }).click();
       await pasteQrCode(hostPage, failoverQr);
       await hostPage.getByText(/Locked in 1 bet/).waitFor({ timeout: 5000 });
-      console.log('PASS [2] Reload recovery + mid-round WebRTC -> E1: QR-RPC failover');
+      console.log('PASS [2] Reload recovery + mid-round Live Wi-Fi -> Offline QR failover');
 
       await hostCtx.close();
       await playerCtx.close();
@@ -357,14 +360,14 @@ async function run() {
       await p3.getByPlaceholder('Player 1 name').fill('Bob');
       await p3.getByRole('button', { name: '+ Share Phone' }).click();
       await p3.getByPlaceholder('Player 2 name').fill('Carol');
-      await p3.getByRole('button', { name: /Join via QR-RPC/ }).click();
+      await p3.getByRole('button', { name: /Join Table \(Offline QR\)/ }).click();
       const joinQr = await readRawQrCode(p3);
       await closeOpenDialog(p3);
 
-      await h3.getByRole('button', { name: 'Scan QR-RPC Join' }).click();
+      await h3.getByRole('button', { name: /Scan Player's Return QR/ }).click();
       await pasteQrCode(h3, joinQr);
-      await h3.getByText(/Bob, Carol joined via QR-RPC!/).waitFor();
-      await h3.getByRole('button', { name: /Start Game \(3 Players\)/ }).click();
+      await h3.getByText(/Bob, Carol joined via Offline QR!/).waitFor();
+      await h3.getByRole('button', { name: /Start Game 1 \(3 Players\)/ }).click();
       await h3.getByRole('button', { name: 'True / False' }).click();
 
       await p3.getByRole('button', { name: /Bob/ }).click();
@@ -416,7 +419,7 @@ async function run() {
       await h4.locator('summary', { hasText: 'Token values & round settings' }).click();
       await h4.getByLabel(/Token values/).fill('5');
       await h4.getByRole('button', { name: 'Apply' }).click();
-      await h4.getByRole('button', { name: /Start Game \(2 Players\)/ }).click();
+      await h4.getByRole('button', { name: /Start Game 1 \(2 Players\)/ }).click();
       await h4.getByRole('button', { name: 'Number Line' }).click();
 
       // Only 1 estimate submitted (tests 1-estimate Number Line!)
@@ -459,9 +462,9 @@ async function run() {
       await h5.goto(url);
       await h5.getByRole('button', { name: 'Launch Table Display' }).click();
       const r5 = (await h5.locator('.room-code').textContent()).trim();
-      await h5.getByText('Players (0)').waitFor();
+      await h5.getByText('Players at Table (0)').waitFor();
       assert.equal(
-        await h5.getByRole('button', { name: /Start Game \(0 Players\)/ }).isDisabled(),
+        await h5.getByRole('button', { name: /Start Game 1 \(0 Players\)/ }).isDisabled(),
         true,
         'Start Game must stay disabled with 0 players in Table Display mode',
       );
@@ -471,8 +474,9 @@ async function run() {
         'Local seat form must not render in Table Display mode',
       );
 
-      // Generate deep-link WebRTC Offer URL and open directly in fresh Player tab
-      await h5.getByRole('button', { name: 'Pair Wi-Fi (QR)' }).click();
+      // Enlarge inline Join QR URL and open directly in fresh Player tab
+      await h5.getByText('Live Wi-Fi + Offline QR Ready').waitFor({ timeout: 10000 });
+      await h5.getByRole('button', { name: 'Enlarge QR' }).click();
       await h5.locator('dialog[open] textarea[readonly]').waitFor({ state: 'attached' });
       const offerUrl5 = await readRawQrCode(h5);
       assert.ok(
@@ -483,9 +487,10 @@ async function run() {
         offerUrl5.length < 600,
         `Deep-link Offer URL should stay compact (<600 chars), got ${offerUrl5.length}`,
       );
+      await closeOpenDialog(h5);
 
       await p5.goto(offerUrl5);
-      await p5.getByRole('button', { name: 'Generate Answer QR (Step 2/2)' }).waitFor({ timeout: 5000 });
+      await p5.getByRole('button', { name: /Join Table \(Show Return QR\)/ }).waitFor({ timeout: 5000 });
       assert.equal(
         await p5.evaluate(() => window.location.hash),
         '',
@@ -494,31 +499,36 @@ async function run() {
       assert.equal(await p5.getByPlaceholder('e.g. K7M2P9').inputValue(), r5);
 
       await p5.getByPlaceholder('Player 1 name').fill('Dana');
-      await p5.getByRole('button', { name: 'Generate Answer QR (Step 2/2)' }).click();
-      await p5.locator('dialog[open] h2', { hasText: 'Show Answer QR to Host (2/2)' }).waitFor();
-      const ans5 = await readRawQrCode(p5);
-      assert.ok(ans5.startsWith('W1:'), 'Player Answer QR must stay compact raw W1:');
+      await p5.getByRole('button', { name: /Join Table \(Show Return QR\)/ }).click();
+      await p5.locator('dialog[open] h2', { hasText: 'Show Return QR to Host' }).waitFor();
+      const return5 = await readRawQrCode(p5);
+      assert.ok(return5.startsWith('C1:'), 'Expected C1: combined Return QR');
 
-      await h5.getByRole('button', { name: 'Step 2: Scan Answer QR' }).click();
-      await pasteQrCode(h5, ans5);
+      await h5.getByRole('button', { name: /Scan Player's Return QR/ }).click();
+      await pasteQrCode(h5, return5);
 
-      await p5.getByText('Wi-Fi Connected').waitFor({ timeout: 10000 });
-      await h5.getByText(/Dana joined via Local Wi-Fi!/).waitFor({ timeout: 10000 });
+      await p5.getByText('Live Wi-Fi Connected').waitFor({ timeout: 10000 });
+      await h5.getByText(/Dana connected over Live Wi-Fi!/).waitFor({ timeout: 10000 });
 
-      // Start game & verify side-by-side Live Scoreboard and absence of Take Over / local seat controls
-      await h5.getByRole('button', { name: /Start Game \(1 Player\)/ }).click();
+      // Configure 1-round game to test multi-game persistent Table Leaderboard
+      await h5.locator('summary', { hasText: 'Token values & round settings' }).click();
+      await h5.getByLabel(/Token values/).fill('5');
+      await h5.getByRole('button', { name: 'Apply' }).click();
+
+      // Start Game 1 & verify side-by-side Live Scoreboard and absence of Take Over / local seat controls
+      await h5.getByRole('button', { name: /Start Game 1 \(1 Player\)/ }).click();
       await h5.getByRole('complementary', { name: 'Live Scoreboard' }).waitFor();
       await h5.getByRole('button', { name: 'Seats & Sync' }).click();
       assert.equal(await h5.getByRole('button', { name: 'Take Over' }).count(), 0);
       assert.equal(await h5.getByPlaceholder('Player name').count(), 0);
       await h5.getByRole('button', { name: 'Close' }).click();
 
-      // Play a True/False round & verify deep-link Sync URL auto-syncs returning Player
+      // Play Game 1 (1 round) -> Final Standings + Table Leaderboard (1 game)
       await h5.getByRole('button', { name: 'True / False' }).click();
       await p5.getByRole('button', { name: 'True' }).waitFor({ timeout: 5000 });
       await p5.getByRole('button', { name: 'True' }).click();
-      await p5.getByRole('button', { name: 'Token 10' }).click();
-      await p5.getByRole('button', { name: 'Lock In Bet (10)' }).click();
+      await p5.getByRole('button', { name: 'Token 5' }).click();
+      await p5.getByRole('button', { name: 'Lock In Bet (5)' }).click();
       await h5
         .getByRole('complementary', { name: 'Live Scoreboard' })
         .getByText('Locked ✓')
@@ -527,19 +537,40 @@ async function run() {
       const h5Reveal = h5.getByText('Ready to reveal? Enter card answer:').locator('..');
       await h5Reveal.getByRole('button', { name: 'True' }).click();
       await h5Reveal.getByRole('button', { name: 'Reveal Answers & Score' }).click();
-      await p5.getByText('KEEP +10').waitFor({ timeout: 5000 });
+      await p5.getByText('KEEP +5').waitFor({ timeout: 5000 });
+      await h5.getByRole('button', { name: 'Final Standings' }).click();
+      await h5.getByText('Table Leaderboard').waitFor({ timeout: 5000 });
 
-      await h5.getByRole('button', { name: /Show Sync QR/ }).click();
-      const syncUrl5 = await readRawQrCode(h5);
-      assert.ok(
-        syncUrl5.startsWith(`${url}#e=E1:`),
-        `Expected deep-link Sync URL, got: ${syncUrl5.slice(0, 80)}`,
-      );
-      await p5.goto(syncUrl5);
-      await p5.getByRole('region', { name: 'Incoming Sync Link' }).waitFor({ timeout: 5000 });
-      await p5.getByRole('button', { name: 'Apply Sync Link' }).click();
-      await p5.getByText(/Synced! Round 1/i).waitFor({ timeout: 5000 });
-      await p5.getByText('KEEP +10').waitFor({ timeout: 5000 });
+      // Play Game 2 (keeping Dana connected over Live Wi-Fi!) -> tokens reset automatically
+      await h5.getByRole('button', { name: 'Play Game 2 (Keep Players)' }).click();
+      await h5.getByText('Game 2').first().waitFor({ timeout: 5000 });
+      await h5.getByRole('button', { name: 'True / False' }).click();
+      await p5.getByText('Game 2').waitFor({ timeout: 5000 });
+      await p5.getByRole('button', { name: 'False' }).click();
+      await p5.getByRole('button', { name: 'Token 5' }).click();
+      await p5.getByRole('button', { name: 'Lock In Bet (5)' }).click();
+      await h5
+        .getByRole('complementary', { name: 'Live Scoreboard' })
+        .getByText('Locked ✓')
+        .waitFor({ timeout: 5000 });
+      const h5Reveal2 = h5.getByText('Ready to reveal? Enter card answer:').locator('..');
+      await h5Reveal2.getByRole('button', { name: 'False' }).click();
+      await h5Reveal2.getByRole('button', { name: 'Reveal Answers & Score' }).click();
+      await h5.getByRole('button', { name: 'Final Standings' }).click();
+      await h5.getByText('2 games').waitFor({ timeout: 5000 });
+      await h5.getByText('10 total pts').waitFor({ timeout: 5000 });
+
+      // Diagnostics modal records real WebRTC telemetry
+      await h5.getByRole('button', { name: 'Open Diagnostics' }).click();
+      await h5.getByText('Diagnostics & Bug Report').waitFor();
+      await h5.locator('dialog[open] summary', { hasText: 'View Event Log' }).click();
+      await h5.getByText(/webrtc:offer:ready/).first().waitFor({ timeout: 5000 });
+      await h5.locator('dialog[open] button[aria-label="Close"]').click();
+
+      // Also verify How to Play guide opens cleanly
+      await h5.getByRole('button', { name: 'How to Play' }).click();
+      await h5.getByText('How Confidence Board Works').waitFor();
+      await h5.getByRole('button', { name: 'Got it' }).click();
 
       // Assert zero horizontal overflow on iPad landscape (1024x768) and narrow mobile (390x844)
       const overflowLandscape = await h5.evaluate(
@@ -551,7 +582,7 @@ async function run() {
         () => document.documentElement.scrollWidth > window.innerWidth,
       );
       assert.equal(overflowMobile, false, 'Table Display must not overflow horizontally at 390x844');
-      console.log(`PASS [5] Table Display Only (1024x768 & 390x844) + deep-link Offer (${offerUrl5.length} chars) & 1-tap Sync URL`);
+      console.log(`PASS [5] Table Display Only + 1-QR C1 join + 2-game Table Leaderboard + Diagnostics (${offerUrl5.length} chars)`);
 
       await h5Ctx.close();
       await p5Ctx.close();

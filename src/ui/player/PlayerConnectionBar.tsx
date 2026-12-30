@@ -2,6 +2,7 @@ import type { OwnedSeatView } from '../../session/playerController';
 
 interface PlayerConnectionBarProps {
   roomId: string;
+  gameNumber?: number;
   isRtcOpen: boolean;
   hasSnapshot: boolean;
   ownedSeats: OwnedSeatView[];
@@ -11,6 +12,7 @@ interface PlayerConnectionBarProps {
 
 export function PlayerConnectionBar({
   roomId,
+  gameNumber = 1,
   isRtcOpen,
   hasSnapshot,
   ownedSeats,
@@ -22,11 +24,12 @@ export function PlayerConnectionBar({
       <div className="row-between" style={{ flexWrap: 'wrap' }}>
         <div className="row-wrap">
           <span className={`pill ${isRtcOpen ? 'pill-success' : 'pill-warn'}`}>
-            {isRtcOpen ? 'Wi-Fi Connected' : 'QR-RPC Mode'}
+            {isRtcOpen ? 'Live Wi-Fi Connected' : 'Offline QR Mode'}
           </span>
           <span className="tiny" style={{ fontFamily: 'ui-monospace, monospace' }}>
             {roomId}
           </span>
+          {gameNumber > 1 && <span className="pill">Game {gameNumber}</span>}
         </div>
         <div className="row">
           <button type="button" className="btn-sm" onClick={onScanSync}>

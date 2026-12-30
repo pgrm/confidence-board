@@ -16,8 +16,10 @@ import {
   type ActiveRoundState,
   type BetEntry,
   type ClientRpc,
+  type CompletedGameRecord,
   type Device,
   type EstimateEntry,
+  type GameStanding,
   type HostSnapshot,
   type Player,
   type RemoteTransportKind,
@@ -26,6 +28,7 @@ import {
   type RoundMode,
   type RoundRecord,
   type RpcResult,
+  type TableLeaderboardEntry,
 } from './types';
 import { buildNumberLine, evaluateRoundOutcomes } from './scoring';
 
@@ -159,6 +162,7 @@ export function createInitialRoom(
     hostDeviceId,
     displayOnly: false,
     config: resolvedConfig,
+    gameNumber: 1,
     round: 0,
     readerCursor: 0,
     phase: 'lobby',
@@ -167,6 +171,7 @@ export function createInitialRoom(
     players: [hostPlayer],
     activeRound: emptyActiveRound(null),
     history: [],
+    completedGames: [],
     processedSeqs: {},
   };
 }
@@ -201,6 +206,7 @@ export function createDisplayOnlyRoom(
     hostDeviceId,
     displayOnly: true,
     config: resolvedConfig,
+    gameNumber: 1,
     round: 0,
     readerCursor: 0,
     phase: 'lobby',
@@ -209,6 +215,7 @@ export function createDisplayOnlyRoom(
     players: [],
     activeRound: emptyActiveRound(null),
     history: [],
+    completedGames: [],
     processedSeqs: {},
   };
 }
@@ -289,6 +296,174 @@ export function removeHostLocalPlayer(state: RoomState, playerId: string): RoomS
   return bumpRev({
     ...state,
     players: state.players.filter((p) => p.id !== playerId),
+  });
+}
+
+/**
+ * Removes any player seat while in the Table Lobby (e.g., someone leaves between games).
+ * Cleans up non-host device entries that hold 0 remaining seats.
+ */
+export function removePlayerInLobby(state: RoomState, playerId: string): RoomState {
+  if (state.phase !== 'lobby') return state;
+  const target = state.players.find((p) => p.id === playerId);
+  if (!target) return state;
+  if (!state.displayOnly && state.players.length <= 1) return state;
+  const nextPlayers = state.players.filter((p) => p.id !== playerId);
+  const nextDevices = { ...state.devices };
+  const nextSecrets = { ...state.deviceSecrets };
+  if (
+    target.deviceId !== state.hostDeviceId &&
+    !nextPlayers.some((p) => p.deviceId === target.deviceId)
+  ) {
+    delete nextDevices[target.deviceId];
+    delete nextSecrets[target.deviceId];
+  }
+  return bumpRev({
+    ...state,
+    players: nextPlayers,
+    devices: nextDevices,
+    deviceSecrets: nextSecrets,
+  });
+}
+
+/**
+ * Standard competition ranking (1, 1, 3) for a single game's final standings.
+ */
+export function computeCompetitionStandings(players: Player[]): GameStanding[] {
+  const ordered = [...players].sort(
+    (a, b) => b.score - a.score || a.name.localeCompare(b.name) || a.id.localeCompare(b.id),
+  );
+  const standings: GameStanding[] = [];
+  for (let i = 0; i < ordered.length; i++) {
+    const p = ordered[i]!;
+    const prev = i > 0 ? standings[i - 1] : undefined;
+    const rank = prev && prev.score === p.score ? prev.rank : i + 1;
+    standings.push({
+      playerId: p.id,
+      name: p.name,
+      color: p.color,
+      score: p.score,
+      rank,
+      won: rank === 1,
+    });
+  }
+  return standings;
+}
+
+/**
+ * Aggregates cumulative wins, games played, and total points across completed games at a Table.
+ */
+export function computeTableLeaderboard(
+  players: Player[],
+  completedGames: CompletedGameRecord[],
+): TableLeaderboardEntry[] {
+  const byId = new Map<string, Omit<TableLeaderboardEntry, 'rank'>>();
+  const activeIds = new Set(players.map((p) => p.id));
+
+  for (const p of players) {
+    byId.set(p.id, {
+      playerId: p.id,
+      name: p.name,
+      color: p.color,
+      gamesWon: 0,
+      gamesPlayed: 0,
+      totalPoints: 0,
+      active: true,
+    });
+  }
+
+  for (const game of completedGames) {
+    for (const s of game.standings) {
+      const existing = byId.get(s.playerId);
+      if (existing) {
+        existing.gamesPlayed += 1;
+        existing.totalPoints += s.score;
+        if (s.won) existing.gamesWon += 1;
+      } else {
+        byId.set(s.playerId, {
+          playerId: s.playerId,
+          name: s.name,
+          color: s.color,
+          gamesWon: s.won ? 1 : 0,
+          gamesPlayed: 1,
+          totalPoints: s.score,
+          active: activeIds.has(s.playerId),
+        });
+      }
+    }
+  }
+
+  const sorted = Array.from(byId.values()).sort(
+    (a, b) =>
+      b.gamesWon - a.gamesWon ||
+      b.totalPoints - a.totalPoints ||
+      a.name.localeCompare(b.name) ||
+      a.playerId.localeCompare(b.playerId),
+  );
+
+  const ranked: TableLeaderboardEntry[] = [];
+  for (let i = 0; i < sorted.length; i++) {
+    const entry = sorted[i]!;
+    const prev = i > 0 ? ranked[i - 1] : undefined;
+    const sameTie =
+      prev && prev.gamesWon === entry.gamesWon && prev.totalPoints === entry.totalPoints;
+    ranked.push({
+      ...entry,
+      rank: sameTie ? prev.rank : i + 1,
+    });
+  }
+  return ranked;
+}
+
+function resetPlayersForNewGame(players: Player[]): Player[] {
+  return players.map((p) => ({
+    ...p,
+    usedTokens: [],
+    keptTokens: [],
+    discardedTokens: [],
+    score: 0,
+  }));
+}
+
+/**
+ * Starts the next game at the same persistent Table while keeping all players & live Wi-Fi connected.
+ */
+export function startNextGame(state: RoomState): RoomState {
+  if (state.phase !== 'finished' || state.players.length === 0) return state;
+  const nextPlayers = resetPlayersForNewGame(state.players);
+  const nextCursor = (state.readerCursor + 1) % nextPlayers.length;
+  const nextReaderId = nextPlayers[nextCursor]?.id ?? null;
+  return bumpRev({
+    ...state,
+    gameNumber: (state.gameNumber || 1) + 1,
+    round: 1,
+    readerCursor: nextCursor,
+    phase: 'mode_select',
+    players: nextPlayers,
+    history: [],
+    activeRound: emptyActiveRound(nextReaderId),
+  });
+}
+
+/**
+ * Returns a finished Table back to Lobby so seats can be added/removed/changed before the next game,
+ * while keeping completedGames history and connected Live Wi-Fi devices intact.
+ */
+export function returnToTableLobby(state: RoomState): RoomState {
+  if (state.phase !== 'finished') return state;
+  const nextDevices: Record<string, Device> = {};
+  for (const [id, dev] of Object.entries(state.devices)) {
+    nextDevices[id] = dev.isHost ? dev : { ...dev, lockedSeats: false };
+  }
+  return bumpRev({
+    ...state,
+    gameNumber: (state.gameNumber || 1) + 1,
+    round: 0,
+    phase: 'lobby',
+    devices: nextDevices,
+    players: resetPlayersForNewGame(state.players),
+    history: [],
+    activeRound: emptyActiveRound(null),
   });
 }
 
@@ -539,7 +714,7 @@ export function toggleFriendshipOverride(
   });
 }
 
-export function commitRoundAndAdvance(state: RoomState): RoomState {
+export function commitRoundAndAdvance(state: RoomState, now: number = Date.now()): RoomState {
   if (state.phase !== 'reveal' || !state.activeRound.outcomes || !state.activeRound.mode) {
     return state;
   }
@@ -592,10 +767,25 @@ export function commitRoundAndAdvance(state: RoomState): RoomState {
   const nextReaderId =
     !isFinal && nextPlayers.length > 0 ? nextPlayers[nextCursor]?.id ?? null : null;
 
+  const nextHistory = [...state.history, record];
+  const nextCompleted = isFinal
+    ? [
+        ...(state.completedGames ?? []),
+        {
+          gameNumber: state.gameNumber || 1,
+          finishedAt: now,
+          totalRounds: state.config.totalRounds,
+          standings: computeCompetitionStandings(nextPlayers),
+          history: nextHistory,
+        },
+      ]
+    : state.completedGames ?? [];
+
   return bumpRev({
     ...state,
     players: nextPlayers,
-    history: [...state.history, record],
+    history: nextHistory,
+    completedGames: nextCompleted,
     round: isFinal ? state.round : state.round + 1,
     readerCursor: isFinal ? state.readerCursor : nextCursor,
     phase: isFinal ? 'finished' : 'mode_select',
@@ -811,6 +1001,15 @@ export function applyClientRpc(
     return { state, accepted: false, error: 'Unknown device. Join the lobby first.' };
   }
   const device = state.devices[rpc.deviceId]!;
+  const hostGameNum = state.gameNumber || 1;
+  const rpcGameNum = rpc.gameNumber ?? 1;
+  if (rpcGameNum !== hostGameNum) {
+    return {
+      state,
+      accepted: false,
+      error: `Game mismatch (got Game ${rpcGameNum}, host is on Game ${hostGameNum}). Scan the Host Sync QR to sync for Game ${hostGameNum}.`,
+    };
+  }
   if (rpc.round !== state.round) {
     return {
       state,
@@ -986,10 +1185,23 @@ export function buildHostSnapshot(state: RoomState): HostSnapshot {
         }
       : null;
 
+  const tableWins: Record<string, number> = {};
+  for (const game of state.completedGames ?? []) {
+    for (const s of game.standings) {
+      if (s.won) {
+        tableWins[s.playerId] = (tableWins[s.playerId] ?? 0) + 1;
+      }
+    }
+  }
+  const hasWins = Object.keys(tableWins).length > 0;
+  const gameNumber = state.gameNumber || 1;
+
   return {
     v: 1,
     roomId: state.roomId,
     rev: state.rev,
+    ...(gameNumber > 1 ? { gameNumber } : {}),
+    ...(hasWins ? { tableWins } : {}),
     round: state.round,
     phase: state.phase,
     mode: state.activeRound.mode,

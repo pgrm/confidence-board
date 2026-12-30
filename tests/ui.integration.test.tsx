@@ -1,7 +1,7 @@
 import { StrictMode } from 'react';
-import { act, render, screen, within } from '@testing-library/react';
+import { act, render, renderHook, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { App } from '../src/App';
 import {
   addHostLocalPlayer,
@@ -17,6 +17,15 @@ import { compressSdp } from '../src/protocol/sdpCodec';
 import { saveHostState, savePlayerSession } from '../src/protocol/storage';
 import { createDefaultPlayerSession } from '../src/session/playerController';
 import { QrScanModal } from '../src/ui/QrModal';
+import { AlertBanner } from '../src/ui/shared/AlertBanner';
+import { DiagnosticsModal } from '../src/ui/shared/DiagnosticsModal';
+import { useWakeLock } from '../src/ui/shared/useWakeLock';
+import {
+  clearDiagnostics,
+  classifyConnectionFailure,
+  logDiag,
+  recordDiagnosis,
+} from '../src/protocol/diagnostics';
 
 const SAMPLE_OFFER_SDP = [
   'v=0',
@@ -40,6 +49,8 @@ describe('UI integration flows', () => {
   it('runs Host full True/False round with Friendship Override and commits score', async () => {
     const user = userEvent.setup();
     render(<App />);
+    // Verify plain-language copy (no QR-RPC jargon)
+    expect(screen.queryByText(/QR-RPC/)).not.toBeInTheDocument();
 
     await user.type(screen.getByPlaceholderText('e.g. Alex'), 'Alice');
     await user.click(screen.getByRole('button', { name: 'Create Table (Host)' }));
@@ -47,7 +58,7 @@ describe('UI integration flows', () => {
     // Lobby: add local seat Bob and start
     await user.type(screen.getByPlaceholderText('Add local player on Host phone...'), 'Bob');
     await user.click(screen.getByRole('button', { name: '+ Add' }));
-    await user.click(screen.getByRole('button', { name: /Start Game \(2 Players\)/ }));
+    await user.click(screen.getByRole('button', { name: /Start Game 1 \(2 Players\)/ }));
 
     // Round 1 mode select
     await user.click(screen.getByRole('button', { name: 'True / False' }));
@@ -101,10 +112,10 @@ describe('UI integration flows', () => {
     await user.click(screen.getByRole('button', { name: '+ Share Phone' }));
     await user.type(screen.getByPlaceholderText('Player 2 name'), 'Carol');
 
-    // Join via QR-RPC -> shows Join QR
-    await user.click(screen.getByRole('button', { name: /Join via QR-RPC/ }));
+    // Join via Offline QR -> shows Return QR
+    await user.click(screen.getByRole('button', { name: /Join Table \(Offline QR\)/ }));
     const joinDialog = screen.getByRole('dialog');
-    expect(within(joinDialog).getByText('Join Table QR')).toBeInTheDocument();
+    expect(within(joinDialog).getByText('Show Return QR to Host')).toBeInTheDocument();
     await user.click(within(joinDialog).getAllByRole('button', { name: 'Close' })[0]!);
 
     // Re-show Join QR button is STILL preserved after closing Join QR!
@@ -155,7 +166,7 @@ describe('UI integration flows', () => {
     await user.click(screen.getByRole('button', { name: 'Resume' }));
 
     expect(screen.getByRole('button', { name: 'Reconnect Wi-Fi' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Use QR-RPC' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Use Offline QR' })).toBeInTheDocument();
   });
 
   it('guards empty 0-bet reveal on Host and allows mid-game local seat add without crashing', async () => {
@@ -197,7 +208,7 @@ describe('UI integration flows', () => {
     await user.click(screen.getByRole('button', { name: 'Create Table (Host)' }));
     await user.type(screen.getByPlaceholderText('Add local player on Host phone...'), 'Bob');
     await user.click(screen.getByRole('button', { name: '+ Add' }));
-    expect(screen.getByText('Players (2)')).toBeInTheDocument();
+    expect(screen.getByText('Players at Table (2)')).toBeInTheDocument();
   });
 
   it('shows corrupt storage recovery notice and supports QrScanModal accessible paste fallback', async () => {
@@ -217,7 +228,7 @@ describe('UI integration flows', () => {
       />,
     );
     const dialog = screen.getByRole('dialog', { name: 'Scan Test QR' });
-    await user.type(within(dialog).getByPlaceholderText(/Paste E1/), 'BAD');
+    await user.type(within(dialog).getByPlaceholderText(/Paste C1/), 'BAD');
     await user.click(within(dialog).getByRole('button', { name: 'Submit Code' }));
     expect(within(dialog).getByRole('alert')).toHaveTextContent('Rejected code');
   });
@@ -241,8 +252,8 @@ describe('UI integration flows', () => {
       await user.click(screen.getByRole('button', { name: 'Launch Table Display' }));
 
       expect(screen.getByText('Table Display')).toBeInTheDocument();
-      expect(screen.getByText('Players (0)')).toBeInTheDocument();
-      expect(screen.getByRole('button', { name: /Start Game \(0 Players\)/ })).toBeDisabled();
+      expect(screen.getByText('Players at Table (0)')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /Start Game 1 \(0 Players\)/ })).toBeDisabled();
       expect(
         screen.queryByPlaceholderText('Add local player on Host phone...'),
       ).not.toBeInTheDocument();
@@ -299,7 +310,7 @@ describe('UI integration flows', () => {
     const first = render(<App />);
     expect(window.location.hash).toBe('');
     expect(screen.getByDisplayValue('ROOM1A')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Generate Answer QR (Step 2/2)' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Join Table \(Show Return QR\)/ })).toBeInTheDocument();
     first.unmount();
     localStorage.clear();
 
@@ -371,7 +382,7 @@ describe('UI integration flows', () => {
     expect(await screen.findByText('Invite link detected for Room OTHER9')).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Switch to Room OTHER9' }));
     expect(screen.getByDisplayValue('OTHER9')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Generate Answer QR (Step 2/2)' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Join Table \(Show Return QR\)/ })).toBeInTheDocument();
     fifth.unmount();
 
     // 6. Corrupt hash displays role="alert" error banner
@@ -385,7 +396,7 @@ describe('UI integration flows', () => {
     render(<App />);
     await user.click(screen.getByRole('button', { name: 'Join Existing Room' }));
     await user.type(screen.getByPlaceholderText('e.g. K7M2P9'), 'AAA111');
-    await user.click(screen.getByRole('button', { name: /Join via QR-RPC/ }));
+    await user.click(screen.getByRole('button', { name: /Join Table \(Offline QR\)/ }));
     const joinModal = screen.getByRole('dialog');
     await user.click(within(joinModal).getAllByRole('button', { name: 'Close' })[0]!);
     await act(async () => {
@@ -393,5 +404,425 @@ describe('UI integration flows', () => {
       window.dispatchEvent(new HashChangeEvent('hashchange'));
     });
     expect(await screen.findByText('Invite link detected for Room OTHER9')).toBeInTheDocument();
+  });
+
+  it('opens How to Play guide and Diagnostics modal with GitHub bug report link, and remembers Host defaults', async () => {
+    const user = userEvent.setup();
+    const first = render(<App />);
+
+    await user.click(screen.getByRole('button', { name: 'How to Play' }));
+    expect(screen.getByText('How Confidence Board Works')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Got it' }));
+
+    await user.click(screen.getByRole('button', { name: 'Open Diagnostics' }));
+    expect(screen.getByText('Diagnostics & Bug Report')).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: /Open GitHub Issue/ })).toHaveAttribute(
+      'href',
+      expect.stringContaining('github.com/pgrm/confidence-board/issues/new'),
+    );
+    await user.click(screen.getAllByRole('button', { name: 'Close' })[0]!);
+
+    await user.type(screen.getByPlaceholderText('e.g. Alex'), 'SavedAlex');
+    await user.click(screen.getByRole('button', { name: 'Create Table (Host)' }));
+    first.unmount();
+
+    render(<App />);
+    expect(screen.getByPlaceholderText('e.g. Alex')).toHaveValue('SavedAlex');
+  });
+
+  it('passes live edited player Table Code to DiagnosticsModal', async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    await user.click(screen.getByRole('button', { name: 'Join Existing Room' }));
+    await user.type(screen.getByPlaceholderText('e.g. K7M2P9'), 'LIVE42');
+    await user.click(screen.getByRole('button', { name: 'Open Diagnostics' }));
+
+    const hadClipboard = Object.prototype.hasOwnProperty.call(navigator, 'clipboard');
+    const origClipboardDesc = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+    try {
+      await user.click(screen.getByRole('button', { name: 'Copy Report' }));
+      expect(writeText).toHaveBeenCalledWith(expect.stringContaining('Table: LIVE42'));
+    } finally {
+      if (hadClipboard && origClipboardDesc) {
+        Object.defineProperty(navigator, 'clipboard', origClipboardDesc);
+      } else {
+        delete (navigator as { clipboard?: unknown }).clipboard;
+      }
+    }
+  });
+
+  it('shows Back in Table Lobby card for joined players with lobby snapshot and hides bet tray', async () => {
+    const user = userEvent.setup();
+    let host = createInitialRoom('Alice');
+    const sess = createDefaultPlayerSession();
+    sess.roomId = host.roomId;
+    sess.joined = true;
+    sess.seats = [{ id: 'p_bob', name: 'Bob', color: '#f97316' }];
+    host = applyClientRpc(host, {
+      v: 1,
+      roomId: host.roomId,
+      deviceId: sess.deviceId,
+      seq: 1,
+      authToken: sess.authToken,
+      type: 'JOIN_DEVICE',
+      transport: 'qr',
+      label: 'Bob Phone',
+      players: [{ id: 'p_bob', name: 'Bob', color: '#f97316' }],
+    }).state;
+    sess.snapshot = buildHostSnapshot(host);
+    sess.manualOverrideActive = false;
+    sess.manualPhase = 'bet';
+    savePlayerSession(sess);
+
+    render(<App />);
+    await user.click(screen.getByRole('button', { name: 'Resume' }));
+    expect(screen.getByText('Back in Table Lobby')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Lock In Bet/ })).not.toBeInTheDocument();
+
+    // Using manual controls restores the bet tray for Offline QR players
+    await user.click(screen.getByRole('button', { name: /Advance Local Round Counter/ }));
+    expect(screen.queryByText('Back in Table Lobby')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Lock In Bet/ })).toBeInTheDocument();
+  });
+
+  it('keeps DiagnosticsModal event log open after clipboard failure timeout', async () => {
+    vi.useFakeTimers();
+    const hadClipboard = Object.prototype.hasOwnProperty.call(navigator, 'clipboard');
+    const origClipboardDesc = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    try {
+      const writeText = vi.fn().mockRejectedValue(new Error('denied'));
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: { writeText },
+      });
+      const { container } = render(<DiagnosticsModal open onClose={() => {}} />);
+      const details = container.querySelector('details')!;
+      expect(details.open).toBe(false);
+
+      await act(async () => {
+        screen.getByRole('button', { name: 'Copy Report' }).click();
+        await Promise.resolve();
+      });
+      expect(details.open).toBe(true);
+      expect(screen.getByRole('button', { name: /Copy failed/ })).toBeInTheDocument();
+
+      await act(async () => {
+        vi.advanceTimersByTime(3000);
+      });
+      expect(details.open).toBe(true);
+    } finally {
+      if (hadClipboard && origClipboardDesc) {
+        Object.defineProperty(navigator, 'clipboard', origClipboardDesc);
+      } else {
+        delete (navigator as { clipboard?: unknown }).clipboard;
+      }
+      vi.useRealTimers();
+    }
+  });
+
+  it('serializes useWakeLock retry after finally clears inFlightRef', async () => {
+    type Deferred = {
+      promise: Promise<{
+        released: boolean;
+        release: () => Promise<void>;
+        addEventListener: () => void;
+        removeEventListener: () => void;
+      }>;
+      resolve: (s: {
+        released: boolean;
+        release: () => Promise<void>;
+        addEventListener: () => void;
+        removeEventListener: () => void;
+      }) => void;
+      reject: (e: Error) => void;
+    };
+    const makeDeferred = (): Deferred => {
+      let resolve!: Deferred['resolve'];
+      let reject!: Deferred['reject'];
+      const promise = new Promise<Awaited<Deferred['promise']>>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      return { promise, resolve, reject };
+    };
+    const makeSentinel = () => {
+      const s = {
+        released: false,
+        release: vi.fn(async () => {
+          s.released = true;
+        }),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      };
+      return s;
+    };
+
+    const hadWakeLock = Object.prototype.hasOwnProperty.call(navigator, 'wakeLock');
+    const origWakeLockDesc = Object.getOwnPropertyDescriptor(navigator, 'wakeLock');
+    const requests: Deferred[] = [];
+    Object.defineProperty(navigator, 'wakeLock', {
+      configurable: true,
+      value: {
+        request: vi.fn(() => {
+          const d = makeDeferred();
+          requests.push(d);
+          return d.promise;
+        }),
+      },
+    });
+    try {
+      const { result } = renderHook(() => useWakeLock(true));
+      // Enable -> disable -> re-enable while first request is pending
+      act(() => result.current.toggle());
+      act(() => result.current.toggle());
+      act(() => result.current.toggle());
+      expect(requests).toHaveLength(1);
+
+      // Reject first request; retry must hold inFlightRef so visibilitychange cannot spawn a 3rd call
+      await act(async () => {
+        requests[0]!.reject(new Error('transient'));
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(requests).toHaveLength(2);
+
+      act(() => {
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      expect(requests).toHaveLength(2);
+
+      const s2 = makeSentinel();
+      await act(async () => {
+        requests[1]!.resolve(s2);
+        await Promise.resolve();
+      });
+      act(() => result.current.toggle());
+      expect(s2.release).toHaveBeenCalledTimes(1);
+    } finally {
+      if (hadWakeLock && origWakeLockDesc) {
+        Object.defineProperty(navigator, 'wakeLock', origWakeLockDesc);
+      } else {
+        delete (navigator as { wakeLock?: unknown }).wakeLock;
+      }
+    }
+  });
+
+  it('plays 2 games on Host, renders TableLeaderboardCard, exercises Back to Table Lobby, and 2-step End Table', async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    await user.type(screen.getByPlaceholderText('e.g. Alex'), 'Alice');
+    await user.click(screen.getByRole('button', { name: 'Create Table (Host)' }));
+
+    // Add a second local player and configure 1-round token set
+    await user.type(screen.getByPlaceholderText('Add local player on Host phone...'), 'Bob');
+    await user.click(screen.getByRole('button', { name: '+ Add' }));
+    await user.click(screen.getByText('Token values & round settings'));
+    const tokenInput = screen.getByLabelText(/Token values/);
+    await user.clear(tokenInput);
+    await user.type(tokenInput, '5');
+    await user.click(screen.getByRole('button', { name: 'Apply' }));
+
+    // Remove and re-add Bob in lobby
+    await user.click(screen.getByRole('button', { name: 'Remove Bob' }));
+    expect(screen.queryByText('Bob')).not.toBeInTheDocument();
+    await user.type(screen.getByPlaceholderText('Add local player on Host phone...'), 'Bob');
+    await user.click(screen.getByRole('button', { name: '+ Add' }));
+
+    // Play Game 1 (Alice wins 5 vs 0)
+    await user.click(screen.getByRole('button', { name: /Start Game 1 \(2 Players\)/ }));
+    await user.click(screen.getByRole('button', { name: 'True / False' }));
+    await user.click(screen.getByRole('button', { name: /Alice/ }));
+    await user.click(screen.getByRole('button', { name: /I am Alice/ }));
+    const g1a = screen.getByRole('button', { name: 'Lock In Bet' }).closest<HTMLElement>('.card')!;
+    await user.click(within(g1a).getByRole('button', { name: 'True' }));
+    await user.click(within(g1a).getByRole('button', { name: 'Token 5' }));
+    await user.click(within(g1a).getByRole('button', { name: 'Lock In Bet (5)' }));
+    await user.click(screen.getByRole('button', { name: /Bob/ }));
+    await user.click(screen.getByRole('button', { name: /I am Bob/ }));
+    const g1b = screen.getByRole('button', { name: 'Lock In Bet' }).closest<HTMLElement>('.card')!;
+    await user.click(within(g1b).getByRole('button', { name: 'False' }));
+    await user.click(within(g1b).getByRole('button', { name: 'Token 5' }));
+    await user.click(within(g1b).getByRole('button', { name: 'Lock In Bet (5)' }));
+
+    const revealSection = screen.getByText('Ready to reveal? Enter card answer:').closest<HTMLElement>('.card')!;
+    await user.click(within(revealSection).getByRole('button', { name: 'True' }));
+    await user.click(within(revealSection).getByRole('button', { name: 'Reveal Answers & Score' }));
+    await user.click(screen.getByRole('button', { name: 'Final Standings' }));
+
+    // Round history + Table Leaderboard visible
+    await user.click(screen.getByText('Round history (1 rounds)'));
+    expect(screen.getByText(/R1 · True \/ False/)).toBeInTheDocument();
+    expect(screen.getByText('Table Leaderboard')).toBeInTheDocument();
+    expect(screen.getByText('1 game')).toBeInTheDocument();
+    await user.click(screen.getByText('Past games at this table (1)'));
+    expect(screen.getByText(/Winner: Alice/)).toBeInTheDocument();
+
+    // Play Game 2 (Keep Players) -> Bob wins 5 vs 0 -> 2-game leaderboard
+    await user.click(screen.getByRole('button', { name: 'Play Game 2 (Keep Players)' }));
+    await user.click(screen.getByRole('button', { name: 'True / False' }));
+    await user.click(screen.getByRole('button', { name: /Alice/ }));
+    await user.click(screen.getByRole('button', { name: /I am Alice/ }));
+    const g2a = screen.getByRole('button', { name: 'Lock In Bet' }).closest<HTMLElement>('.card')!;
+    await user.click(within(g2a).getByRole('button', { name: 'False' }));
+    await user.click(within(g2a).getByRole('button', { name: 'Token 5' }));
+    await user.click(within(g2a).getByRole('button', { name: 'Lock In Bet (5)' }));
+    await user.click(screen.getByRole('button', { name: /Bob/ }));
+    await user.click(screen.getByRole('button', { name: /I am Bob/ }));
+    const g2b = screen.getByRole('button', { name: 'Lock In Bet' }).closest<HTMLElement>('.card')!;
+    await user.click(within(g2b).getByRole('button', { name: 'True' }));
+    await user.click(within(g2b).getByRole('button', { name: 'Token 5' }));
+    await user.click(within(g2b).getByRole('button', { name: 'Lock In Bet (5)' }));
+
+    const revealSection2 = screen.getByText('Ready to reveal? Enter card answer:').closest<HTMLElement>('.card')!;
+    await user.click(within(revealSection2).getByRole('button', { name: 'True' }));
+    await user.click(within(revealSection2).getByRole('button', { name: 'Reveal Answers & Score' }));
+    await user.click(screen.getByRole('button', { name: 'Final Standings' }));
+    expect(screen.getByText('2 games')).toBeInTheDocument();
+
+    // 2-step End Table: Cancel stays on standings, Confirm End returns Home
+    await user.click(screen.getByRole('button', { name: 'End Table' }));
+    await user.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(screen.getByText('Table Leaderboard')).toBeInTheDocument();
+
+    // Back to Table Lobby shows Game 3 + Table Leaderboard in lobby
+    await user.click(screen.getByRole('button', { name: 'Back to Table Lobby' }));
+    expect(screen.getByRole('button', { name: /Start Game 3/ })).toBeInTheDocument();
+    expect(screen.getByText('Table Leaderboard')).toBeInTheDocument();
+
+    // Play Game 3 (1 round) and verify 2-step End Table -> Confirm End returns Home
+    await user.click(screen.getByRole('button', { name: /Start Game 3/ }));
+    await user.click(screen.getByRole('button', { name: 'True / False' }));
+    await user.click(screen.getByRole('button', { name: /Alice/ }));
+    await user.click(screen.getByRole('button', { name: /I am Alice/ }));
+    const g3a = screen.getByRole('button', { name: 'Lock In Bet' }).closest<HTMLElement>('.card')!;
+    await user.click(within(g3a).getByRole('button', { name: 'True' }));
+    await user.click(within(g3a).getByRole('button', { name: 'Token 5' }));
+    await user.click(within(g3a).getByRole('button', { name: 'Lock In Bet (5)' }));
+    await user.click(screen.getByRole('button', { name: /Bob/ }));
+    await user.click(screen.getByRole('button', { name: /I am Bob/ }));
+    const g3b = screen.getByRole('button', { name: 'Lock In Bet' }).closest<HTMLElement>('.card')!;
+    await user.click(within(g3b).getByRole('button', { name: 'False' }));
+    await user.click(within(g3b).getByRole('button', { name: 'Token 5' }));
+    await user.click(within(g3b).getByRole('button', { name: 'Lock In Bet (5)' }));
+    const revealSection3 = screen.getByText('Ready to reveal? Enter card answer:').closest<HTMLElement>('.card')!;
+    await user.click(within(revealSection3).getByRole('button', { name: 'True' }));
+    await user.click(within(revealSection3).getByRole('button', { name: 'Reveal Answers & Score' }));
+    await user.click(screen.getByRole('button', { name: 'Final Standings' }));
+    await user.click(screen.getByRole('button', { name: 'End Table' }));
+    await user.click(screen.getByRole('button', { name: 'Confirm End' }));
+    expect(screen.getByRole('button', { name: 'Create Table (Host)' })).toBeInTheDocument();
+  });
+
+  it('renders DiagnosticsModal diagnosis badges, clears logs, and resets defaults with confirmation', async () => {
+    const user = userEvent.setup();
+    const onDefaultsReset = vi.fn();
+    clearDiagnostics();
+    logDiag('info', 'session', 'sample_event');
+
+    // Network diagnosis
+    recordDiagnosis(
+      classifyConnectionFailure({
+        webrtcSupported: true,
+        stage: 'ice_timeout',
+        candidateStats: {
+          totalRaw: 1,
+          keptUdpHost: 1,
+          ipv4Lan: 1,
+          mdnsLocal: 0,
+          ipv4Other: 0,
+          ipv6Global: 0,
+          ipv6LinkLocal: 0,
+          loopbackFiltered: 0,
+          tcpFiltered: 0,
+          srflxOrRelay: 0,
+        },
+      }),
+    );
+    const { rerender } = render(
+      <DiagnosticsModal open onDefaultsReset={onDefaultsReset} onClose={() => {}} />,
+    );
+    expect(screen.getByText('Wi-Fi / Network')).toBeInTheDocument();
+
+    // Bug diagnosis
+    act(() => {
+      recordDiagnosis(classifyConnectionFailure({ webrtcSupported: true, stage: 'sdp_or_api' }));
+    });
+    rerender(<DiagnosticsModal open onDefaultsReset={onDefaultsReset} onClose={() => {}} />);
+    expect(screen.getByText('Possible App Bug')).toBeInTheDocument();
+
+    // Unsupported diagnosis
+    act(() => {
+      recordDiagnosis(classifyConnectionFailure({ webrtcSupported: false, stage: 'support' }));
+    });
+    rerender(<DiagnosticsModal open onDefaultsReset={onDefaultsReset} onClose={() => {}} />);
+    expect(screen.getByText('Browser Unsupported')).toBeInTheDocument();
+
+    // 2-step Reset Saved Defaults (Cancel then Confirm Reset)
+    await user.click(screen.getByRole('button', { name: 'Reset Saved Defaults' }));
+    await user.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(onDefaultsReset).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole('button', { name: 'Reset Saved Defaults' }));
+    await user.click(screen.getByRole('button', { name: 'Confirm Reset' }));
+    expect(onDefaultsReset).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('button', { name: 'Defaults Cleared ✓' })).toBeInTheDocument();
+
+    // Clear Logs
+    await user.click(screen.getByRole('button', { name: 'Clear Logs' }));
+    expect(screen.getByText(/No connection failures recorded yet/)).toBeInTheDocument();
+  });
+
+  it('triggers onOpenDiagnostics from AlertBanner Why? button and shows PlayerView finished standings', async () => {
+    const user = userEvent.setup();
+    const onDiag = vi.fn();
+    const onDismiss = vi.fn();
+    const first = render(
+      <AlertBanner
+        banner={{ kind: 'warn', text: 'Wi-Fi failed', showDiagnostics: true }}
+        onDismiss={onDismiss}
+        onOpenDiagnostics={onDiag}
+      />,
+    );
+    await user.click(screen.getByRole('button', { name: 'Open connection diagnostics' }));
+    expect(onDiag).toHaveBeenCalledTimes(1);
+    await user.click(screen.getByRole('button', { name: 'Dismiss message' }));
+    expect(onDismiss).toHaveBeenCalledTimes(1);
+    first.unmount();
+
+    // PlayerView finished standings + Leave Table
+    let host = createInitialRoom('Alice');
+    const sess = createDefaultPlayerSession();
+    sess.roomId = host.roomId;
+    sess.joined = true;
+    sess.seats = [{ id: 'p_bob', name: 'Bob', color: '#f97316' }];
+    host = applyClientRpc(host, {
+      v: 1,
+      roomId: host.roomId,
+      deviceId: sess.deviceId,
+      seq: 1,
+      authToken: sess.authToken,
+      type: 'JOIN_DEVICE',
+      transport: 'qr',
+      label: 'Bob Phone',
+      players: [{ id: 'p_bob', name: 'Bob', color: '#f97316' }],
+    }).state;
+    host = { ...startGame(host), phase: 'finished' };
+    sess.snapshot = buildHostSnapshot(host);
+    sess.manualOverrideActive = false;
+    savePlayerSession(sess);
+
+    render(<App />);
+    await user.click(screen.getByRole('button', { name: 'Resume' }));
+    expect(screen.getByText(/Final Standings/)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Leave Table' }));
+    expect(screen.getByRole('button', { name: 'Create Table (Host)' })).toBeInTheDocument();
   });
 });
