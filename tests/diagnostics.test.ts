@@ -272,4 +272,29 @@ describe('diagnostics & root-cause classifier', () => {
       expect(out).toContain('std::option');
     }
   });
+
+  it('prefers dropping noisy state chatter before handshake milestones when truncating bug report URLs', () => {
+    logDiag('info', 'webrtc', 'peer:created', { peerId: 'p1' });
+    logDiag('info', 'webrtc', 'answer:start', { peerId: 'p1' });
+    logDiag('info', 'webrtc', 'answer:ready', { peerId: 'p1', keptUdpHost: 6 });
+    for (let i = 0; i < 20; i++) {
+      logDiag('info', 'webrtc', 'iceGatheringState', { peerId: 'p1', state: `gathering_${i}` });
+      logDiag('info', 'webrtc', 'signalingState', { peerId: 'p1', state: `stable_${i}` });
+    }
+    logDiag('warn', 'webrtc', 'connectionState', { peerId: 'p1', state: 'failed' });
+
+    const diag = classifyConnectionFailure({
+      webrtcSupported: true,
+      stage: 'ice_failed',
+      candidateStats: inspectSdpCandidates('a=candidate:1 1 udp 1 192.168.1.5 5000 typ host'),
+      errorMessage: 'Player WebRTC transitioned to failed',
+    });
+    const url = buildGitHubBugReportUrl(diag, { role: 'player', roomId: '2MHB9X' });
+    expect(url.length).toBeLessThanOrEqual(2000);
+    const body = new URL(url).searchParams.get('body') ?? '';
+    expect(body).toContain('webrtc:answer:ready');
+    expect(body).toContain('webrtc:connectionState');
+    expect(body).not.toContain('webrtc:iceGatheringState');
+    expect(body).not.toContain('webrtc:signalingState');
+  });
 });

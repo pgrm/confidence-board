@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { StandingsCard } from '../src/ui/shared/StandingsCard';
 import { useWakeLock } from '../src/ui/shared/useWakeLock';
 import { LocalHandoff } from '../src/ui/LocalHandoff';
+import { PlayerBetTray, PlayerEstimateTray } from '../src/ui/PlayerTray';
 import { Scratchpad } from '../src/ui/Scratchpad';
 
 describe('shared UI components', () => {
@@ -144,5 +145,50 @@ describe('shared UI components', () => {
     } finally {
       Reflect.deleteProperty(navigator, 'wakeLock');
     }
+  });
+
+  it('PlayerBetTray hides token value after locking in and toggles visibility cleanly', async () => {
+    const user = userEvent.setup();
+    const onSubmit = vi.fn();
+    render(
+      <PlayerBetTray
+        playerName="Alice"
+        mode="true_false"
+        tokenValues={[1, 5, 10]}
+        usedTokens={[]}
+        numberLine={null}
+        onSubmit={onSubmit}
+      />,
+    );
+
+    await user.click(screen.getByRole('button', { name: 'True' }));
+    await user.click(screen.getByRole('button', { name: 'Token 10' }));
+    await user.click(screen.getByRole('button', { name: 'Lock In Bet (10)' }));
+
+    expect(onSubmit).toHaveBeenCalledWith('TRUE', 10);
+    expect(screen.getByText(/Bet Locked In/)).toBeInTheDocument();
+    expect(screen.getByText('True')).toBeInTheDocument();
+    expect(screen.getByText(/🔒 Hidden/)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Token 10' })).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /Show \/ Change Bet/ }));
+    expect(screen.getByRole('button', { name: 'Token 10' })).toBeInTheDocument();
+  });
+
+  it('PlayerEstimateTray hides estimate after locking in and allows re-opening', async () => {
+    const user = userEvent.setup();
+    const onSubmit = vi.fn();
+    render(<PlayerEstimateTray playerName="Alice" onSubmit={onSubmit} />);
+
+    await user.type(screen.getByPlaceholderText(/384,400/), '4200');
+    await user.click(screen.getByRole('button', { name: 'Lock In Estimate' }));
+
+    expect(onSubmit).toHaveBeenCalledWith(4200, '4,200');
+    expect(screen.getByText(/Estimate Locked In/)).toBeInTheDocument();
+    expect(screen.getByText(/🔒 Hidden/)).toBeInTheDocument();
+    expect(screen.queryByPlaceholderText(/384,400/)).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /Show \/ Change Estimate/ }));
+    expect(screen.getByPlaceholderText(/384,400/)).toHaveValue('4200');
   });
 });

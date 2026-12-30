@@ -1,3 +1,4 @@
+import { formatChoiceLabel } from '../../engine/helpers';
 import { hasOwn, type RoomState } from '../../engine/types';
 
 interface TableScoreboardProps {
@@ -7,7 +8,7 @@ interface TableScoreboardProps {
 
 /**
  * Live side-by-side scoreboard for Table Display Only mode on tablets/iPads.
- * Uses standard competition ranking (1, 1, 3) and surfaces lock-in progress without leaking picks.
+ * Uses standard competition ranking (1, 1, 3); shows locked choices during `bet` while keeping token values hidden.
  */
 export function TableScoreboard({ state, readerPlayerId }: TableScoreboardProps) {
   const ordered = [...state.players].sort(
@@ -45,6 +46,14 @@ export function TableScoreboard({ state, readerPlayerId }: TableScoreboardProps)
                 : state.phase === 'bet'
                   ? hasOwn(state.activeRound.bets, player.id)
                   : false;
+            const betChoice =
+              state.phase === 'bet' && isLocked && state.activeRound.bets[player.id]
+                ? formatChoiceLabel(
+                    state.activeRound.mode,
+                    state.activeRound.bets[player.id]!.choice,
+                    state.activeRound.numberLine,
+                  )
+                : null;
             const tokensLeft = Math.max(0, totalTokens - player.usedTokens.length);
             const isReader = readerPlayerId === player.id && state.phase !== 'finished';
             return (
@@ -72,7 +81,7 @@ export function TableScoreboard({ state, readerPlayerId }: TableScoreboardProps)
                 <div className="row" style={{ gap: 6 }}>
                   {showLockStatus && (
                     <span className={`pill ${isLocked ? 'pill-success' : ''}`}>
-                      {isLocked ? 'Locked ✓' : 'Waiting...'}
+                      {isLocked ? (betChoice ? `${betChoice} · 🔒` : 'Locked ✓') : 'Waiting...'}
                     </span>
                   )}
                   <strong style={{ fontSize: '1.15rem', minWidth: 48, textAlign: 'right' }}>

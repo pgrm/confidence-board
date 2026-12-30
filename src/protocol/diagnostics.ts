@@ -597,11 +597,24 @@ export function buildGitHubBugReportUrl(
   const eventsHeaderIdx = reportLines.findIndex((line) => line.startsWith('## Recent Events ('));
   if (eventsHeaderIdx !== -1) {
     const prefixLines = reportLines.slice(0, eventsHeaderIdx + 1);
-    const eventLines = reportLines.slice(eventsHeaderIdx + 1);
+    const rawEventLines = reportLines.slice(eventsHeaderIdx + 1);
+    // Drop noisy low-signal state chatter first so handshake milestones survive the 2000-char URL cap
+    const LOW_SIGNAL_EVENT_RE =
+      / webrtc:(?:iceGatheringState|signalingState|offer:start|answer:start|peer:created)\b/;
+    const filteredEventLines = rawEventLines.filter((line) => !LOW_SIGNAL_EVENT_RE.test(line));
+    const filteredDropped = rawEventLines.length - filteredEventLines.length;
+    if (filteredDropped > 0) {
+      const filteredNotice = `- ... (${filteredDropped} low-signal event${filteredDropped === 1 ? '' : 's'} omitted)`;
+      const filteredUrl = buildUrl([...prefixLines, filteredNotice, ...filteredEventLines]);
+      if (filteredUrl.length <= MAX_GITHUB_URL_LENGTH) return filteredUrl;
+    }
+
+    const eventLines = filteredEventLines.length > 0 ? filteredEventLines : rawEventLines;
     let dropped = 0;
     while (dropped < eventLines.length) {
       dropped += 1;
-      const omittedNotice = `- ... (${dropped} older event${dropped === 1 ? '' : 's'} omitted)`;
+      const totalDropped = dropped + (eventLines === filteredEventLines ? filteredDropped : 0);
+      const omittedNotice = `- ... (${totalDropped} older event${totalDropped === 1 ? '' : 's'} omitted)`;
       const candidateLines = [...prefixLines, omittedNotice, ...eventLines.slice(dropped)];
       const candidateUrl = buildUrl(candidateLines);
       if (candidateUrl.length <= MAX_GITHUB_URL_LENGTH) return candidateUrl;

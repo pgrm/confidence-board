@@ -5,9 +5,25 @@ import {
   PLAYER_COLORS,
   truncateCodePoints,
   type ActiveRoundState,
+  type NumberLineState,
   type Player,
   type RoomState,
+  type RoundMode,
 } from './types';
+
+export function formatChoiceLabel(
+  mode: RoundMode | null,
+  choice: string,
+  numberLine?: NumberLineState | null,
+): string {
+  if (!mode) return choice;
+  if (mode === 'number_line') {
+    const slot = numberLine?.slots.find((s) => s.id.toUpperCase() === choice.toUpperCase());
+    return slot?.label ?? choice;
+  }
+  const match = MODE_CHOICES[mode].find((c) => c.value.toUpperCase() === choice.toUpperCase());
+  return match?.label ?? choice;
+}
 
 export const OVERFLOW_PLAYER_COLORS = [
   '#0ea5e9',

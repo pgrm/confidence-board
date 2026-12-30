@@ -306,8 +306,8 @@ export interface SnapshotReveal {
 
 /**
  * Authoritative Host -> Client snapshot.
- * Strictly masks estimates during `estimate` and bets during `bet`
- * (exposing only `lockedPlayerIds`). Never leaks `deviceSecrets`.
+ * Strictly masks estimates during `estimate` and confidence token values during `bet`
+ * (exposing `lockedPlayerIds` and, during `bet` only, `lockedChoices`). Never leaks `deviceSecrets`.
  */
 export interface HostSnapshot {
   v: 1;
@@ -322,6 +322,7 @@ export interface HostSnapshot {
   readerPlayerId: string | null;
   players: SnapshotPlayer[];
   lockedPlayerIds: string[];
+  lockedChoices?: Record<string, string>;
   numberLine: NumberLineState | null;
   reveal: SnapshotReveal | null;
 }

@@ -670,8 +670,15 @@ export class PlayerController {
             this.flash('success', 'Connected over Live Wi-Fi!');
           } else if (status === 'failed' || status === 'disconnected' || status === 'closed') {
             if (this.connectTimerId) {
+              if (status === 'disconnected') {
+                // Keep pre-connect peer alive across transient disconnected until ICE fails or closes
+                this.emit();
+                return;
+              }
               this.clearConnectTimer();
               const stats = peer.getDiagnostics?.().candidateStats ?? null;
+              this.peer = null;
+              peer.close(false, 'join_ice_failed');
               recordDiagnosis(
                 classifyConnectionFailure({
                   webrtcSupported: true,

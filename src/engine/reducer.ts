@@ -691,6 +691,13 @@ export function buildHostSnapshot(state: RoomState): HostSnapshot {
   const hasWins = Object.keys(tableWins).length > 0;
   const gameNumber = state.gameNumber || 1;
 
+  const lockedChoices =
+    state.phase === 'bet' && lockedPlayerIds.length > 0
+      ? Object.fromEntries(
+          lockedPlayerIds.map((pid) => [pid, state.activeRound.bets[pid]!.choice]),
+        )
+      : undefined;
+
   return {
     v: 1,
     roomId: state.roomId,
@@ -711,6 +718,7 @@ export function buildHostSnapshot(state: RoomState): HostSnapshot {
       score: p.score,
     })),
     lockedPlayerIds,
+    ...(lockedChoices ? { lockedChoices } : {}),
     numberLine:
       state.phase === 'estimate_reveal' || state.phase === 'bet' || state.phase === 'reveal'
         ? state.activeRound.numberLine

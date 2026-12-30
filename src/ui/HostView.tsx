@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { formatChoiceLabel } from '../engine/helpers';
 import { parseSmartNumber } from '../engine/numberParser';
 import {
   ROUND_MODE_LABELS,
@@ -333,31 +334,25 @@ export function HostView({ initialState, onOpenDiagnostics, onExit }: HostViewPr
                 }))}
                 actionLabel="Local seats on Host phone:"
                 renderSingle={(seat) => (
-                  <PlayerEstimateTray
-                    playerName={seat.name}
-                    initialRaw={
-                      state.activeRound.estimates[seat.id]
-                        ? String(state.activeRound.estimates[seat.id]!.value)
-                        : ''
-                    }
-                    onSubmit={(value, display) =>
-                      controller.submitLocalEstimates([{ playerId: seat.id, value, display }])
-                    }
-                  />
-                )}
-                renderMulti={(seat, onDone) => (
-                  <PlayerEstimateTray
-                    playerName={seat.name}
-                    initialRaw={
-                      state.activeRound.estimates[seat.id]
-                        ? String(state.activeRound.estimates[seat.id]!.value)
-                        : ''
-                    }
-                    onSubmit={(value, display) => {
-                      controller.submitLocalEstimates([{ playerId: seat.id, value, display }]);
-                      onDone();
-                    }}
-                  />
+                    <PlayerEstimateTray
+                      playerName={seat.name}
+                      isLocked={Object.prototype.hasOwnProperty.call(state.activeRound.estimates, seat.id)}
+                      autoHideOnLock
+                      initialRaw={state.activeRound.estimates[seat.id] ? String(state.activeRound.estimates[seat.id]!.value) : ''}
+                      onSubmit={(value, display) => controller.submitLocalEstimates([{ playerId: seat.id, value, display }])}
+                    />
+                  )}
+                  renderMulti={(seat, onDone) => (
+                    <PlayerEstimateTray
+                      playerName={seat.name}
+                      isLocked={Object.prototype.hasOwnProperty.call(state.activeRound.estimates, seat.id)}
+                      autoHideOnLock={false}
+                      initialRaw={state.activeRound.estimates[seat.id] ? String(state.activeRound.estimates[seat.id]!.value) : ''}
+                      onSubmit={(value, display) => {
+                        controller.submitLocalEstimates([{ playerId: seat.id, value, display }]);
+                        onDone();
+                      }}
+                    />
                 )}
               />
             )}
@@ -395,11 +390,16 @@ export function HostView({ initialState, onOpenDiagnostics, onExit }: HostViewPr
             <div className="card">
               <HostLockChecklist
                 title={`${ROUND_MODE_LABELS[state.activeRound.mode]} — Bets`}
-                subtitle="Choices and token values stay hidden until you reveal the answer."
+                subtitle="Choices are visible once locked in; confidence token values stay hidden until Reveal."
                 players={state.players}
                 lockedCount={lockedCount}
                 allPlayersLocked={allPlayersLocked}
                 isLocked={(pid) => Object.prototype.hasOwnProperty.call(state.activeRound.bets, pid)}
+                getLockedChoice={(pid) =>
+                  state.activeRound.bets[pid]
+                    ? formatChoiceLabel(state.activeRound.mode, state.activeRound.bets[pid]!.choice, state.activeRound.numberLine)
+                    : null
+                }
                 offlinePlayerIds={offlinePlayerIds}
                 onReconnectPlayer={(p) => openGuidedReconnect(p.name)}
               />
@@ -487,9 +487,9 @@ export function HostView({ initialState, onOpenDiagnostics, onExit }: HostViewPr
                       playerCount={state.players.length}
                       initialChoice={existing?.choice ?? ''}
                       initialToken={existing?.token ?? null}
-                      onSubmit={(choice, token) =>
-                        controller.submitLocalBets([{ playerId: p.id, choice, token }])
-                      }
+                      isLocked={Boolean(existing)}
+                      autoHideOnLock
+                      onSubmit={(choice, token) => controller.submitLocalBets([{ playerId: p.id, choice, token }])}
                     />
                   );
                 }}
@@ -506,6 +506,8 @@ export function HostView({ initialState, onOpenDiagnostics, onExit }: HostViewPr
                       playerCount={state.players.length}
                       initialChoice={existing?.choice ?? ''}
                       initialToken={existing?.token ?? null}
+                      isLocked={Boolean(existing)}
+                      autoHideOnLock={false}
                       onSubmit={(choice, token) => {
                         controller.submitLocalBets([{ playerId: p.id, choice, token }]);
                         onDone();

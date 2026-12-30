@@ -228,10 +228,20 @@ function packMessage(msg: ClientRpc | HostSnapshot): unknown {
       msg.players.some((p) => (msg.tableWins![p.id] ?? 0) > 0),
   );
   const gameNumber = msg.gameNumber && msg.gameNumber > 1 ? msg.gameNumber : undefined;
-  if (gameNumber !== undefined || hasWins) {
+  const hasLockedChoices =
+    msg.phase === 'bet' &&
+    Boolean(msg.lockedChoices) &&
+    msg.lockedPlayerIds.length > 0 &&
+    msg.lockedPlayerIds.some((pid) => Boolean(msg.lockedChoices?.[pid]));
+  if (gameNumber !== undefined || hasWins || hasLockedChoices) {
     baseTuple.push(gameNumber ?? 1);
     if (hasWins && msg.tableWins) {
       baseTuple.push(msg.players.map((p) => msg.tableWins![p.id] ?? 0));
+    } else if (hasLockedChoices) {
+      baseTuple.push(null);
+    }
+    if (hasLockedChoices && msg.lockedChoices) {
+      baseTuple.push(msg.lockedPlayerIds.map((pid) => msg.lockedChoices![pid] ?? ''));
     }
   }
   return baseTuple;
@@ -425,7 +435,7 @@ function unpackMessage(raw: unknown): ClientRpc | HostSnapshot {
   }
 
   if (kind === 's') {
-    if (raw.length < 12 || raw.length > 14) throw new Error('Invalid HostSnapshot tuple.');
+    if (raw.length < 12 || raw.length > 15) throw new Error('Invalid HostSnapshot tuple.');
     const [
       ,
       roomId,
@@ -441,6 +451,7 @@ function unpackMessage(raw: unknown): ClientRpc | HostSnapshot {
       revRaw,
       gameNumRaw,
       tableWinsRaw,
+      lockedChoicesRaw,
     ] = raw;
 
     if (typeof roomId !== 'string' || !roomId || roomId.length > 12) {
@@ -627,7 +638,7 @@ function unpackMessage(raw: unknown): ClientRpc | HostSnapshot {
     }
 
     let tableWins: Record<string, number> | undefined;
-    if (tableWinsRaw !== undefined) {
+    if (tableWinsRaw !== undefined && tableWinsRaw !== null) {
       if (!Array.isArray(tableWinsRaw) || tableWinsRaw.length !== players.length) {
         throw new Error('Invalid tableWins in snapshot.');
       }
@@ -638,6 +649,23 @@ function unpackMessage(raw: unknown): ClientRpc | HostSnapshot {
         if (w > 0) winsMap[players[i]!.id] = w;
       }
       if (Object.keys(winsMap).length > 0) tableWins = winsMap;
+    }
+
+    const lockedPlayerIds = lockedIdxs.map(idxToId).filter(Boolean);
+    let lockedChoices: Record<string, string> | undefined;
+    if (lockedChoicesRaw !== undefined && lockedChoicesRaw !== null) {
+      if (!Array.isArray(lockedChoicesRaw) || lockedChoicesRaw.length !== lockedPlayerIds.length) {
+        throw new Error('Invalid lockedChoices in snapshot.');
+      }
+      const choiceMap: Record<string, string> = {};
+      for (let i = 0; i < lockedPlayerIds.length; i++) {
+        const c = lockedChoicesRaw[i];
+        if (typeof c !== 'string' || c.length > 16) {
+          throw new Error('Invalid choice string in lockedChoices.');
+        }
+        if (c) choiceMap[lockedPlayerIds[i]!] = c;
+      }
+      if (Object.keys(choiceMap).length > 0) lockedChoices = choiceMap;
     }
 
     return {
@@ -652,7 +680,8 @@ function unpackMessage(raw: unknown): ClientRpc | HostSnapshot {
       config,
       readerPlayerId: readerIdx === -1 ? null : idxToId(readerIdx) || null,
       players,
-      lockedPlayerIds: lockedIdxs.map(idxToId).filter(Boolean),
+      lockedPlayerIds,
+      ...(lockedChoices !== undefined ? { lockedChoices } : {}),
       numberLine,
       reveal,
     };
@@ -823,6 +852,23 @@ export function isHostSnapshot(msg: unknown): msg is HostSnapshot {
 
   const locked = msg['lockedPlayerIds'];
   if (!Array.isArray(locked) || !locked.every((id) => isSafeId(id))) return false;
+  if (msg['lockedChoices'] !== undefined) {
+    if (msg['phase'] !== 'bet' || !isPlainObj(msg['lockedChoices'])) return false;
+    const lockedSet = new Set(locked);
+    const entries = Object.entries(msg['lockedChoices']);
+    if (entries.length > MAX_PLAYERS_PER_ROOM) return false;
+    for (const [pid, c] of entries) {
+      if (
+        !isSafeId(pid) ||
+        !lockedSet.has(pid) ||
+        typeof c !== 'string' ||
+        c.length === 0 ||
+        c.length > 16
+      ) {
+        return false;
+      }
+    }
+  }
 
   const nl = msg['numberLine'];
   if (nl !== null) {

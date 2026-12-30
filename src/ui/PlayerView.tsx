@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import { normalizeColor } from '../engine/helpers';
+import { formatChoiceLabel, normalizeColor } from '../engine/helpers';
+import { hasOwn } from '../engine/types';
 import { saveUserPreferences } from '../protocol/preferences';
 import { extractOfferPayload } from '../protocol/qrLink';
 import type { PlayerSession } from '../protocol/storage';
@@ -392,6 +393,8 @@ export function PlayerView({
                   renderSingle={(seat) => (
                     <PlayerEstimateTray
                       playerName={seat.name}
+                      isLocked={Boolean(draftEstimates[seat.id])}
+                      autoHideOnLock
                       initialRaw={
                         draftEstimates[seat.id] ? String(draftEstimates[seat.id]!.value) : ''
                       }
@@ -404,6 +407,8 @@ export function PlayerView({
                   renderMulti={(seat, onDone) => (
                     <PlayerEstimateTray
                       playerName={seat.name}
+                      isLocked={Boolean(draftEstimates[seat.id])}
+                      autoHideOnLock={false}
                       initialRaw={
                         draftEstimates[seat.id] ? String(draftEstimates[seat.id]!.value) : ''
                       }
@@ -430,62 +435,94 @@ export function PlayerView({
                 </div>
               )}
 
-              {activePhase === 'bet' && !showWaitingCard && (
-                <SeatInputSection
-                  handoffKey={currentRoundKey}
-                  seats={ownedSeats.map((s) => ({
-                    id: s.id,
-                    name: s.name,
-                    color: s.color,
-                    done: Boolean(draftBets[s.id]),
-                  }))}
-                  actionLabel={`Pass phone around (${ownedSeats.length} seats):`}
-                  renderSingle={(seat) => {
-                    const seatObj = ownedSeats.find((s) => s.id === seat.id)!;
-                    return (
-                      <PlayerBetTray
-                        playerName={seat.name}
-                        mode={activeMode}
-                        tokenValues={tokenValues}
-                        usedTokens={seatObj.usedTokens}
-                        numberLine={snap?.numberLine ?? null}
-                        playerCount={snap?.players.length ?? Math.max(2, ownedSeats.length + 1)}
-                        initialChoice={draftBets[seat.id]?.choice ?? ''}
-                        initialToken={draftBets[seat.id]?.token ?? seatObj.pendingToken ?? null}
-                        onSubmit={(choice, token) => {
-                          const qr = controller.recordBet({ playerId: seat.id, choice, token });
-                          if (qr) setRpcQrModal(qr);
-                        }}
-                      />
-                    );
-                  }}
-                  renderMulti={(seat, onDone) => {
-                    const seatObj = ownedSeats.find((s) => s.id === seat.id)!;
-                    return (
-                      <PlayerBetTray
-                        playerName={seat.name}
-                        mode={activeMode}
-                        tokenValues={tokenValues}
-                        usedTokens={seatObj.usedTokens}
-                        numberLine={snap?.numberLine ?? null}
-                        playerCount={snap?.players.length ?? Math.max(2, ownedSeats.length + 1)}
-                        initialChoice={draftBets[seat.id]?.choice ?? ''}
-                        initialToken={draftBets[seat.id]?.token ?? seatObj.pendingToken ?? null}
-                        onSubmit={(choice, token) => {
-                          const qr = controller.recordBet({ playerId: seat.id, choice, token });
-                          onDone();
-                          if (qr) setRpcQrModal(qr);
-                        }}
-                      />
-                    );
-                  }}
-                  onAllDone={() => {
-                    const qr = controller.submitBetsBatch();
-                    if (qr) setRpcQrModal(qr);
-                  }}
-                  allDoneLabel={isRtcOpen ? 'Send All Bets' : 'Show Batched Bet QR'}
-                />
-              )}
+              {activePhase === 'bet' && !showWaitingCard && (() => {
+                const lockedRows = snap?.lockedChoices
+                  ? snap.players.filter((p) => hasOwn(snap.lockedChoices!, p.id))
+                  : [];
+                return (
+                <>
+                  {lockedRows.length > 0 && (
+                    <div className="card-subtle stack">
+                      <span className="tiny" style={{ fontWeight: 700 }}>
+                        Table picks (token values hidden)
+                      </span>
+                      <div className="row-wrap" style={{ gap: 6 }}>
+                        {lockedRows.map((p) => (
+                          <span key={p.id} className="pill">
+                            <span className="seat-dot" style={{ background: p.color }} />
+                            {p.name}:{' '}
+                            {formatChoiceLabel(
+                              activeMode,
+                              snap!.lockedChoices![p.id]!,
+                              snap!.numberLine,
+                            )}{' '}
+                            · 🔒
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                  <SeatInputSection
+                    handoffKey={currentRoundKey}
+                    seats={ownedSeats.map((s) => ({
+                      id: s.id,
+                      name: s.name,
+                      color: s.color,
+                      done: Boolean(draftBets[s.id]),
+                    }))}
+                    actionLabel={`Pass phone around (${ownedSeats.length} seats):`}
+                    renderSingle={(seat) => {
+                      const seatObj = ownedSeats.find((s) => s.id === seat.id)!;
+                      return (
+                        <PlayerBetTray
+                          playerName={seat.name}
+                          mode={activeMode}
+                          tokenValues={tokenValues}
+                          usedTokens={seatObj.usedTokens}
+                          numberLine={snap?.numberLine ?? null}
+                          playerCount={snap?.players.length ?? Math.max(2, ownedSeats.length + 1)}
+                          isLocked={Boolean(draftBets[seat.id])}
+                          autoHideOnLock
+                          initialChoice={draftBets[seat.id]?.choice ?? ''}
+                          initialToken={draftBets[seat.id]?.token ?? seatObj.pendingToken ?? null}
+                          onSubmit={(choice, token) => {
+                            const qr = controller.recordBet({ playerId: seat.id, choice, token });
+                            if (qr) setRpcQrModal(qr);
+                          }}
+                        />
+                      );
+                    }}
+                    renderMulti={(seat, onDone) => {
+                      const seatObj = ownedSeats.find((s) => s.id === seat.id)!;
+                      return (
+                        <PlayerBetTray
+                          playerName={seat.name}
+                          mode={activeMode}
+                          tokenValues={tokenValues}
+                          usedTokens={seatObj.usedTokens}
+                          numberLine={snap?.numberLine ?? null}
+                          playerCount={snap?.players.length ?? Math.max(2, ownedSeats.length + 1)}
+                          isLocked={Boolean(draftBets[seat.id])}
+                          autoHideOnLock={false}
+                          initialChoice={draftBets[seat.id]?.choice ?? ''}
+                          initialToken={draftBets[seat.id]?.token ?? seatObj.pendingToken ?? null}
+                          onSubmit={(choice, token) => {
+                            const qr = controller.recordBet({ playerId: seat.id, choice, token });
+                            onDone();
+                            if (qr) setRpcQrModal(qr);
+                          }}
+                        />
+                      );
+                    }}
+                    onAllDone={() => {
+                      const qr = controller.submitBetsBatch();
+                      if (qr) setRpcQrModal(qr);
+                    }}
+                    allDoneLabel={isRtcOpen ? 'Send All Bets' : 'Show Batched Bet QR'}
+                  />
+                </>
+                );
+              })()}
 
               {lastBatchQr && (
                 <button

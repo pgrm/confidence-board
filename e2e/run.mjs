@@ -532,7 +532,7 @@ async function run() {
       await p5.getByRole('button', { name: 'Lock In Bet (5)' }).click();
       await h5
         .getByRole('complementary', { name: 'Live Scoreboard' })
-        .getByText('Locked ✓')
+        .getByText(/True · 🔒/)
         .waitFor({ timeout: 5000 });
 
       const h5Reveal = h5.getByText('Ready to reveal? Enter card answer:').locator('..');
@@ -552,7 +552,7 @@ async function run() {
       await p5.getByRole('button', { name: 'Lock In Bet (5)' }).click();
       await h5
         .getByRole('complementary', { name: 'Live Scoreboard' })
-        .getByText('Locked ✓')
+        .getByText(/False · 🔒/)
         .waitFor({ timeout: 5000 });
       const h5Reveal2 = h5.getByText('Ready to reveal? Enter card answer:').locator('..');
       await h5Reveal2.getByRole('button', { name: 'False' }).click();
@@ -681,10 +681,15 @@ async function run() {
       await p6a.getByRole('button', { name: 'True' }).click();
       await p6a.getByRole('button', { name: 'Token 5' }).click();
       await p6a.getByRole('button', { name: 'Lock In Bet (5)' }).click();
+      // Privacy shield hides Alice's token amount on her always-on phone immediately after locking
+      await p6a.getByText(/Confidence token:/).waitFor({ timeout: 5000 });
       await p6b.getByRole('button', { name: 'False' }).click();
       await p6b.getByRole('button', { name: 'Token 6' }).click();
       await p6b.getByRole('button', { name: 'Lock In Bet (6)' }).click();
+      await p6b.getByText(/Confidence token:/).waitFor({ timeout: 5000 });
       await h6.getByText('2/3 locked').waitFor({ timeout: 5000 });
+      await h6.getByText(/True · 🔒/).waitFor({ timeout: 5000 });
+      await h6.getByText(/False · 🔒/).waitFor({ timeout: 5000 });
       const h6Reveal = h6.getByText('Ready to reveal? Enter card answer:').locator('..');
       await h6Reveal.getByRole('button', { name: 'True' }).click();
       await h6Reveal.getByRole('button', { name: 'Reveal Answers & Score' }).click();

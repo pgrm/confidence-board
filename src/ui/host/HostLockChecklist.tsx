@@ -7,6 +7,7 @@ interface HostLockChecklistProps {
   lockedCount: number;
   allPlayersLocked: boolean;
   isLocked: (playerId: string) => boolean;
+  getLockedChoice?: (playerId: string) => string | null;
   offlinePlayerIds?: ReadonlySet<string>;
   onReconnectPlayer?: (player: Player) => void;
 }
@@ -18,6 +19,7 @@ export function HostLockChecklist({
   lockedCount,
   allPlayersLocked,
   isLocked,
+  getLockedChoice,
   offlinePlayerIds,
   onReconnectPlayer,
 }: HostLockChecklistProps) {
@@ -33,6 +35,7 @@ export function HostLockChecklist({
       <div className="stack">
         {players.map((p) => {
           const locked = isLocked(p.id);
+          const choiceLabel = locked ? getLockedChoice?.(p.id) ?? null : null;
           const isOffline = Boolean(offlinePlayerIds?.has(p.id));
           return (
             <div key={p.id} className="player-row" style={{ flexWrap: 'wrap' }}>
@@ -52,7 +55,7 @@ export function HostLockChecklist({
                   </button>
                 )}
                 <span className={locked ? 'pill pill-success' : 'pill'}>
-                  {locked ? 'Locked ✓' : 'Waiting...'}
+                  {locked ? (choiceLabel ? `${choiceLabel} · 🔒` : 'Locked ✓') : 'Waiting...'}
                 </span>
               </span>
             </div>

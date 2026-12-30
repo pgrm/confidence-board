@@ -311,6 +311,27 @@ describe('qrCodec W1 minimal SDP compression', () => {
     expect(isClientRpc({ ...g2Bet, gameNumber: 0 })).toBe(false);
     expect(isClientRpc({ ...g2Est, gameNumber: 0 })).toBe(false);
 
+    // HostSnapshot lockedChoices round-trip (both with and without tableWins)
+    const betSnapWithWins = {
+      ...snap,
+      phase: 'bet' as const,
+      lockedPlayerIds: [state.players[0]!.id],
+      lockedChoices: { [state.players[0]!.id]: 'TRUE' },
+      reveal: null,
+    };
+    expect(decodeRpcQr(encodeRpcQr(betSnapWithWins))).toEqual(betSnapWithWins);
+    const betSnapNoWins = {
+      ...betSnapWithWins,
+      gameNumber: undefined,
+      tableWins: undefined,
+    };
+    delete (betSnapNoWins as Record<string, unknown>)['gameNumber'];
+    delete (betSnapNoWins as Record<string, unknown>)['tableWins'];
+    expect(decodeRpcQr(encodeRpcQr(betSnapNoWins))).toEqual(betSnapNoWins);
+    expect(
+      isHostSnapshot({ ...betSnapNoWins, lockedChoices: { [state.players[0]!.id]: 10 } }),
+    ).toBe(false);
+
     // UPDATE_PROFILE round-trip & strict validation
     const profileRpc = {
       v: 1 as const,
