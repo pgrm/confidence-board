@@ -258,6 +258,32 @@ export class LocalWebRtcPeer {
     }
   }
 
+  private onInboundActivity(): void {
+    this.clearDisconnectTimer();
+    if (this.lastStatus === 'disconnected' && this.dc?.readyState === 'open') {
+      this.emitStatus('open');
+    }
+    if (
+      this.dc?.readyState === 'open' &&
+      (this.pc.iceConnectionState === 'disconnected' ||
+        this.pc.connectionState === 'disconnected')
+    ) {
+      const silenceMs = this.heartbeatIntervalMs + this.disconnectGraceMs;
+      if (silenceMs > 0) {
+        this.disconnectTimer = setTimeout(() => {
+          this.disconnectTimer = null;
+          if (this.closed) return;
+          if (
+            this.pc.iceConnectionState === 'disconnected' ||
+            this.pc.connectionState === 'disconnected'
+          ) {
+            this.emitStatus('disconnected');
+          }
+        }, silenceMs);
+      }
+    }
+  }
+
   private handleTransientDisconnect(): void {
     // When DataChannel is open, wait out brief mobile ICE blips before declaring disconnected
     if (this.dc?.readyState !== 'open' || this.disconnectGraceMs <= 0) {
@@ -349,10 +375,7 @@ export class LocalWebRtcPeer {
         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
           const ctrl = parsed as { v?: unknown; type?: unknown };
           if (ctrl.v === 1 && ctrl.type === 'PING') {
-            this.clearDisconnectTimer();
-            if (this.lastStatus === 'disconnected' && this.dc?.readyState === 'open') {
-              this.emitStatus('open');
-            }
+            this.onInboundActivity();
             try {
               if (channel.readyState === 'open') channel.send(PONG_PAYLOAD);
             } catch {
@@ -361,10 +384,7 @@ export class LocalWebRtcPeer {
             return;
           }
           if (ctrl.v === 1 && ctrl.type === 'PONG') {
-            this.clearDisconnectTimer();
-            if (this.lastStatus === 'disconnected' && this.dc?.readyState === 'open') {
-              this.emitStatus('open');
-            }
+            this.onInboundActivity();
             return;
           }
         }
@@ -372,10 +392,7 @@ export class LocalWebRtcPeer {
           this.callbacks.onWarning?.(new Error('Ignored unrecognized DataChannel message.'));
           return;
         }
-        this.clearDisconnectTimer();
-        if (this.lastStatus === 'disconnected' && this.dc?.readyState === 'open') {
-          this.emitStatus('open');
-        }
+        this.onInboundActivity();
         this.callbacks.onMessage?.(parsed);
       } catch (err) {
         this.callbacks.onWarning?.(

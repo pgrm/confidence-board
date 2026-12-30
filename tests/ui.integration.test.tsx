@@ -258,8 +258,12 @@ describe('UI integration flows', () => {
         screen.queryByPlaceholderText('Add local player on Host phone...'),
       ).not.toBeInTheDocument();
 
-      const awakeBtn = screen.getByRole('button', { name: 'Keep Awake: Off' });
+      const awakeBtn = await screen.findByRole('button', { name: 'Keep Awake: On' });
+      expect(awakeBtn).toHaveAttribute('aria-pressed', 'true');
       await user.click(awakeBtn);
+      const offBtn = await screen.findByRole('button', { name: 'Keep Awake: Off' });
+      expect(offBtn).toHaveAttribute('aria-pressed', 'false');
+      await user.click(offBtn);
       expect(await screen.findByRole('button', { name: 'Keep Awake: On' })).toHaveAttribute(
         'aria-pressed',
         'true',

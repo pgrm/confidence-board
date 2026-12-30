@@ -354,4 +354,60 @@ describe('LocalWebRtcPeer direct lifecycle tests', () => {
     expect(statuses[statuses.length - 1]).toBe('closed');
     peer.close();
   });
+
+  it('restarts silence timer (heartbeat + grace) on PING/PONG/app frames while native state is disconnected', () => {
+    vi.useFakeTimers();
+    try {
+      installMockRtc();
+      const statuses: string[] = [];
+      const peer = new LocalWebRtcPeer(
+        { onStatus: (s) => statuses.push(s) },
+        undefined,
+        { disconnectGraceMs: 4000, heartbeatIntervalMs: 5000 },
+      );
+      const pc = MockRTCPeerConnection.instances[0]!;
+      const ch = new MockDataChannel('confidence-rpc');
+      ch.readyState = 'open';
+      pc.ondatachannel?.({ channel: ch });
+      ch.onopen?.();
+      expect(statuses).toEqual(['open']);
+
+      const snap = JSON.stringify(buildHostSnapshot(createInitialRoom('Alice')));
+      const cases = [
+        JSON.stringify({ v: 1, type: 'PING' }),
+        JSON.stringify({ v: 1, type: 'PONG' }),
+        snap,
+      ];
+
+      for (const payload of cases) {
+        pc.iceConnectionState = 'disconnected';
+        pc.oniceconnectionstatechange?.();
+        vi.advanceTimersByTime(1000);
+        // Frame arrives while still disconnected -> resets timer to 5000 + 4000 = 9000ms
+        ch.onmessage?.({ data: payload });
+        // Stays open across a full 5000ms heartbeat interval (no flapping)
+        vi.advanceTimersByTime(5000);
+        expect(statuses[statuses.length - 1]).toBe('open');
+        // Silence exceeding 9000ms transitions to disconnected
+        vi.advanceTimersByTime(4000);
+        expect(statuses[statuses.length - 1]).toBe('disconnected');
+        // Recover for next frame type check
+        pc.iceConnectionState = 'connected';
+        pc.oniceconnectionstatechange?.();
+        expect(statuses[statuses.length - 1]).toBe('open');
+      }
+
+      // Native failed event still propagates immediately during the silence window
+      pc.iceConnectionState = 'disconnected';
+      pc.oniceconnectionstatechange?.();
+      ch.onmessage?.({ data: JSON.stringify({ v: 1, type: 'PONG' }) });
+      pc.iceConnectionState = 'failed';
+      pc.oniceconnectionstatechange?.();
+      expect(statuses[statuses.length - 1]).toBe('failed');
+
+      peer.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

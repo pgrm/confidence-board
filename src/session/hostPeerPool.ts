@@ -38,6 +38,7 @@ export class HostPeerPool {
   private readonly prepGuard = new AsyncAttemptGuard();
   private activePairingSlotId: string | null = null;
   private nextOfferTimerId: ReturnType<typeof setTimeout> | null = null;
+  private nextOfferQueued = false;
   private lobbyQrError: string | null = null;
   private lobbyQrPreparing = false;
   private offerGeneration = 0;
@@ -70,7 +71,7 @@ export class HostPeerPool {
   } {
     return {
       activePending: this.getActivePairingSlot(),
-      preparing: this.lobbyQrPreparing,
+      preparing: this.lobbyQrPreparing || this.nextOfferQueued,
       error: this.lobbyQrError,
       offerGeneration: this.offerGeneration,
       upgradingNames: this.getUpgradingNames(),
@@ -78,6 +79,7 @@ export class HostPeerPool {
   }
 
   private clearNextOfferTimer(): void {
+    this.nextOfferQueued = false;
     if (this.nextOfferTimerId) {
       clearTimeout(this.nextOfferTimerId);
       this.nextOfferTimerId = null;
@@ -94,8 +96,10 @@ export class HostPeerPool {
       void this.prepareLobbyJoinQr(false);
       return;
     }
+    this.nextOfferQueued = true;
     this.nextOfferTimerId = setTimeout(() => {
       this.nextOfferTimerId = null;
+      this.nextOfferQueued = false;
       if (!this.prepGuard.isDisposed() && this.hooks.getStatePhase() === 'lobby') {
         void this.prepareLobbyJoinQr(false);
       }
@@ -225,11 +229,11 @@ export class HostPeerPool {
         }
       }, UNBOUND_HANDSHAKE_TIMEOUT_MS);
 
+      this.scheduleNextLobbyOffer(false);
       this.hooks.onFlash(
         'success',
         `${names} joined! Upgrading to Live Wi-Fi in the background...`,
       );
-      this.scheduleNextLobbyOffer(false);
     } catch (err) {
       if (this.prepGuard.isDisposed()) return;
       const msg = err instanceof Error ? err.message : 'Failed to apply Answer SDP.';
