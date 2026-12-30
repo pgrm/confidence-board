@@ -1,3 +1,4 @@
+import { StrictMode } from 'react';
 import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it } from 'vitest';
@@ -11,6 +12,7 @@ import {
 } from '../src/engine/reducer';
 import { saveHostState, savePlayerSession } from '../src/protocol/storage';
 import { createDefaultPlayerSession } from '../src/session/playerController';
+import { QrScanModal } from '../src/ui/QrModal';
 
 describe('UI integration flows', () => {
   it('runs Host full True/False round with Friendship Override and commits score', async () => {
@@ -152,5 +154,49 @@ describe('UI integration flows', () => {
     expect(screen.getByText(/No players have locked in a bet yet/)).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Cancel' }));
     expect(screen.getByText('0/2 locked')).toBeInTheDocument();
+
+    // Actually add a local seat mid-game via Seats & Sync drawer
+    await user.click(screen.getByRole('button', { name: 'Seats & Sync' }));
+    await user.type(screen.getByPlaceholderText('Player name'), 'Carol');
+    await user.click(screen.getByRole('button', { name: '+ Add' }));
+    await user.click(screen.getByRole('button', { name: 'Close' }));
+    expect(screen.getByText('0/3 locked')).toBeInTheDocument();
+  });
+
+  it('stays fully interactive under React 19 StrictMode double-effect mounting', async () => {
+    const user = userEvent.setup();
+    render(
+      <StrictMode>
+        <App />
+      </StrictMode>,
+    );
+
+    await user.type(screen.getByPlaceholderText('e.g. Alex'), 'Alice');
+    await user.click(screen.getByRole('button', { name: 'Create Table (Host)' }));
+    await user.type(screen.getByPlaceholderText('Add local player on Host phone...'), 'Bob');
+    await user.click(screen.getByRole('button', { name: '+ Add' }));
+    expect(screen.getByText('Players (2)')).toBeInTheDocument();
+  });
+
+  it('shows corrupt storage recovery notice and supports QrScanModal accessible paste fallback', async () => {
+    const user = userEvent.setup();
+    localStorage.setItem('cb_host_state_v1', '{broken-json');
+    render(<App />);
+    expect(screen.getByText(/corrupted saved session was cleared/i)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Dismiss message' }));
+    expect(screen.queryByText(/corrupted saved session/i)).not.toBeInTheDocument();
+
+    render(
+      <QrScanModal
+        open={true}
+        title="Scan Test QR"
+        onScan={(raw) => (raw === 'BAD' ? 'Rejected code' : null)}
+        onClose={() => {}}
+      />,
+    );
+    const dialog = screen.getByRole('dialog', { name: 'Scan Test QR' });
+    await user.type(within(dialog).getByPlaceholderText(/Paste E1/), 'BAD');
+    await user.click(within(dialog).getByRole('button', { name: 'Submit Code' }));
+    expect(within(dialog).getByRole('alert')).toHaveTextContent('Rejected code');
   });
 });

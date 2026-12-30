@@ -1,5 +1,6 @@
 import {
   FRIENDSHIP_OVERRIDE_MESSAGE,
+  hasOwn,
   type Player,
   type RoundOutcome,
 } from '../../engine/types';
@@ -34,9 +35,7 @@ export function HostRevealBoard({
 
       <div className="stack">
         {players.map((p) => {
-          const o = Object.prototype.hasOwnProperty.call(outcomes, p.id)
-            ? outcomes[p.id]
-            : undefined;
+          const o = hasOwn(outcomes, p.id) ? outcomes[p.id] : undefined;
           if (!o) {
             return (
               <div key={p.id} className="player-row">

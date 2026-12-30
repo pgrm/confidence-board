@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import QRCode from 'qrcode';
 import jsQR from 'jsqr';
 
@@ -24,6 +24,7 @@ export function QrDisplayModal({
   const dialogRef = useRef<HTMLDialogElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const titleId = useId();
   const [copied, setCopied] = useState(false);
   const [qrError, setQrError] = useState<string | null>(null);
 
@@ -50,6 +51,7 @@ export function QrDisplayModal({
       return;
     }
 
+    let cancelled = false;
     setQrError(null);
     QRCode.toCanvas(canvas, value, {
       errorCorrectionLevel: value.length > 320 ? 'L' : 'M',
@@ -57,8 +59,13 @@ export function QrDisplayModal({
       width: 320,
       color: { dark: '#000000', light: '#ffffff' },
     }).catch(() => {
-      setQrError('Payload is too large to render as a QR code. Copy the raw code below instead.');
+      if (!cancelled) {
+        setQrError('Payload is too large to render as a QR code. Copy the raw code below instead.');
+      }
     });
+    return () => {
+      cancelled = true;
+    };
   }, [open, value]);
 
   const handleCopy = async () => {
@@ -82,6 +89,7 @@ export function QrDisplayModal({
     <dialog
       ref={dialogRef}
       className="modal"
+      aria-labelledby={titleId}
       onCancel={(e) => {
         e.preventDefault();
         onClose();
@@ -89,7 +97,7 @@ export function QrDisplayModal({
     >
       <div className="stack">
         <div className="row-between">
-          <h2>{title}</h2>
+          <h2 id={titleId}>{title}</h2>
           <button type="button" className="btn-sm" onClick={onClose} aria-label="Close">
             ✕
           </button>
@@ -97,10 +105,12 @@ export function QrDisplayModal({
         {subtitle && <p className="muted">{subtitle}</p>}
 
         {qrError ? (
-          <div className="alert alert-error">{qrError}</div>
+          <div className="alert alert-error" role="alert">
+            {qrError}
+          </div>
         ) : (
-          <div className="qr-frame" aria-label="QR Code">
-            <canvas ref={canvasRef} />
+          <div className="qr-frame" role="img" aria-label={title || 'QR Code'}>
+            <canvas ref={canvasRef} aria-hidden="true" />
           </div>
         )}
 
@@ -153,6 +163,8 @@ export function QrScanModal({ open, title, subtitle, onScan, onClose }: QrScanMo
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const onScanRef = useRef(onScan);
   onScanRef.current = onScan;
+  const titleId = useId();
+  const manualFormId = useId();
 
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [scanFeedback, setScanFeedback] = useState<string | null>(null);
@@ -251,8 +263,8 @@ export function QrScanModal({ open, title, subtitle, onScan, onClose }: QrScanMo
                 const targetH = Math.round((h * targetW) / w);
                 const ctx = canvasRef.current.getContext('2d', { willReadFrequently: true });
                 if (ctx) {
-                  canvasRef.current.width = targetW;
-                  canvasRef.current.height = targetH;
+                  if (canvasRef.current.width !== targetW) canvasRef.current.width = targetW;
+                  if (canvasRef.current.height !== targetH) canvasRef.current.height = targetH;
                   ctx.drawImage(video, 0, 0, targetW, targetH);
                   const img = ctx.getImageData(0, 0, targetW, targetH);
                   const decoded = jsQR(img.data, targetW, targetH, {
@@ -293,6 +305,7 @@ export function QrScanModal({ open, title, subtitle, onScan, onClose }: QrScanMo
         rafId = requestAnimationFrame(tick);
       } catch {
         stopStream();
+        if (!active) return;
         setCameraError('Could not access camera. Check permissions or use "Paste Code" below.');
         setManualOpen(true);
       }
@@ -327,6 +340,7 @@ export function QrScanModal({ open, title, subtitle, onScan, onClose }: QrScanMo
     <dialog
       ref={dialogRef}
       className="modal"
+      aria-labelledby={titleId}
       onCancel={(e) => {
         e.preventDefault();
         onClose();
@@ -334,7 +348,7 @@ export function QrScanModal({ open, title, subtitle, onScan, onClose }: QrScanMo
     >
       <div className="stack">
         <div className="row-between">
-          <h2>{title}</h2>
+          <h2 id={titleId}>{title}</h2>
           <button type="button" className="btn-sm" onClick={onClose} aria-label="Close">
             ✕
           </button>
@@ -349,19 +363,28 @@ export function QrScanModal({ open, title, subtitle, onScan, onClose }: QrScanMo
         )}
         <canvas ref={canvasRef} style={{ display: 'none' }} />
 
-        {cameraError && <div className="alert alert-warn">{cameraError}</div>}
-        {scanFeedback && <div className="alert alert-error">{scanFeedback}</div>}
+        {cameraError && (
+          <div className="alert alert-warn" role="status">
+            {cameraError}
+          </div>
+        )}
+        {scanFeedback && (
+          <div className="alert alert-error" role="alert">
+            {scanFeedback}
+          </div>
+        )}
 
         <button
           type="button"
           className="btn-sm"
           aria-expanded={manualOpen || Boolean(cameraError)}
+          aria-controls={manualFormId}
           onClick={() => setManualOpen((v) => !v)}
         >
           Paste code manually
         </button>
         {(manualOpen || Boolean(cameraError)) && (
-          <form onSubmit={handleManualSubmit} className="stack">
+          <form id={manualFormId} onSubmit={handleManualSubmit} className="stack">
             <textarea
               rows={3}
               placeholder="Paste E1:... or W1:... code"

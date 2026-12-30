@@ -30,6 +30,7 @@ import {
   type EstimateEntry,
   type HostSnapshot,
   type RoomState,
+  type SubmitBetsRpc,
 } from '../src/engine/types';
 import {
   compressSdp,
@@ -73,7 +74,7 @@ const joinRpcArb: fc.Arbitrary<ClientRpc> = fc.record({
   ),
 });
 
-const submitBetsRpcArb: fc.Arbitrary<ClientRpc> = fc.record({
+const submitBetsRpcArb: fc.Arbitrary<SubmitBetsRpc> = fc.record({
   v: fc.constant(1 as const),
   roomId: fc.stringMatching(/^[A-Z0-9]{6}$/),
   deviceId: safeIdArb,
@@ -140,8 +141,78 @@ describe('property-based: qrCodec & sdpCodec', () => {
         const e2 = encodeRpcQr(rpc, s2);
         expect(e1).not.toBe(e2);
         expect(e1).not.toContain(rpc.roomId);
+        for (const entry of rpc.entries) {
+          if (entry.choice.length >= 4) {
+            expect(e1).not.toContain(entry.choice);
+          }
+        }
       }),
       { numRuns: 100 },
+    );
+  });
+
+  it('round-trips arbitrary HostSnapshots including numberLine, reveal overrides, and >30 custom tokens', () => {
+    fc.assert(
+      fc.property(
+        fc.record({
+          roomId: fc.stringMatching(/^[A-Z0-9]{6}$/),
+          rev: fc.integer({ min: 1, max: 9999 }),
+          round: fc.integer({ min: 1, max: 10 }),
+          customBigSet: fc.boolean(),
+          overridden: fc.boolean(),
+        }),
+        ({ roomId, rev, round, customBigSet, overridden }) => {
+          const tokenValues = customBigSet
+            ? Array.from({ length: 32 }, (_, i) => i + 1)
+            : [...DEFAULT_TOKEN_VALUES];
+          const players = [
+            {
+              id: 'p_0',
+              name: 'Alice',
+              color: PLAYER_COLORS[0],
+              deviceId: 'd_0',
+              usedTokens: customBigSet ? [1, 31, 32] : [1, 10],
+              score: 10,
+            },
+            {
+              id: 'p_1',
+              name: 'Bob',
+              color: PLAYER_COLORS[1],
+              deviceId: 'd_1',
+              usedTokens: [2],
+              score: 0,
+            },
+          ];
+          const nl = buildNumberLine([
+            { playerId: 'p_0', value: 1_000_000, display: '1M' },
+            { playerId: 'p_1', value: 1_000_001, display: '1M' },
+          ]);
+          const snap: HostSnapshot = {
+            v: 1,
+            roomId,
+            rev,
+            round,
+            phase: 'reveal',
+            mode: 'number_line',
+            config: { totalRounds: 10, tokenValues },
+            readerPlayerId: 'p_0',
+            players,
+            lockedPlayerIds: [],
+            numberLine: nl,
+            reveal: {
+              correctAnswer: '1000000',
+              correctNumber: 1_000_000,
+              outcomes: {
+                p_0: { choice: 'S1', token: 10, correct: true, overridden },
+                p_1: { choice: 'S2', token: 2, correct: false, overridden: false },
+              },
+            },
+          };
+          const decoded = decodeRpcQr(encodeRpcQr(snap));
+          expect(decoded).toEqual(snap);
+        },
+      ),
+      { numRuns: 60 },
     );
   });
 
@@ -212,25 +283,45 @@ describe('property-based: qrCodec & sdpCodec', () => {
     );
   });
 
-  it('blocks CRLF injection inside W1: SDP fields', () => {
+  it('blocks CRLF injection across all W1: SDP fields and clamps Firefox max-message-size', () => {
+    const validFp = 'AA:'.repeat(31) + 'AA';
+    const encodeRaw = (obj: Record<string, unknown>) =>
+      `W1:${btoa(JSON.stringify(obj)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')}`;
+
     fc.assert(
       fc.property(
-        fc.constantFrom('abc\r\na=evil:1', 'abc\na=setup:passive', 'bad ufrag', ''),
-        (evil) => {
-          const fakePayload = `W1:${btoa(
-            JSON.stringify({
-              t: 'o',
-              u: evil,
-              p: 'abcdefghijklmnopqrstuvwx',
-              f: 'AA:'.repeat(31) + 'AA',
-              s: 'actpass',
-              c: ['1 1 udp 2122260223 192.168.1.5 54321 typ host'],
-            }),
-          ).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')}`;
-          expect(() => decompressSdp(fakePayload)).toThrow();
+        fc.constantFrom('u', 'p', 'f', 's', 'm'),
+        fc.constantFrom('abc\r\na=evil:1', 'abc\na=setup:passive', 'bad val', ''),
+        (field, evil) => {
+          const base: Record<string, unknown> = {
+            t: 'o',
+            u: 'AbCd',
+            p: 'abcdefghijklmnopqrstuvwx',
+            f: validFp,
+            s: 'actpass',
+            m: '0',
+            c: ['1 1 udp 2122260223 192.168.1.5 54321 typ host'],
+          };
+          base[field] = evil;
+          expect(() => decompressSdp(encodeRaw(base))).toThrow();
         },
       ),
     );
+
+    const firefoxOffer = [
+      'v=0',
+      'a=ice-ufrag:AbCd',
+      'a=ice-pwd:1234567890abcdefghijklmn',
+      `a=fingerprint:sha-256 ${validFp}`,
+      'a=setup:actpass',
+      'a=mid:0',
+      'a=sctp-port:5000',
+      'a=max-message-size:1073741823',
+      'a=candidate:1 1 udp 2122260223 192.168.1.5 54321 typ host',
+    ].join('\r\n');
+    const compressed = compressSdp({ type: 'offer', sdp: firefoxOffer });
+    const restored = decompressSdp(compressed);
+    expect(restored.sdp).toContain('a=max-message-size:16777216');
   });
 
   it('compressSdp rejects offers with only TCP or loopback candidates', () => {
@@ -269,10 +360,11 @@ describe('property-based: parseSmartNumber', () => {
   it('round-trips finite formatted integers and decimals accurately', () => {
     fc.assert(
       fc.property(
-        fc.integer({ min: -1_000_000_000, max: 1_000_000_000 }),
+        fc.double({ min: -1e7, max: 1e7, noNaN: true, noDefaultInfinity: true }),
         (n) => {
-          const parsed = parseSmartNumber(String(n));
-          expect(parsed?.value).toBe(n);
+          const formatted = n.toFixed(3);
+          const parsed = parseSmartNumber(formatted);
+          expect(parsed?.value).toBeCloseTo(Number(formatted), 6);
           expect(typeof formatNumberCompact(n)).toBe('string');
         },
       ),
@@ -369,8 +461,12 @@ function assertInvariants(state: RoomState, prevRev: number): void {
   expect(snapJson).not.toContain('deviceSecrets');
   if (state.phase === 'bet') {
     expect(snap.reveal).toBeNull();
-    for (const choice of ['"TRUE"', '"FALSE"', '"MORE"', '"LESS"']) {
-      expect(snapJson).not.toContain(choice);
+    expect('bets' in (snap as unknown as Record<string, unknown>)).toBe(false);
+    expect(snapJson).not.toContain('"token"');
+    if (state.activeRound.mode !== 'number_line') {
+      for (const choice of ['"TRUE"', '"FALSE"', '"MORE"', '"LESS"', '"A"', '"B"', '"C"', '"D"']) {
+        expect(snapJson).not.toContain(choice);
+      }
     }
   }
   if (state.phase === 'estimate') {

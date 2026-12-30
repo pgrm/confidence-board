@@ -426,4 +426,151 @@ describe('PlayerController deep module', () => {
     expect(peers[0]!.closed).toBe(true);
     player.dispose();
   });
+
+  it('supports partial Host takeover reconnect, reader rotation stability, and webrtc->qr->webrtc offline flag', async () => {
+    const storage = createMemoryStorage();
+    const { factory, peers } = createFakePeerFactory();
+    const host = new HostController(createInitialRoom('Alice'), { storage, peers: factory });
+    const roomId = host.getViewSnapshot().state.roomId;
+
+    // Pair shared phone [Bob, Carol]
+    await host.startWebRtcPairing();
+    await host.acceptPairingAnswer('W1:ANS1');
+    peers[0]!.simulateOpen();
+    peers[0]!.simulateMessage({
+      v: 1,
+      roomId,
+      deviceId: 'd_shared',
+      seq: 1,
+      authToken: 'secret_shared_123',
+      type: 'JOIN_DEVICE',
+      transport: 'webrtc',
+      label: 'Bob + Carol',
+      players: [
+        { id: 'p_bob', name: 'Bob', color: '#f59e0b' },
+        { id: 'p_carol', name: 'Carol', color: '#10b981' },
+      ],
+    });
+
+    // Duplicate JOIN_DEVICE replay while open peer exists MUST NOT kick Bob+Carol
+    await host.startWebRtcPairing();
+    await host.acceptPairingAnswer('W1:ANS_DUP');
+    peers[1]!.simulateMessage({
+      v: 1,
+      roomId,
+      deviceId: 'd_shared',
+      seq: 1,
+      authToken: 'secret_shared_123',
+      type: 'JOIN_DEVICE',
+      transport: 'webrtc',
+      label: 'Bob + Carol',
+      players: [
+        { id: 'p_bob', name: 'Bob', color: '#f59e0b' },
+        { id: 'p_carol', name: 'Carol', color: '#10b981' },
+      ],
+    });
+    expect(peers[0]!.closed).toBe(false);
+    expect(peers[1]!.closed).toBe(true);
+
+    host.startGame();
+    // Host takes over ONLY Bob (Carol stays on d_shared)
+    host.takeOverPlayer('p_bob');
+
+    // Toggle d_shared webrtc -> qr -> webrtc: connected MUST become false (not stale true!)
+    host.setDeviceTransport('d_shared', 'qr');
+    expect(peers[0]!.closed).toBe(true);
+    host.setDeviceTransport('d_shared', 'webrtc');
+    expect(host.getViewSnapshot().state.devices['d_shared']?.connected).toBe(false);
+
+    // Reconnect d_shared sending only Carol -> accepted!
+    await host.startWebRtcPairing();
+    await host.acceptPairingAnswer('W1:ANS2');
+    peers[2]!.simulateOpen();
+    peers[2]!.simulateMessage({
+      v: 1,
+      roomId,
+      deviceId: 'd_shared',
+      seq: 2,
+      authToken: 'secret_shared_123',
+      type: 'JOIN_DEVICE',
+      transport: 'webrtc',
+      label: 'Carol',
+      players: [{ id: 'p_carol', name: 'Carol', color: '#10b981' }],
+    });
+    expect(host.getViewSnapshot().state.devices['d_shared']?.connected).toBe(true);
+    // Reconnect with [Bob, Carol] (Bob now Host-owned) is ALSO accepted cleanly!
+    host.setDeviceTransport('d_shared', 'qr');
+    const partialRes = applyClientRpc(host.getViewSnapshot().state, {
+      v: 1,
+      roomId,
+      deviceId: 'd_shared',
+      seq: 3,
+      authToken: 'secret_shared_123',
+      type: 'JOIN_DEVICE',
+      transport: 'qr',
+      label: 'Bob + Carol',
+      players: [
+        { id: 'p_bob', name: 'Bob', color: '#f59e0b' },
+        { id: 'p_carol', name: 'Carol', color: '#10b981' },
+      ],
+    });
+    expect(partialRes.accepted).toBe(true);
+
+    // Reader rotation stability: adding Dave mid-round keeps current reader and advances cleanly
+    const currentReader = host.getViewSnapshot().readerPlayer?.id;
+    host.addLocalPlayer('Dave');
+    expect(host.getViewSnapshot().readerPlayer?.id).toBe(currentReader);
+    host.selectMode('true_false');
+    host.revealWithAnswer({ answer: 'TRUE', allowEmpty: true });
+    host.commitRound();
+    expect(host.getViewSnapshot().readerPlayer?.id).not.toBe(currentReader);
+    host.dispose();
+  });
+
+  it('clears pendingBetTokens on finished snapshot and preserves lastJoinQr on lobby sync', () => {
+    const storage = createMemoryStorage();
+    const { factory } = createFakePeerFactory();
+    const player = new PlayerController(createDefaultPlayerSession(), { storage, peers: factory });
+    const seatId = player.getViewSnapshot().session.seats[0]!.id;
+
+    let host = createInitialRoom('Alice', undefined, { totalRounds: 1, tokenValues: [5] });
+    player.setRoomId(host.roomId);
+    const joinQr = player.joinViaQr()!;
+    // Scanning a Lobby QR BEFORE Host registers the player MUST keep lastJoinQr!
+    player.ingestHostSyncQr(encodeRpcQr(buildHostSnapshot(host)));
+    expect(player.getViewSnapshot().lastBatchQr?.value).toBe(joinQr.value);
+
+    // Now test case-insensitive roomId rev check & clearing pendingBetTokens on 'finished'
+    host = applyClientRpc(host, {
+      v: 1,
+      roomId: host.roomId,
+      deviceId: player.getViewSnapshot().session.deviceId,
+      seq: 1,
+      authToken: player.getViewSnapshot().session.authToken,
+      type: 'JOIN_DEVICE',
+      transport: 'qr',
+      label: 'Bob',
+      players: [{ id: seatId, name: 'Bob', color: '#f59e0b' }],
+    }).state;
+    host = startGame(host);
+    host = selectRoundMode(host, 'true_false');
+    player.ingestHostSyncQr(encodeRpcQr(buildHostSnapshot(host)));
+    expect(player.getViewSnapshot().lastBatchQr).toBeNull();
+
+    player.recordBet({ playerId: seatId, choice: 'TRUE', token: 5 });
+    expect(player.getViewSnapshot().ownedSeats[0]!.pendingToken).toBe(5);
+
+    const finishedSnap = {
+      ...buildHostSnapshot(revealRound(host, 'TRUE')),
+      phase: 'finished' as const,
+      rev: host.rev + 5,
+    };
+    player.ingestHostSyncQr(encodeRpcQr(finishedSnap));
+    expect(player.getViewSnapshot().ownedSeats[0]!.pendingToken).toBeUndefined();
+
+    // Lowercase roomId with stale rev MUST be rejected
+    const staleLower = { ...finishedSnap, roomId: host.roomId.toLowerCase(), rev: 1 };
+    expect(player.ingestHostSyncQr(encodeRpcQr(staleLower))).toMatch(/older/i);
+    player.dispose();
+  });
 });

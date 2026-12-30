@@ -23,6 +23,7 @@ describe('room reducer & RPC engine', () => {
       roomId: state.roomId,
       deviceId: 'd_shared1',
       seq: 1,
+      authToken: 'tok_shared1_123',
       type: 'JOIN_DEVICE',
       transport: 'qr',
       label: 'Bob & Carol Phone',
@@ -47,6 +48,7 @@ describe('room reducer & RPC engine', () => {
       roomId: state.roomId,
       deviceId: 'd_shared1',
       seq: 2,
+      authToken: 'tok_shared1_123',
       type: 'JOIN_DEVICE',
       transport: 'qr',
       label: 'Bob & Carol Phone',
@@ -70,6 +72,7 @@ describe('room reducer & RPC engine', () => {
       roomId: state.roomId,
       deviceId: 'd_pair',
       seq: 1,
+      authToken: 'tok_pair_123456',
       type: 'JOIN_DEVICE',
       transport: 'webrtc',
       label: 'Shared Phone',
@@ -88,6 +91,7 @@ describe('room reducer & RPC engine', () => {
       deviceId: 'd_pair',
       round: 1,
       seq: 1,
+      authToken: 'tok_pair_123456',
       type: 'SUBMIT_BETS' as const,
       entries: [
         { playerId: 'p_b', choice: 'TRUE', token: 9 },
@@ -120,6 +124,7 @@ describe('room reducer & RPC engine', () => {
       roomId: state.roomId,
       deviceId: 'd_1',
       seq: 1,
+      authToken: 'tok_d1_12345678',
       type: 'JOIN_DEVICE',
       transport: 'qr',
       label: 'Phone 1',
@@ -130,6 +135,7 @@ describe('room reducer & RPC engine', () => {
       roomId: state.roomId,
       deviceId: 'd_2',
       seq: 1,
+      authToken: 'tok_d2_12345678',
       type: 'JOIN_DEVICE',
       transport: 'qr',
       label: 'Phone 2',
@@ -146,6 +152,7 @@ describe('room reducer & RPC engine', () => {
       deviceId: 'd_1',
       round: 1,
       seq: 1,
+      authToken: 'tok_d1_12345678',
       type: 'SUBMIT_BETS',
       entries: [{ playerId: 'p_c', choice: 'TRUE', token: 10 }],
     });
@@ -158,6 +165,7 @@ describe('room reducer & RPC engine', () => {
       deviceId: 'd_1',
       round: 1,
       seq: 2,
+      authToken: 'tok_d1_12345678',
       type: 'SUBMIT_BETS',
       entries: [
         { playerId: 'p_b', choice: 'TRUE', token: 9 },
@@ -173,6 +181,7 @@ describe('room reducer & RPC engine', () => {
       deviceId: 'd_1',
       round: 1,
       seq: 2,
+      authToken: 'tok_d1_12345678',
       type: 'SUBMIT_BETS',
       entries: [{ playerId: 'p_b', choice: 'Z', token: 9 }],
     });
@@ -185,6 +194,7 @@ describe('room reducer & RPC engine', () => {
       deviceId: 'd_1',
       round: 1,
       seq: 1,
+      authToken: 'tok_d1_12345678',
       type: 'SUBMIT_BETS',
       entries: [{ playerId: 'p_b', choice: 'TRUE', token: 10 }],
     }).state;
@@ -199,6 +209,7 @@ describe('room reducer & RPC engine', () => {
       deviceId: 'd_1',
       round: 2,
       seq: 1,
+      authToken: 'tok_d1_12345678',
       type: 'SUBMIT_BETS',
       entries: [{ playerId: 'p_b', choice: 'MORE', token: 10 }],
     });
@@ -213,6 +224,7 @@ describe('room reducer & RPC engine', () => {
       roomId: state.roomId,
       deviceId: 'd_bob',
       seq: 1,
+      authToken: 'tok_bob_1234567',
       type: 'JOIN_DEVICE',
       transport: 'webrtc',
       label: 'Bob Phone',
@@ -231,6 +243,7 @@ describe('room reducer & RPC engine', () => {
       deviceId: 'd_bob',
       round: 1,
       seq: 1,
+      authToken: 'tok_bob_1234567',
       type: 'SUBMIT_BETS',
       entries: [{ playerId: 'p_b', choice: 'B', token: 7 }],
     }).state;

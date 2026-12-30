@@ -22,6 +22,7 @@ import {
 import { parseSmartNumber } from '../engine/numberParser';
 import {
   PLAYER_COLORS,
+  hasOwn,
   type BetEntry,
   type ClientRpc,
   type EstimateEntry,
@@ -110,9 +111,9 @@ export class HostController {
     const readerPlayer = readerId ? s.players.find((p) => p.id === readerId) ?? null : null;
     const lockedCount =
       s.phase === 'estimate'
-        ? s.players.filter((p) => Object.prototype.hasOwnProperty.call(s.activeRound.estimates, p.id)).length
+        ? s.players.filter((p) => hasOwn(s.activeRound.estimates, p.id)).length
         : s.phase === 'bet'
-          ? s.players.filter((p) => Object.prototype.hasOwnProperty.call(s.activeRound.bets, p.id)).length
+          ? s.players.filter((p) => hasOwn(s.activeRound.bets, p.id)).length
           : 0;
     const allPlayersLocked = s.players.length > 0 && lockedCount === s.players.length;
     const sortedStandings = [...s.players].sort((a, b) => b.score - a.score);
@@ -215,7 +216,15 @@ export class HostController {
         existing.close();
       }
     }
-    const next = setDeviceTransport(this.state, deviceId, transport, undefined, this.deps.clock.now());
+    const connectedOverride =
+      transport === 'webrtc' ? (this.activePeers.get(deviceId)?.isOpen ?? false) : undefined;
+    const next = setDeviceTransport(
+      this.state,
+      deviceId,
+      transport,
+      connectedOverride,
+      this.deps.clock.now(),
+    );
     if (next === this.state) return;
     this.setState(next);
     this.flash(
@@ -227,12 +236,16 @@ export class HostController {
   }
 
   updateTokensFromText(csv: string): boolean {
+    if (this.state.phase !== 'lobby') {
+      this.flash('error', 'Token settings can only be changed in the lobby.');
+      return false;
+    }
     const parsed = Array.from(
       new Set(
         csv
           .split(',')
           .map((s) => Number(s.trim()))
-          .filter((n) => Number.isFinite(n) && n > 0),
+          .filter((n) => Number.isFinite(n) && n > 0 && n <= 1e12),
       ),
     ).sort((a, b) => a - b);
 
@@ -244,6 +257,7 @@ export class HostController {
       tokenValues: parsed,
       totalRounds: parsed.length,
     });
+    if (next === this.state) return false;
     this.setState(next);
     this.flash('success', `Updated token set (${next.config.tokenValues.length} unique tokens).`);
     return true;
@@ -352,18 +366,22 @@ export class HostController {
     }
 
     // Bind and promote pending WebRTC peer ONLY after JOIN_DEVICE succeeds
+    let promoted = false;
     if (pendingSlot && rpc.type === 'JOIN_DEVICE') {
+      const previous = this.activePeers.get(rpc.deviceId);
+      if (res.duplicate && previous && previous.isOpen && previous !== pendingSlot.peer) {
+        return 'Rejected duplicate join while an active connection exists for this device.';
+      }
       pendingSlot.boundDeviceId = rpc.deviceId;
       this.pendingSlots.delete(pendingSlot.slotId);
       if (this.activePairingSlotId === pendingSlot.slotId) {
         this.activePairingSlotId = null;
       }
-      // Close any stale peer previously registered for this deviceId
-      const previous = this.activePeers.get(rpc.deviceId);
       if (previous && previous !== pendingSlot.peer) {
         previous.close();
       }
       this.activePeers.set(rpc.deviceId, pendingSlot.peer);
+      promoted = true;
     }
 
     const prevRev = this.state.rev;
@@ -372,6 +390,9 @@ export class HostController {
     if (this.state.rev > prevRev) {
       this.lastBroadcastRev = this.state.rev;
       this.broadcastSnapshot();
+    } else if (promoted && pendingSlot?.peer.isOpen) {
+      // Ensure a reconnecting peer receives the latest snapshot even when rev didn't bump
+      pendingSlot.peer.send(buildHostSnapshot(this.state));
     }
 
     if (res.duplicate) {
@@ -381,7 +402,8 @@ export class HostController {
       );
     } else if (rpc.type === 'JOIN_DEVICE') {
       const names = rpc.players.map((p) => p.name).join(', ');
-      this.flash('success', `${names} joined via ${rpc.transport === 'webrtc' ? 'Local Wi-Fi' : 'QR-RPC'}!`);
+      const verb = this.state.phase === 'lobby' ? 'joined' : 'reconnected';
+      this.flash('success', `${names} ${verb} via ${rpc.transport === 'webrtc' ? 'Local Wi-Fi' : 'QR-RPC'}!`);
     } else if (rpc.type === 'SUBMIT_ESTIMATES') {
       this.flash('success', `Received ${rpc.entries.length} estimate${rpc.entries.length === 1 ? '' : 's'}!`);
     } else if (rpc.type === 'SUBMIT_BETS') {
@@ -431,66 +453,78 @@ export class HostController {
       step: 'show_offer',
     };
 
-    const peer = this.deps.peers.create({
-      onStatus: (status) => {
-        if (this.disposed) return;
+    let peer: PeerLike;
+    try {
+      peer = this.deps.peers.create({
+        onStatus: (status) => {
+          if (this.disposed) return;
 
-        if (status === 'open') {
-          if (slot.boundDeviceId) {
-            // Only update connection flag if THIS peer is still the active one for that device
-            if (this.activePeers.get(slot.boundDeviceId) === peer) {
-              const next = setDeviceConnected(this.state, slot.boundDeviceId, true, this.deps.clock.now());
-              this.setState(next);
-              peer.send(buildHostSnapshot(this.state));
+          if (status === 'open') {
+            if (slot.boundDeviceId) {
+              if (this.activePeers.get(slot.boundDeviceId) === peer) {
+                const next = setDeviceConnected(this.state, slot.boundDeviceId, true, this.deps.clock.now());
+                this.setState(next);
+                peer.send(buildHostSnapshot(this.state));
+              }
+            }
+            return;
+          }
+
+          if (status === 'disconnected' || status === 'failed' || status === 'closed') {
+            if (slot.boundDeviceId) {
+              if (this.activePeers.get(slot.boundDeviceId) === peer) {
+                const next = setDeviceConnected(this.state, slot.boundDeviceId, false, this.deps.clock.now());
+                this.setState(next);
+              }
+            } else if (status === 'failed' || status === 'closed') {
+              this.cleanupPendingSlot(slotId);
+              this.flash(
+                'error',
+                'Local Wi-Fi pairing failed (Wi-Fi isolation or firewall). Use phone hotspot or QR-RPC backup.',
+              );
             }
           }
-          // Wait for authenticated JOIN_DEVICE before sending room state to an unbound peer
-          return;
-        }
-
-        if (status === 'disconnected' || status === 'failed' || status === 'closed') {
-          if (slot.boundDeviceId) {
-            if (this.activePeers.get(slot.boundDeviceId) === peer) {
-              const next = setDeviceConnected(this.state, slot.boundDeviceId, false, this.deps.clock.now());
-              this.setState(next);
+        },
+        onMessage: (msg) => {
+          if (this.disposed) return;
+          try {
+            if (!isClientRpc(msg)) return;
+            const activeBound = slot.boundDeviceId;
+            if (activeBound) {
+              if (msg.type === 'JOIN_DEVICE' || msg.deviceId !== activeBound) {
+                this.flash('warn', 'Ignored unexpected message from paired WebRTC peer.');
+                return;
+              }
+              this.applyIncomingRpc(msg);
+            } else {
+              const err = this.applyIncomingRpc(msg, slot);
+              // Close rejected unbound peer immediately so Player sees disconnect instead of false "Connected"
+              if (err && slot.boundDeviceId === null) {
+                this.cleanupPendingSlot(slotId);
+              }
             }
-          } else if (status === 'failed' || status === 'closed') {
+          } catch {
+            this.flash('warn', 'Ignored malformed message over WebRTC.');
+          }
+        },
+        onWarning: () => {
+          if (this.disposed) return;
+          this.flash('warn', 'Ignored malformed or oversized frame over WebRTC.');
+        },
+        onError: () => {
+          if (this.disposed) return;
+          if (!slot.boundDeviceId) {
             this.cleanupPendingSlot(slotId);
-            this.flash(
-              'error',
-              'Local Wi-Fi pairing failed (Wi-Fi isolation or firewall). Use phone hotspot or QR-RPC backup.',
-            );
-          }
-        }
-      },
-      onMessage: (msg) => {
-        if (this.disposed) return;
-        try {
-          if (!isClientRpc(msg)) return;
-          const activeBound = slot.boundDeviceId;
-          if (activeBound) {
-            if (msg.type === 'JOIN_DEVICE' || msg.deviceId !== activeBound) {
-              this.flash('warn', 'Ignored unexpected message from paired WebRTC peer.');
-              return;
-            }
-            this.applyIncomingRpc(msg);
+            this.flash('error', 'WebRTC pairing error. Use QR-RPC backup anytime.');
           } else {
-            this.applyIncomingRpc(msg, slot);
+            this.flash('warn', 'WebRTC connection hiccup. That player can send a QR backup anytime.');
           }
-        } catch {
-          this.flash('warn', 'Ignored malformed message over WebRTC.');
-        }
-      },
-      onError: () => {
-        if (this.disposed) return;
-        if (!slot.boundDeviceId) {
-          this.cleanupPendingSlot(slotId);
-          this.flash('error', 'WebRTC pairing error. Use QR-RPC backup anytime.');
-        } else {
-          this.flash('warn', 'WebRTC connection hiccup. That player can send a QR backup anytime.');
-        }
-      },
-    });
+        },
+      });
+    } catch (err) {
+      this.flash('error', err instanceof Error ? err.message : 'Failed to initialize WebRTC peer.');
+      return;
+    }
 
     slot.peer = peer;
     this.pendingSlots.set(slotId, slot);
@@ -534,6 +568,9 @@ export class HostController {
 
     try {
       await slot.peer.acceptAnswerToken(raw.trim());
+      if (this.disposed || !this.pendingSlots.has(slot.slotId)) {
+        return null;
+      }
       if (this.activePairingSlotId === slot.slotId) {
         this.activePairingSlotId = null;
       }
@@ -565,18 +602,28 @@ export class HostController {
     }
   }
 
+  /** React StrictMode-safe activation (re-arms after simulated unmount). */
+  activate(): void {
+    this.disposed = false;
+  }
+
+  /** React unmount cleanup: closes live sockets while keeping subscribers intact for StrictMode remount. */
+  deactivate(): void {
+    this.disposed = true;
+    for (const slot of this.pendingSlots.values()) slot.peer.close();
+    this.pendingSlots.clear();
+    this.activePairingSlotId = null;
+    for (const peer of this.activePeers.values()) peer.close();
+    this.activePeers.clear();
+  }
+
   resetAndClear(): void {
     this.dispose();
     clearHostState(this.deps.storage);
   }
 
   dispose(): void {
-    if (this.disposed) return;
-    this.disposed = true;
-    for (const slot of this.pendingSlots.values()) slot.peer.close();
-    this.pendingSlots.clear();
-    for (const peer of this.activePeers.values()) peer.close();
-    this.activePeers.clear();
+    this.deactivate();
     this.listeners.clear();
   }
 }

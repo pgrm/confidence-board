@@ -6,10 +6,12 @@ import {
   MAX_NAME_LENGTH,
   MAX_PLAYERS_PER_ROOM,
   MAX_SEATS_PER_DEVICE,
+  MAX_TOKEN_VALUE,
   MODE_CHOICES,
   PLAYER_COLORS,
-  SAFE_ID_PATTERN,
   hasOwn,
+  isSafeId,
+  isValidAuthToken,
   type ActiveRoundState,
   type BetEntry,
   type ClientRpc,
@@ -67,10 +69,6 @@ function bumpRev(state: RoomState): RoomState {
   return { ...state, rev: state.rev + 1 };
 }
 
-function isSafeId(id: unknown): id is string {
-  return typeof id === 'string' && SAFE_ID_PATTERN.test(id) && id !== '__proto__' && id !== 'constructor' && id !== 'prototype';
-}
-
 function sanitizeColor(color: unknown, fallback: string): string {
   return typeof color === 'string' && HEX_COLOR_PATTERN.test(color) ? color : fallback;
 }
@@ -116,9 +114,11 @@ export function createInitialRoom(
   const hostPlayerId = idGen('p', 6);
 
   const tokenValues = config?.tokenValues?.length
-    ? Array.from(new Set(config.tokenValues.filter((n) => Number.isFinite(n) && n > 0))).sort(
-        (a, b) => a - b,
-      )
+    ? Array.from(
+        new Set(
+          config.tokenValues.filter((n) => Number.isFinite(n) && n > 0 && n <= MAX_TOKEN_VALUE),
+        ),
+      ).sort((a, b) => a - b)
     : [...DEFAULT_TOKEN_VALUES];
   const effectiveTokens = tokenValues.length > 0 ? tokenValues : [...DEFAULT_TOKEN_VALUES];
   const totalRounds =
@@ -183,9 +183,11 @@ export function getAvailableTokens(player: Player, config: RoomConfig): number[]
 export function updateRoomConfig(state: RoomState, patch: Partial<RoomConfig>): RoomState {
   if (state.phase !== 'lobby') return state;
   const tokenValues = patch.tokenValues
-    ? Array.from(new Set(patch.tokenValues.filter((n) => Number.isFinite(n) && n > 0))).sort(
-        (a, b) => a - b,
-      )
+    ? Array.from(
+        new Set(
+          patch.tokenValues.filter((n) => Number.isFinite(n) && n > 0 && n <= MAX_TOKEN_VALUE),
+        ),
+      ).sort((a, b) => a - b)
     : state.config.tokenValues;
   if (tokenValues.length === 0) return state;
 
@@ -273,7 +275,7 @@ export function setDeviceTransport(
       [deviceId]: {
         ...device,
         transport,
-        connected: connected ?? (transport === 'qr' ? true : device.connected),
+        connected: connected ?? (transport === 'qr' ? true : false),
         lastSeenAt: now,
       },
     },
@@ -526,11 +528,15 @@ export function commitRoundAndAdvance(state: RoomState): RoomState {
   };
 
   const isFinal = state.round >= state.config.totalRounds;
-  const nextCursor = state.readerCursor + 1;
+  const curReaderIdx = state.activeRound.readerPlayerId
+    ? nextPlayers.findIndex((p) => p.id === state.activeRound.readerPlayerId)
+    : -1;
+  const nextCursor =
+    curReaderIdx >= 0
+      ? (curReaderIdx + 1) % nextPlayers.length
+      : (state.readerCursor + 1) % Math.max(1, nextPlayers.length);
   const nextReaderId =
-    !isFinal && nextPlayers.length > 0
-      ? nextPlayers[nextCursor % nextPlayers.length]?.id ?? null
-      : null;
+    !isFinal && nextPlayers.length > 0 ? nextPlayers[nextCursor]?.id ?? null : null;
 
   return bumpRev({
     ...state,
@@ -581,7 +587,14 @@ export function applyClientRpc(
     return {
       state,
       accepted: false,
-      error: 'Device authentication token mismatch.',
+      error: 'Device authentication token mismatch. Ask the Host to Take Over your seat.',
+    };
+  }
+  if (rpc.type === 'JOIN_DEVICE' && expectedSecret === undefined && !isValidAuthToken(rpc.authToken)) {
+    return {
+      state,
+      accepted: false,
+      error: 'Missing or invalid device authentication token.',
     };
   }
 
@@ -618,6 +631,9 @@ export function applyClientRpc(
     // Validate player IDs & duplicates
     const seenIncomingIds = new Set<string>();
     for (const input of rpc.players) {
+      if (!input || typeof input !== 'object') {
+        return { state, accepted: false, error: 'Invalid player entry in join request.' };
+      }
       if (input.id !== undefined) {
         if (!isSafeId(input.id)) {
           return { state, accepted: false, error: 'Invalid player seat ID.' };
@@ -631,16 +647,20 @@ export function applyClientRpc(
 
     const seatsLocked = existingDevice?.lockedSeats || state.phase !== 'lobby';
     if (seatsLocked) {
-      // Allow idempotent reconnect only if incoming seats match currently owned (non-empty) seats
-      // or are a strict subset of originally assigned seats (handles partial Host takeover).
-      const incomingIds = rpc.players.map((p) => p.id).filter((id): id is string => Boolean(id)).sort();
-      const ownedIds = existingOwned.map((p) => p.id).sort();
-      const sameOwned =
-        existingDevice !== undefined &&
-        ownedIds.length > 0 &&
-        incomingIds.length === ownedIds.length &&
-        incomingIds.every((id, i) => id === ownedIds[i]);
-      if (!sameOwned) {
+      // Allow reconnect if device still owns >=1 seat, includes all currently owned seats,
+      // and any extra incoming IDs are seats the Host took over (not another remote phone's seats).
+      const incomingIds = rpc.players
+        .map((p) => p.id)
+        .filter((id): id is string => Boolean(id));
+      const incomingSet = new Set(incomingIds);
+      const ownedIds = existingOwned.map((p) => p.id);
+      const ownsAllCurrent = ownedIds.length > 0 && ownedIds.every((id) => incomingSet.has(id));
+      const extrasAreHostOwned = incomingIds.every((id) => {
+        if (ownedIds.includes(id)) return true;
+        const p = state.players.find((pl) => pl.id === id);
+        return Boolean(p && p.deviceId === state.hostDeviceId);
+      });
+      if (!existingDevice || !ownsAllCurrent || !extrasAreHostOwned) {
         return {
           state,
           accepted: false,
@@ -713,8 +733,11 @@ export function applyClientRpc(
       };
     });
 
+    if (rpc.transport !== 'webrtc' && rpc.transport !== 'qr') {
+      return { state, accepted: false, error: 'Invalid remote transport.' };
+    }
     const nextSecrets = { ...state.deviceSecrets };
-    if (expectedSecret === undefined && typeof rpc.authToken === 'string' && rpc.authToken.length >= 8) {
+    if (expectedSecret === undefined && isValidAuthToken(rpc.authToken)) {
       nextSecrets[rpc.deviceId] = rpc.authToken;
     }
 
@@ -753,7 +776,7 @@ export function applyClientRpc(
     const nextEstimates = { ...state.activeRound.estimates };
     const seenIds = new Set<string>();
     for (const entry of rpc.entries) {
-      if (!isSafeId(entry.playerId)) {
+      if (!entry || typeof entry !== 'object' || !isSafeId(entry.playerId)) {
         return { state, accepted: false, error: 'Invalid player seat ID.' };
       }
       if (seenIds.has(entry.playerId)) {
@@ -811,7 +834,7 @@ export function applyClientRpc(
     const seenIds = new Set<string>();
 
     for (const entry of rpc.entries) {
-      if (!isSafeId(entry.playerId)) {
+      if (!entry || typeof entry !== 'object' || !isSafeId(entry.playerId)) {
         return { state, accepted: false, error: 'Invalid player seat ID.' };
       }
       if (seenIds.has(entry.playerId)) {

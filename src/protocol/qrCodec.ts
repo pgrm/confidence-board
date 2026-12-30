@@ -6,19 +6,23 @@ import {
   MAX_NAME_LENGTH,
   MAX_PLAYERS_PER_ROOM,
   MAX_SEATS_PER_DEVICE,
-  SAFE_ID_PATTERN,
+  MAX_TOKEN_VALUE,
+  VALID_PHASES,
+  VALID_ROUND_MODES,
+  hasOwn,
+  isSafeId,
   type ClientRpc,
   type HostSnapshot,
   type Phase,
   type RemoteTransportKind,
   type RoundMode,
 } from '../engine/types';
+import { base64UrlToBytes, bytesToBase64Url, decodeUtf8Fatal, encodeUtf8 } from './base64url';
 
 export { SDP_QR_PREFIX, compressSdp, decompressSdp } from './sdpCodec';
 
 export const RPC_QR_PREFIX = 'E1:';
 const MAX_RPC_QR_LENGTH = 16384;
-const BASE64URL_RE = /^[A-Za-z0-9_-]+$/;
 
 // ---------------------------------------------------------------------------
 // Deterministic xorshift32 PRNG & Base64url helpers (casual anti-peek obfuscation)
@@ -66,35 +70,6 @@ function xorWithSalt(data: Uint8Array, salt: Uint8Array): Uint8Array {
   return out;
 }
 
-function bytesToBase64Url(bytes: Uint8Array): string {
-  let binary = '';
-  for (let i = 0; i < bytes.length; i++) {
-    binary += String.fromCharCode(bytes[i]!);
-  }
-  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-}
-
-function base64UrlToBytes(input: string): Uint8Array {
-  if (!input || input.length > MAX_RPC_QR_LENGTH || !BASE64URL_RE.test(input)) {
-    throw new Error('Malformed base64url in RPC QR code.');
-  }
-  const padded = input.replace(/-/g, '+').replace(/_/g, '/');
-  const padLen = (4 - (padded.length % 4)) % 4;
-  const binary = atob(padded + '='.repeat(padLen));
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return bytes;
-}
-
-const utf8Encoder = new TextEncoder();
-const utf8Decoder = new TextDecoder('utf-8', { fatal: true });
-
-// ---------------------------------------------------------------------------
-// Null-prototype lookup maps (immune to prototype-chain hits like "toString")
-// ---------------------------------------------------------------------------
-
 const PHASE_TO_SHORT: Record<Phase, string> = {
   lobby: 'l',
   mode_select: 'm',
@@ -118,10 +93,6 @@ const SHORT_TO_MODE = new Map<string, RoundMode>(
   Object.entries(MODE_TO_SHORT).map(([k, v]) => [v, k as RoundMode]),
 );
 
-function isSafeId(v: unknown): v is string {
-  return typeof v === 'string' && SAFE_ID_PATTERN.test(v) && v !== '__proto__' && v !== 'constructor' && v !== 'prototype';
-}
-
 function isSafeInt(v: unknown, min = 0): v is number {
   return typeof v === 'number' && Number.isSafeInteger(v) && v >= min;
 }
@@ -129,6 +100,9 @@ function isSafeInt(v: unknown, min = 0): v is number {
 function isFiniteNum(v: unknown): v is number {
   return typeof v === 'number' && Number.isFinite(v);
 }
+
+const VALID_PHASE_SET = new Set<string>(VALID_PHASES);
+const VALID_MODE_SET = new Set<string>(VALID_ROUND_MODES);
 
 function packMessage(msg: ClientRpc | HostSnapshot): unknown {
   if ('type' in msg) {
@@ -329,7 +303,7 @@ function unpackMessage(raw: unknown): ClientRpc | HostSnapshot {
     };
   }
 
-  if (kind === 'b') {
+    if (kind === 'b') {
     if (raw.length < 6 || raw.length > 7) throw new Error('Invalid SUBMIT_BETS tuple.');
     const [, roomId, deviceId, round, seq, entries, authRaw] = raw;
     if (typeof roomId !== 'string' || !roomId || roomId.length > 12) {
@@ -359,7 +333,15 @@ function unpackMessage(raw: unknown): ClientRpc | HostSnapshot {
           throw new Error('Invalid bet tuple.');
         }
         const [playerId, choice, token] = x;
-        if (!isSafeId(playerId) || typeof choice !== 'string' || !choice || choice.length > 16 || !isFiniteNum(token)) {
+        if (
+          !isSafeId(playerId) ||
+          typeof choice !== 'string' ||
+          !choice ||
+          choice.length > 16 ||
+          !isFiniteNum(token) ||
+          token <= 0 ||
+          token > MAX_TOKEN_VALUE
+        ) {
           throw new Error('Invalid bet entry values.');
         }
         return { playerId, choice, token };
@@ -417,16 +399,20 @@ function unpackMessage(raw: unknown): ClientRpc | HostSnapshot {
         !Array.isArray(tokenValues) ||
         tokenValues.length === 0 ||
         tokenValues.length > 60 ||
-        !tokenValues.every((n) => isFiniteNum(n) && n > 0)
+        !tokenValues.every((n) => isFiniteNum(n) && n > 0 && n <= MAX_TOKEN_VALUE)
       ) {
         throw new Error('Invalid custom config in snapshot.');
       }
-      config = { totalRounds, tokenValues: tokenValues as number[] };
+      const uniqueTokens = Array.from(new Set(tokenValues as number[]));
+      if (uniqueTokens.length !== tokenValues.length || totalRounds > uniqueTokens.length) {
+        throw new Error('Invalid custom config (duplicate tokens or rounds > tokens).');
+      }
+      config = { totalRounds, tokenValues: uniqueTokens };
     } else {
       throw new Error('Invalid config field in snapshot.');
     }
 
-    if (!isSafeInt(readerIdx, -1) && readerIdx !== -1) {
+    if (!isSafeInt(readerIdx, -1)) {
       throw new Error('Invalid reader index in snapshot.');
     }
     if (!Array.isArray(playersRaw) || playersRaw.length > MAX_PLAYERS_PER_ROOM) {
@@ -435,7 +421,12 @@ function unpackMessage(raw: unknown): ClientRpc | HostSnapshot {
 
     const unpackUsedTokens = (wire: unknown): number[] => {
       if (Array.isArray(wire)) {
-        if (!wire.every((n) => isFiniteNum(n))) throw new Error('Invalid usedTokens array.');
+        if (
+          wire.length > config.tokenValues.length ||
+          !wire.every((n) => isFiniteNum(n) && n > 0 && n <= MAX_TOKEN_VALUE)
+        ) {
+          throw new Error('Invalid usedTokens array.');
+        }
         return wire as number[];
       }
       if (typeof wire !== 'number' || !Number.isSafeInteger(wire) || wire < 0 || config.tokenValues.length > 30) {
@@ -450,11 +441,13 @@ function unpackMessage(raw: unknown): ClientRpc | HostSnapshot {
       return out;
     };
 
+    const seenPlayerIds = new Set<string>();
     const players = playersRaw.map((p) => {
       if (!Array.isArray(p) || p.length !== 6) throw new Error('Invalid snapshot player tuple.');
       const [id, name, color, deviceId, usedWire, score] = p;
       if (
         !isSafeId(id) ||
+        seenPlayerIds.has(id) ||
         typeof name !== 'string' ||
         name.length > MAX_NAME_LENGTH ||
         typeof color !== 'string' ||
@@ -464,6 +457,7 @@ function unpackMessage(raw: unknown): ClientRpc | HostSnapshot {
       ) {
         throw new Error('Invalid snapshot player values.');
       }
+      seenPlayerIds.add(id);
       return {
         id,
         name,
@@ -520,7 +514,15 @@ function unpackMessage(raw: unknown): ClientRpc | HostSnapshot {
         const [pIdx, choice, token, flags] = row;
         const pid = idxToId(pIdx);
         if (!pid) continue;
-        if (typeof choice !== 'string' || choice.length > 16 || !isFiniteNum(token) || !isSafeInt(flags, 0) || flags > 3) {
+        if (
+          typeof choice !== 'string' ||
+          choice.length > 16 ||
+          !isFiniteNum(token) ||
+          token <= 0 ||
+          token > MAX_TOKEN_VALUE ||
+          !isSafeInt(flags, 0) ||
+          flags > 3
+        ) {
           throw new Error('Invalid outcome values.');
         }
         outcomes[pid] = {
@@ -558,7 +560,7 @@ function unpackMessage(raw: unknown): ClientRpc | HostSnapshot {
 
 export function encodeRpcQr(msg: ClientRpc | HostSnapshot, saltOverride?: Uint8Array): string {
   const json = JSON.stringify(packMessage(msg));
-  const payload = utf8Encoder.encode(json);
+  const payload = encodeUtf8(json);
   const salt = saltOverride && saltOverride.length === 4 ? saltOverride : randomSaltBytes();
   const masked = xorWithSalt(payload, salt);
   const combined = new Uint8Array(salt.length + masked.length);
@@ -578,7 +580,7 @@ export function decodeRpcQr(raw: string): ClientRpc | HostSnapshot {
   if (trimmed.length > MAX_RPC_QR_LENGTH) {
     throw new Error('RPC QR payload exceeds maximum size.');
   }
-  const combined = base64UrlToBytes(trimmed.slice(RPC_QR_PREFIX.length));
+  const combined = base64UrlToBytes(trimmed.slice(RPC_QR_PREFIX.length), MAX_RPC_QR_LENGTH);
   if (combined.length < 5) {
     throw new Error('Corrupt RPC QR payload (too short).');
   }
@@ -587,7 +589,7 @@ export function decodeRpcQr(raw: string): ClientRpc | HostSnapshot {
   const plain = xorWithSalt(masked, salt);
   let parsed: unknown;
   try {
-    const json = utf8Decoder.decode(plain);
+    const json = decodeUtf8Fatal(plain);
     parsed = JSON.parse(json);
   } catch {
     throw new Error('Corrupt RPC QR payload (invalid UTF-8 or JSON).');
@@ -595,19 +597,172 @@ export function decodeRpcQr(raw: string): ClientRpc | HostSnapshot {
   return unpackMessage(parsed);
 }
 
-export function isHostSnapshot(msg: unknown): msg is HostSnapshot {
-  if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return false;
-  const m = msg as Record<string, unknown>;
-  return !('type' in m) && m['v'] === 1 && typeof m['roomId'] === 'string' && Array.isArray(m['players']);
+function isPlainObj(v: unknown): v is Record<string, unknown> {
+  return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
 }
 
+/**
+ * Canonical deep validator for HostSnapshot (used by WebRTC onmessage AND storage loader).
+ */
+export function isHostSnapshot(msg: unknown): msg is HostSnapshot {
+  if (!isPlainObj(msg) || 'type' in msg) return false;
+  if (msg['v'] !== 1) return false;
+  if (typeof msg['roomId'] !== 'string' || !msg['roomId'] || msg['roomId'].length > 12) return false;
+  if (!isSafeInt(msg['rev'], 1) || !isSafeInt(msg['round'], 0)) return false;
+  if (typeof msg['phase'] !== 'string' || !VALID_PHASE_SET.has(msg['phase'])) return false;
+  if (msg['mode'] !== null && (typeof msg['mode'] !== 'string' || !VALID_MODE_SET.has(msg['mode']))) {
+    return false;
+  }
+
+  const cfg = msg['config'];
+  if (!isPlainObj(cfg)) return false;
+  if (
+    !isSafeInt(cfg['totalRounds'], 1) ||
+    !Array.isArray(cfg['tokenValues']) ||
+    cfg['tokenValues'].length === 0 ||
+    cfg['tokenValues'].length > 60 ||
+    !cfg['tokenValues'].every((n) => isFiniteNum(n) && n > 0 && n <= MAX_TOKEN_VALUE)
+  ) {
+    return false;
+  }
+
+  if (msg['readerPlayerId'] !== null && !isSafeId(msg['readerPlayerId'])) return false;
+
+  const players = msg['players'];
+  if (!Array.isArray(players) || players.length > MAX_PLAYERS_PER_ROOM) return false;
+  const seenPids = new Set<string>();
+  for (const p of players) {
+    if (!isPlainObj(p)) return false;
+    if (
+      !isSafeId(p['id']) ||
+      seenPids.has(p['id']) ||
+      typeof p['name'] !== 'string' ||
+      p['name'].length > MAX_NAME_LENGTH ||
+      typeof p['color'] !== 'string' ||
+      !HEX_COLOR_PATTERN.test(p['color']) ||
+      !isSafeId(p['deviceId']) ||
+      !Array.isArray(p['usedTokens']) ||
+      !p['usedTokens'].every((n) => isFiniteNum(n) && n > 0 && n <= MAX_TOKEN_VALUE) ||
+      !isFiniteNum(p['score'])
+    ) {
+      return false;
+    }
+    seenPids.add(p['id']);
+  }
+
+  const locked = msg['lockedPlayerIds'];
+  if (!Array.isArray(locked) || !locked.every((id) => isSafeId(id))) return false;
+
+  const nl = msg['numberLine'];
+  if (nl !== null) {
+    if (!isPlainObj(nl) || !Array.isArray(nl['markers']) || !Array.isArray(nl['slots'])) {
+      return false;
+    }
+    for (const m of nl['markers']) {
+      if (!isPlainObj(m) || !isFiniteNum(m['value']) || typeof m['display'] !== 'string' || !Array.isArray(m['playerIds'])) {
+        return false;
+      }
+    }
+    for (const s of nl['slots']) {
+      if (
+        !isPlainObj(s) ||
+        typeof s['id'] !== 'string' ||
+        typeof s['label'] !== 'string' ||
+        (s['min'] !== null && !isFiniteNum(s['min'])) ||
+        (s['max'] !== null && !isFiniteNum(s['max']))
+      ) {
+        return false;
+      }
+    }
+  }
+
+  const rev = msg['reveal'];
+  if (rev !== null) {
+    if (!isPlainObj(rev) || typeof rev['correctAnswer'] !== 'string' || !isPlainObj(rev['outcomes'])) {
+      return false;
+    }
+    if (rev['correctNumber'] !== undefined && !isFiniteNum(rev['correctNumber'])) return false;
+    for (const [pid, o] of Object.entries(rev['outcomes'])) {
+      if (!isSafeId(pid) || !hasOwn(rev['outcomes'], pid) || !isPlainObj(o)) return false;
+      if (
+        typeof o['choice'] !== 'string' ||
+        !isFiniteNum(o['token']) ||
+        o['token'] <= 0 ||
+        typeof o['correct'] !== 'boolean' ||
+        typeof o['overridden'] !== 'boolean'
+      ) {
+        return false;
+      }
+    }
+  }
+
+  return true;
+}
+
+/**
+ * Canonical deep validator for ClientRpc (used by WebRTC onmessage).
+ */
 export function isClientRpc(msg: unknown): msg is ClientRpc {
-  if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return false;
-  const m = msg as Record<string, unknown>;
-  return (
-    m['v'] === 1 &&
-    typeof m['roomId'] === 'string' &&
-    typeof m['deviceId'] === 'string' &&
-    (m['type'] === 'JOIN_DEVICE' || m['type'] === 'SUBMIT_ESTIMATES' || m['type'] === 'SUBMIT_BETS')
-  );
+  if (!isPlainObj(msg) || msg['v'] !== 1) return false;
+  if (typeof msg['roomId'] !== 'string' || !msg['roomId'] || msg['roomId'].length > 12) return false;
+  if (!isSafeId(msg['deviceId']) || !isSafeInt(msg['seq'], 1)) return false;
+  if (msg['authToken'] !== undefined && (typeof msg['authToken'] !== 'string' || msg['authToken'].length > 64)) {
+    return false;
+  }
+
+  const type = msg['type'];
+  if (type === 'JOIN_DEVICE') {
+    if (msg['transport'] !== 'webrtc' && msg['transport'] !== 'qr') return false;
+    if (typeof msg['label'] !== 'string' || msg['label'].length > 64) return false;
+    const players = msg['players'];
+    if (!Array.isArray(players) || players.length === 0 || players.length > MAX_SEATS_PER_DEVICE) {
+      return false;
+    }
+    return players.every(
+      (p) =>
+        isPlainObj(p) &&
+        typeof p['name'] === 'string' &&
+        p['name'].length <= MAX_NAME_LENGTH &&
+        typeof p['color'] === 'string' &&
+        HEX_COLOR_PATTERN.test(p['color']) &&
+        (p['id'] === undefined || isSafeId(p['id'])),
+    );
+  }
+
+  if (type === 'SUBMIT_ESTIMATES') {
+    if (!isSafeInt(msg['round'], 1)) return false;
+    const entries = msg['entries'];
+    if (!Array.isArray(entries) || entries.length === 0 || entries.length > MAX_SEATS_PER_DEVICE) {
+      return false;
+    }
+    return entries.every(
+      (e) =>
+        isPlainObj(e) &&
+        isSafeId(e['playerId']) &&
+        isFiniteNum(e['value']) &&
+        typeof e['display'] === 'string' &&
+        e['display'].length <= 32,
+    );
+  }
+
+  if (type === 'SUBMIT_BETS') {
+    if (!isSafeInt(msg['round'], 1)) return false;
+    const entries = msg['entries'];
+    if (!Array.isArray(entries) || entries.length === 0 || entries.length > MAX_SEATS_PER_DEVICE) {
+      return false;
+    }
+    return entries.every(
+      (e) =>
+        isPlainObj(e) &&
+        isSafeId(e['playerId']) &&
+        typeof e['choice'] === 'string' &&
+        e['choice'].length > 0 &&
+        e['choice'].length <= 16 &&
+        isFiniteNum(e['token']) &&
+        e['token'] > 0 &&
+        e['token'] <= MAX_TOKEN_VALUE,
+    );
+  }
+
+  return false;
 }

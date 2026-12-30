@@ -16,6 +16,7 @@ export function Scratchpad({ label = 'Local scratchpad (private, never sent)' }:
   const getPoint = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current!;
     const rect = canvas.getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0) return { x: 0, y: 0 };
     const scaleX = canvas.width / rect.width;
     const scaleY = canvas.height / rect.height;
     return {
@@ -28,7 +29,11 @@ export function Scratchpad({ label = 'Local scratchpad (private, never sent)' }:
     const canvas = canvasRef.current;
     const ctx = canvas?.getContext('2d');
     if (!canvas || !ctx) return;
-    canvas.setPointerCapture(e.pointerId);
+    try {
+      canvas.setPointerCapture?.(e.pointerId);
+    } catch {
+      // ignore on synthetic pointer events
+    }
     const pt = getPoint(e);
     drawingRef.current = true;
     ctx.strokeStyle = '#0f172a';

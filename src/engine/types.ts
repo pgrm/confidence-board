@@ -22,7 +22,9 @@ export const DEFAULT_TOTAL_ROUNDS = 10;
 export const MAX_SEATS_PER_DEVICE = 6;
 export const MAX_PLAYERS_PER_ROOM = 24;
 export const MAX_NAME_LENGTH = 32;
+export const MAX_TOKEN_VALUE = 1e12;
 export const SAFE_ID_PATTERN = /^[a-zA-Z0-9_-]{1,32}$/;
+export const AUTH_TOKEN_PATTERN = /^\S{8,64}$/;
 export const HEX_COLOR_PATTERN = /^#[0-9a-fA-F]{6}$/;
 
 export const PLAYER_COLORS = [
@@ -280,4 +282,18 @@ export const FRIENDSHIP_OVERRIDE_MESSAGE =
 
 export function hasOwn(obj: object, key: string): boolean {
   return Object.prototype.hasOwnProperty.call(obj, key);
+}
+
+export function isSafeId(id: unknown): id is string {
+  return (
+    typeof id === 'string' &&
+    SAFE_ID_PATTERN.test(id) &&
+    id !== '__proto__' &&
+    id !== 'constructor' &&
+    id !== 'prototype'
+  );
+}
+
+export function isValidAuthToken(token: unknown): token is string {
+  return typeof token === 'string' && AUTH_TOKEN_PATTERN.test(token);
 }

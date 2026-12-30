@@ -60,9 +60,10 @@ export function disambiguateMarkerDisplays(markers: NumberLineMarker[]): NumberL
     (counts.get(m.display) ?? 0) > 1
       ? {
           ...m,
-          display: Math.abs(m.value) >= 1e15
-            ? m.value.toExponential(6)
-            : m.value.toLocaleString('en-US', { maximumFractionDigits: 6 }),
+          display:
+            Math.abs(m.value) >= 1e15
+              ? m.value.toPrecision(12)
+              : m.value.toLocaleString('en-US', { maximumFractionDigits: 12 }),
         }
       : m,
   );

@@ -1,4 +1,4 @@
-import type { HostSnapshot } from '../../engine/types';
+import { hasOwn, type HostSnapshot } from '../../engine/types';
 import type { OwnedSeatView } from '../../session/playerController';
 
 interface PlayerRevealCardProps {
@@ -16,7 +16,7 @@ export function PlayerRevealCard({ snapshot, ownedSeats }: PlayerRevealCardProps
       </div>
       <div className="stack">
         {ownedSeats.map((s) => {
-          const o = Object.prototype.hasOwnProperty.call(snapshot.reveal!.outcomes, s.id)
+          const o = hasOwn(snapshot.reveal!.outcomes, s.id)
             ? snapshot.reveal!.outcomes[s.id]
             : undefined;
           if (!o) return null;

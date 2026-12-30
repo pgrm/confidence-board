@@ -26,7 +26,11 @@ export function SeatInputSection<T extends HandoffSeat>({
 }: SeatInputSectionProps<T>) {
   if (seats.length === 0) return null;
   if (seats.length === 1) {
-    return <div className="card">{renderSingle(seats[0]!)}</div>;
+    return (
+      <div key={handoffKey} className="card">
+        {renderSingle(seats[0]!)}
+      </div>
+    );
   }
   return (
     <div className="card">

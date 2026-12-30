@@ -123,7 +123,7 @@ export function App() {
             <h1>Travel-Ready Table Companion</h1>
             <p className="muted">
               Bring only your question cards. Track single-use confidence tokens, numeric estimates,
-              and secret bets purely locally via <strong>Wi-Fi WebRTC</strong> or{' '}
+              and hidden bets purely locally via <strong>Wi-Fi WebRTC</strong> or{' '}
               <strong>offline QR codes</strong>.
             </p>
           </div>
@@ -177,7 +177,12 @@ export function App() {
                     <div>
                       <strong>Player Room {saved.player.roomId}</strong>
                       <div className="tiny">
-                        {saved.player.seats.map((s) => s.name || 'Player').join(', ')}
+                        {saved.player.snapshot && saved.player.snapshot.phase !== 'lobby'
+                          ? saved.player.snapshot.players
+                              .filter((p) => p.deviceId === saved.player!.deviceId)
+                              .map((p) => p.name)
+                              .join(', ') || 'Seats moved to Host'
+                          : saved.player.seats.map((s) => s.name || 'Player').join(', ')}
                       </div>
                     </div>
                     <div className="row">

@@ -3,6 +3,8 @@ import {
   DEFAULT_TOKEN_VALUES,
   MAX_SEATS_PER_DEVICE,
   PLAYER_COLORS,
+  hasOwn,
+  isValidAuthToken,
   type BetEntry,
   type ClientRpc,
   type EstimateEntry,
@@ -121,7 +123,9 @@ export class PlayerController {
     this.deps = { ...defaultSessionDeps, ...deps };
     this.session = {
       ...initialSession,
-      authToken: initialSession.authToken ?? generateAuthToken(),
+      authToken: isValidAuthToken(initialSession.authToken)
+        ? initialSession.authToken
+        : generateAuthToken(),
     };
     this.prevRoundKey = this.computeRoundKey(this.session);
     this.cachedSnapshot = this.buildViewSnapshot();
@@ -329,7 +333,10 @@ export class PlayerController {
   ): void {
     let nextUsed = this.session.localUsedTokens;
     let nextPending = this.session.pendingBetTokens;
-    let nextRound = patch.manualRound !== undefined ? Math.max(1, patch.manualRound) : this.session.manualRound;
+    const nextRound =
+      patch.manualRound !== undefined && Number.isSafeInteger(patch.manualRound)
+        ? Math.max(1, patch.manualRound)
+        : this.session.manualRound;
     let nextMode = patch.manualMode ?? this.session.manualMode;
     let nextPhase = patch.manualPhase ?? this.session.manualPhase;
 
@@ -390,32 +397,76 @@ export class PlayerController {
   }
 
   private applySnapshot(incoming: HostSnapshot): string | null {
+    if (!isHostSnapshot(incoming)) {
+      return 'Received malformed Host snapshot.';
+    }
     const prev = this.session;
+    const incomingRoom = incoming.roomId.toUpperCase();
 
-    if (prev.joined && prev.roomId && incoming.roomId.toUpperCase() !== prev.roomId.toUpperCase()) {
+    if (prev.joined && prev.roomId && incomingRoom !== prev.roomId.toUpperCase()) {
       return `Room mismatch: this QR is for ${incoming.roomId}, not ${prev.roomId}.`;
     }
-    if (prev.snapshot && incoming.roomId === prev.snapshot.roomId && incoming.rev < prev.snapshot.rev) {
+    if (
+      prev.snapshot &&
+      incomingRoom === prev.snapshot.roomId.toUpperCase() &&
+      incoming.rev < prev.snapshot.rev
+    ) {
       return `Ignored older sync QR (rev ${incoming.rev} < current rev ${prev.snapshot.rev}).`;
     }
 
+    const prevOwnedIds =
+      prev.snapshot && prev.snapshot.phase !== 'lobby'
+        ? prev.snapshot.players.filter((p) => p.deviceId === prev.deviceId).map((p) => p.id)
+        : prev.seats.map((s) => s.id);
+    const nextOwnedIds =
+      incoming.phase !== 'lobby'
+        ? incoming.players.filter((p) => p.deviceId === prev.deviceId).map((p) => p.id)
+        : prev.seats.map((s) => s.id);
+
+    // Clear stale batched QR & removed-seat drafts if Host took over a seat mid-game
+    const ownedChanged =
+      prevOwnedIds.length !== nextOwnedIds.length ||
+      prevOwnedIds.some((id) => !nextOwnedIds.includes(id));
+    if (ownedChanged) {
+      this.lastBatchQr = null;
+      const keep = new Set(nextOwnedIds);
+      this.draftBets = Object.fromEntries(
+        Object.entries(this.draftBets).filter(([pid]) => keep.has(pid)),
+      );
+      this.draftEstimates = Object.fromEntries(
+        Object.entries(this.draftEstimates).filter(([pid]) => keep.has(pid)),
+      );
+    }
+
+    const isSettledRound = incoming.phase === 'reveal' || incoming.phase === 'finished';
     const nextUsed = { ...prev.localUsedTokens };
     for (const p of incoming.players) {
-      if (p.deviceId === prev.deviceId) {
+      if (p.deviceId !== prev.deviceId || !hasOwn(p, 'id')) continue;
+      if (isSettledRound || incoming.round > prev.manualRound) {
         nextUsed[p.id] = [...p.usedTokens];
+      } else {
+        // Keep locally flushed tokens if player scanned an older-phase mid-round QR
+        const existing = nextUsed[p.id] ?? [];
+        nextUsed[p.id] = Array.from(new Set([...existing, ...p.usedTokens]));
       }
     }
 
     const shouldClearPending =
       prev.pendingBetTokens &&
       (incoming.round > prev.pendingBetTokens.round ||
-        (incoming.round === prev.pendingBetTokens.round && incoming.phase === 'reveal'));
+        (incoming.round === prev.pendingBetTokens.round && isSettledRound));
 
-    this.lastJoinQr = null;
+    // Only clear lastJoinQr once Host has actually registered at least one of this device's seats
+    const registeredOnHost = incoming.players.some((p) => p.deviceId === prev.deviceId);
+    if (registeredOnHost) {
+      this.lastJoinQr = null;
+    }
+
+    const normalizedIncoming: HostSnapshot = { ...incoming, roomId: incomingRoom };
     this.updateSession({
       ...prev,
-      roomId: incoming.roomId.toUpperCase(),
-      snapshot: incoming,
+      roomId: incomingRoom,
+      snapshot: normalizedIncoming,
       localUsedTokens: nextUsed,
       pendingBetTokens: shouldClearPending ? undefined : prev.pendingBetTokens,
       manualOverrideActive: false,
@@ -436,11 +487,22 @@ export class PlayerController {
   // ---------------------------------------------------------------------------
 
   private buildJoinRpc(transport: RemoteTransportKind): ClientRpc {
-    const cleanSeats = this.session.seats.map((s, i) => ({
-      id: s.id,
-      name: s.name.trim() || `Player ${i + 1}`,
-      color: s.color,
-    }));
+    // When reconnecting after Round 1, send only seats still owned by this device in snapshot
+    const activeOwned =
+      this.session.joined && this.session.snapshot && this.session.snapshot.phase !== 'lobby'
+        ? this.session.snapshot.players
+            .filter((p) => p.deviceId === this.session.deviceId)
+            .map((p) => ({ id: p.id, name: p.name, color: p.color }))
+        : null;
+
+    const cleanSeats =
+      activeOwned && activeOwned.length > 0
+        ? activeOwned
+        : this.session.seats.map((s, i) => ({
+            id: s.id,
+            name: s.name.trim() || `Player ${i + 1}`,
+            color: s.color,
+          }));
     const label =
       cleanSeats.length > 1
         ? `${cleanSeats.map((s) => s.name).join(' + ')} Phone`.slice(0, 64)
@@ -508,47 +570,60 @@ export class PlayerController {
     this.peer?.close();
     this.hasSentJoinOnPeer = false;
 
-    const peer = this.deps.peers.create({
-      onStatus: (status) => {
-        if (this.disposed || this.peer !== peer) return;
-        this.rtcStatus = status;
+    let peer: PeerLike;
+    try {
+      peer = this.deps.peers.create({
+        onStatus: (status) => {
+          if (this.disposed || this.peer !== peer) return;
+          this.rtcStatus = status;
 
-        if (status === 'open') {
-          this.answerQrToken = null;
-          if (!this.hasSentJoinOnPeer) {
-            this.hasSentJoinOnPeer = true;
-            // Persist roomId & seats right before sending JOIN_DEVICE
-            this.session = {
-              ...this.session,
-              roomId: cleanRoom,
-              transport: 'webrtc',
-              joined: true,
-              seats: this.session.joined ? this.session.seats : cleanSeats,
-            };
-            const joinRpc = this.buildJoinRpc('webrtc');
-            const sent = peer.send(joinRpc);
-            savePlayerSession(this.session, this.deps.storage);
-            this.flash(
-              sent ? 'success' : 'warn',
-              sent
-                ? 'Connected over Local Wi-Fi!'
-                : 'Connected, but failed to send join — scan a QR backup.',
-            );
-          } else {
-            this.flash('success', 'Local Wi-Fi reconnected!');
+          if (status === 'open') {
+            this.answerQrToken = null;
+            if (!this.hasSentJoinOnPeer) {
+              this.hasSentJoinOnPeer = true;
+              this.session = {
+                ...this.session,
+                roomId: cleanRoom,
+                transport: 'webrtc',
+                joined: true,
+                seats: this.session.joined ? this.session.seats : cleanSeats,
+              };
+              const joinRpc = this.buildJoinRpc('webrtc');
+              this.prevRoundKey = this.computeRoundKey(this.session);
+              const sent = peer.send(joinRpc);
+              savePlayerSession(this.session, this.deps.storage);
+              this.flash(
+                sent ? 'success' : 'warn',
+                sent
+                  ? 'Connected over Local Wi-Fi!'
+                  : 'Connected, but failed to send join — scan a QR backup.',
+              );
+            } else {
+              this.flash('success', 'Local Wi-Fi reconnected!');
+            }
+          } else if (status === 'failed' || status === 'disconnected' || status === 'closed') {
+            this.flash('warn', 'Local Wi-Fi dropped — you can still send any pick via QR code.');
           }
-        } else if (status === 'failed' || status === 'disconnected') {
-          this.flash('warn', 'Local Wi-Fi dropped — you can still send any pick via QR code.');
-        }
-        this.emit();
-      },
-      onMessage: (msg) => {
-        if (this.disposed || this.peer !== peer) return;
-        if (isHostSnapshot(msg)) {
-          this.applySnapshot(msg);
-        }
-      },
-    });
+          this.emit();
+        },
+        onMessage: (msg) => {
+          if (this.disposed || this.peer !== peer) return;
+          if (isHostSnapshot(msg)) {
+            this.applySnapshot(msg);
+          }
+        },
+        onWarning: () => {
+          if (this.disposed || this.peer !== peer) return;
+          this.flash('warn', 'Ignored malformed message over WebRTC.');
+        },
+        onError: () => {
+          if (this.disposed || this.peer !== peer) return;
+          this.flash('warn', 'WebRTC connection error — you can send picks via QR code.');
+        },
+      });
+    } catch (err) {
+      return err instanceof Error ? err.message : 'Failed to initialize WebRTC peer.';
+    }
     this.peer = peer;
 
     try {
@@ -689,16 +764,27 @@ export class PlayerController {
     );
   }
 
+  /** React StrictMode-safe activation (re-arms after simulated unmount). */
+  activate(): void {
+    this.disposed = false;
+  }
+
+  /** React unmount cleanup: closes live socket while keeping subscribers intact for StrictMode remount. */
+  deactivate(): void {
+    this.disposed = true;
+    this.peer?.close();
+    this.peer = null;
+    this.hasSentJoinOnPeer = false;
+    this.rtcStatus = 'idle';
+  }
+
   leaveAndClear(): void {
     this.dispose();
     clearPlayerSession(this.deps.storage);
   }
 
   dispose(): void {
-    if (this.disposed) return;
-    this.disposed = true;
-    this.peer?.close();
-    this.peer = null;
+    this.deactivate();
     this.listeners.clear();
   }
 }

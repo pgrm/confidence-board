@@ -141,7 +141,7 @@ export function formatNumberCompact(value: number): string {
   const abs = Math.abs(value);
   if (abs === 0) return '0';
   if (abs >= 1e15) return value.toExponential(2);
-  if (abs >= 1e9) return trimDecimal((value / 1e9).toFixed(2)) + 'B';
+  if (abs >= 999_950_000) return trimDecimal((value / 1e9).toFixed(2)) + 'B';
   if (abs >= 1e6) return trimDecimal((value / 1e6).toFixed(2)) + 'M';
   if (abs >= 1e4) return Math.round(value).toLocaleString('en-US');
   if (Number.isInteger(value)) return value.toLocaleString('en-US');

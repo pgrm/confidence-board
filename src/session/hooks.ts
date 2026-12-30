@@ -15,8 +15,9 @@ export function useHostController(initialState: RoomState): {
   const controller = ref.current;
 
   useEffect(() => {
+    controller.activate();
     return () => {
-      controller.dispose();
+      controller.deactivate();
     };
   }, [controller]);
 
@@ -35,8 +36,9 @@ export function usePlayerController(initialSession: PlayerSession): {
   const controller = ref.current;
 
   useEffect(() => {
+    controller.activate();
     return () => {
-      controller.dispose();
+      controller.deactivate();
     };
   }, [controller]);
 

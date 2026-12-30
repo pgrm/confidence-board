@@ -1,4 +1,5 @@
 import type { ClientRpc, HostSnapshot } from '../engine/types';
+import { utf8ByteLength } from './base64url';
 import { isClientRpc, isHostSnapshot } from './qrCodec';
 import { compressSdp, decompressSdp } from './sdpCodec';
 import type { PeerConnectionStatus, SignalingProvider } from './transport';
@@ -33,6 +34,7 @@ export class QrSignalingProvider implements SignalingProvider {
 export interface LocalWebRtcCallbacks {
   onStatus?: (status: PeerConnectionStatus) => void;
   onMessage?: (msg: ClientRpc | HostSnapshot) => void;
+  onWarning?: (err: Error) => void;
   onError?: (err: Error) => void;
 }
 
@@ -108,8 +110,7 @@ export class LocalWebRtcPeer {
     };
 
     this.pc.ondatachannel = (event) => {
-      if (this.closed || this.isOfferer) return;
-      if (event.channel.label !== DATA_CHANNEL_LABEL) {
+      if (this.closed || this.isOfferer || event.channel.label !== DATA_CHANNEL_LABEL) {
         try {
           event.channel.close();
         } catch {
@@ -118,8 +119,10 @@ export class LocalWebRtcPeer {
         return;
       }
       if (this.dc) {
+        const old = this.dc;
+        this.dc = null;
         try {
-          this.dc.close();
+          old.close();
         } catch {
           // ignore
         }
@@ -138,32 +141,35 @@ export class LocalWebRtcPeer {
   private attachDataChannel(channel: RTCDataChannel): void {
     this.dc = channel;
     channel.onopen = () => {
-      if (!this.closed) this.emitStatus('open');
+      if (this.closed || this.dc !== channel) return;
+      this.emitStatus('open');
     };
     channel.onclose = () => {
-      if (!this.closed) this.emitStatus('closed');
+      if (this.closed || this.dc !== channel) return;
+      this.emitStatus('closed');
     };
     channel.onerror = () => {
-      if (!this.closed) {
-        this.callbacks.onError?.(new Error('WebRTC DataChannel error.'));
-        this.emitStatus('failed');
-      }
+      if (this.closed || this.dc !== channel) return;
+      this.callbacks.onError?.(new Error('WebRTC DataChannel error.'));
+      this.emitStatus('failed');
     };
     channel.onmessage = (ev) => {
-      if (this.closed) return;
-      if (typeof ev.data !== 'string' || ev.data.length > MAX_MESSAGE_BYTES) {
-        this.callbacks.onError?.(new Error('Ignored invalid or oversized DataChannel frame.'));
+      if (this.closed || this.dc !== channel) return;
+      if (typeof ev.data !== 'string' || utf8ByteLength(ev.data) > MAX_MESSAGE_BYTES) {
+        this.callbacks.onWarning?.(new Error('Ignored invalid or oversized DataChannel frame.'));
         return;
       }
       try {
         const parsed: unknown = JSON.parse(ev.data);
         if (!isClientRpc(parsed) && !isHostSnapshot(parsed)) {
-          this.callbacks.onError?.(new Error('Ignored unrecognized DataChannel message.'));
+          this.callbacks.onWarning?.(new Error('Ignored unrecognized DataChannel message.'));
           return;
         }
         this.callbacks.onMessage?.(parsed);
       } catch (err) {
-        this.callbacks.onError?.(err instanceof Error ? err : new Error('Bad DataChannel message.'));
+        this.callbacks.onWarning?.(
+          err instanceof Error ? err : new Error('Bad DataChannel message.'),
+        );
       }
     };
   }
@@ -216,13 +222,15 @@ export class LocalWebRtcPeer {
 
   async acceptAnswerToken(answerToken: string): Promise<void> {
     if (this.closed) throw new Error('Peer closed.');
+    if (!this.isOfferer) throw new Error('Only the Host offerer can accept an Answer QR.');
     const answerDesc = await this.signaling.decodeAnswer(answerToken);
     if (answerDesc.type !== 'answer') {
       throw new Error('Expected a Player Answer QR (got Offer).');
     }
     if (this.closed) throw new Error('Peer closed.');
-    this.emitStatus('connecting');
     await this.pc.setRemoteDescription(answerDesc);
+    if (this.closed) throw new Error('Peer closed.');
+    this.emitStatus('connecting');
   }
 
   get isOpen(): boolean {
@@ -232,7 +240,9 @@ export class LocalWebRtcPeer {
   send(msg: ClientRpc | HostSnapshot): boolean {
     if (!this.isOpen || !this.dc) return false;
     try {
-      this.dc.send(JSON.stringify(msg));
+      const serialized = JSON.stringify(msg);
+      if (utf8ByteLength(serialized) > MAX_MESSAGE_BYTES) return false;
+      this.dc.send(serialized);
       return true;
     } catch {
       return false;

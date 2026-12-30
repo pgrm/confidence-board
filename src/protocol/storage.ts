@@ -1,11 +1,13 @@
 import {
   VALID_PHASES,
   VALID_ROUND_MODES,
+  isSafeId,
   type HostSnapshot,
   type RemoteTransportKind,
   type RoomState,
   type RoundMode,
 } from '../engine/types';
+import { isHostSnapshot } from './qrCodec';
 
 export const HOST_STATE_KEY = 'cb_host_state_v1';
 export const PLAYER_SESSION_KEY = 'cb_player_session_v1';
@@ -94,12 +96,41 @@ export function isValidRoomState(v: unknown): v is RoomState {
   if (v['v'] !== 1) return false;
   if (typeof v['roomId'] !== 'string' || !v['roomId']) return false;
   if (typeof v['rev'] !== 'number' || !Number.isSafeInteger(v['rev']) || v['rev'] < 1) return false;
-  if (typeof v['hostDeviceId'] !== 'string' || !v['hostDeviceId']) return false;
+  if (!isSafeId(v['hostDeviceId'])) return false;
   if (typeof v['round'] !== 'number' || !Number.isSafeInteger(v['round']) || v['round'] < 0) return false;
   if (typeof v['phase'] !== 'string' || !PHASE_SET.has(v['phase'])) return false;
   if (!isValidConfig(v['config'])) return false;
+
   if (!isPlainObject(v['devices'])) return false;
+  for (const [id, dev] of Object.entries(v['devices'])) {
+    if (!isSafeId(id) || !isPlainObject(dev) || typeof dev['isHost'] !== 'boolean') return false;
+  }
+
+  if (v['deviceSecrets'] !== undefined) {
+    if (!isPlainObject(v['deviceSecrets'])) return false;
+    for (const [id, sec] of Object.entries(v['deviceSecrets'])) {
+      if (!isSafeId(id) || typeof sec !== 'string') return false;
+    }
+  }
+
   if (!Array.isArray(v['players']) || v['players'].length === 0) return false;
+  for (const p of v['players']) {
+    if (
+      !isPlainObject(p) ||
+      !isSafeId(p['id']) ||
+      typeof p['name'] !== 'string' ||
+      typeof p['color'] !== 'string' ||
+      !isSafeId(p['deviceId']) ||
+      !Array.isArray(p['usedTokens']) ||
+      !Array.isArray(p['keptTokens']) ||
+      !Array.isArray(p['discardedTokens']) ||
+      typeof p['score'] !== 'number' ||
+      !Number.isFinite(p['score'])
+    ) {
+      return false;
+    }
+  }
+
   if (!isPlainObject(v['activeRound'])) return false;
   const ar = v['activeRound'];
   if (!isPlainObject(ar['estimates']) || !isPlainObject(ar['bets'])) return false;
@@ -109,34 +140,57 @@ export function isValidRoomState(v: unknown): v is RoomState {
 }
 
 export function isValidSnapshot(v: unknown): v is HostSnapshot {
-  if (!isPlainObject(v)) return false;
-  if (v['v'] !== 1) return false;
-  if (typeof v['roomId'] !== 'string' || !v['roomId']) return false;
-  if (typeof v['rev'] !== 'number' || !Number.isSafeInteger(v['rev']) || v['rev'] < 1) return false;
-  if (typeof v['round'] !== 'number' || !Number.isSafeInteger(v['round']) || v['round'] < 0) return false;
-  if (typeof v['phase'] !== 'string' || !PHASE_SET.has(v['phase'])) return false;
-  if (v['mode'] !== null && (typeof v['mode'] !== 'string' || !MODE_SET.has(v['mode']))) return false;
-  if (!isValidConfig(v['config'])) return false;
-  if (!Array.isArray(v['players']) || !Array.isArray(v['lockedPlayerIds'])) return false;
-  return true;
+  return isHostSnapshot(v);
 }
 
 export function isValidPlayerSession(v: unknown): v is PlayerSession {
   if (!isPlainObject(v)) return false;
   if (v['v'] !== 1) return false;
-  if (typeof v['deviceId'] !== 'string' || !v['deviceId']) return false;
+  if (!isSafeId(v['deviceId'])) return false;
+  if (v['authToken'] !== undefined && typeof v['authToken'] !== 'string') return false;
   if (typeof v['roomId'] !== 'string') return false;
   if (v['transport'] !== 'webrtc' && v['transport'] !== 'qr') return false;
   if (typeof v['joined'] !== 'boolean') return false;
   if (typeof v['seq'] !== 'number' || !Number.isSafeInteger(v['seq']) || v['seq'] < 1) return false;
   if (!Array.isArray(v['seats']) || v['seats'].length === 0) return false;
   for (const s of v['seats']) {
-    if (!isPlainObject(s) || typeof s['id'] !== 'string' || typeof s['name'] !== 'string' || typeof s['color'] !== 'string') {
+    if (
+      !isPlainObject(s) ||
+      !isSafeId(s['id']) ||
+      typeof s['name'] !== 'string' ||
+      typeof s['color'] !== 'string'
+    ) {
       return false;
     }
   }
   if (v['snapshot'] !== null && !isValidSnapshot(v['snapshot'])) return false;
   if (!isPlainObject(v['localUsedTokens'])) return false;
+  for (const [pid, list] of Object.entries(v['localUsedTokens'])) {
+    if (
+      !isSafeId(pid) ||
+      !Array.isArray(list) ||
+      !list.every((n) => typeof n === 'number' && Number.isFinite(n) && n > 0)
+    ) {
+      return false;
+    }
+  }
+  if (v['pendingBetTokens'] !== undefined) {
+    const pbt = v['pendingBetTokens'];
+    if (
+      !isPlainObject(pbt) ||
+      typeof pbt['round'] !== 'number' ||
+      !Number.isSafeInteger(pbt['round']) ||
+      pbt['round'] < 1 ||
+      !isPlainObject(pbt['byPlayerId'])
+    ) {
+      return false;
+    }
+    for (const [pid, tok] of Object.entries(pbt['byPlayerId'])) {
+      if (!isSafeId(pid) || typeof tok !== 'number' || !Number.isFinite(tok) || tok <= 0) {
+        return false;
+      }
+    }
+  }
   if (typeof v['manualRound'] !== 'number' || !Number.isSafeInteger(v['manualRound']) || v['manualRound'] < 1) {
     return false;
   }
@@ -159,7 +213,12 @@ export function loadHostStateResult(adapter: StorageAdapter = browserStorageAdap
       // Backfill fields added after initial MVP schema
       const normalized: RoomState = {
         ...parsed,
-        readerCursor: typeof parsed.readerCursor === 'number' ? parsed.readerCursor : Math.max(0, parsed.round - 1),
+        readerCursor:
+          typeof parsed.readerCursor === 'number' &&
+          Number.isSafeInteger(parsed.readerCursor) &&
+          parsed.readerCursor >= 0
+            ? parsed.readerCursor
+            : Math.max(0, parsed.round - 1),
         deviceSecrets: isPlainObject(parsed.deviceSecrets) ? parsed.deviceSecrets : {},
       };
       return { value: normalized, corruptCleared: false };

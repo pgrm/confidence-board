@@ -1,12 +1,12 @@
 import { useEffect, useState } from 'react';
 import { parseSmartNumber } from '../engine/numberParser';
 import {
-  MODE_CHOICES,
   ROUND_MODE_LABELS,
   type NumberLineState,
   type RoundMode,
 } from '../engine/types';
 import { Scratchpad } from './Scratchpad';
+import { ModeChoiceGrid } from './shared/ModeChoiceGrid';
 
 interface PlayerEstimateTrayProps {
   playerName: string;
@@ -148,18 +148,7 @@ export function PlayerBetTray({
               ))}
         </div>
       ) : (
-        <div className={mode === 'multiple_choice' ? 'grid-4' : 'grid-2'}>
-          {MODE_CHOICES[mode].map((opt) => (
-            <button
-              key={opt.value}
-              type="button"
-              className={`choice-btn ${choice === opt.value ? 'selected' : ''}`}
-              onClick={() => setChoice(opt.value)}
-            >
-              {opt.label}
-            </button>
-          ))}
-        </div>
+        <ModeChoiceGrid mode={mode} selected={choice} onSelect={setChoice} />
       )}
 
       <div className="stack">
@@ -168,7 +157,7 @@ export function PlayerBetTray({
             Confidence Token (single-use)
           </span>
           <span className="tiny">
-            {tokenValues.length - usedTokens.length} left
+            {tokenValues.filter((v) => !usedSet.has(v)).length} left
           </span>
         </div>
         <div className="token-grid">
