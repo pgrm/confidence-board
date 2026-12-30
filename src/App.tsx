@@ -7,6 +7,8 @@ import { decompressSdp } from './protocol/sdpCodec';
 import {
   clearHostState,
   clearPlayerSession,
+  getPreviewPrNumber,
+  getPreviewSha,
   loadHostStateResult,
   loadPlayerSessionResult,
   loadThemePreference,
@@ -200,11 +202,15 @@ export function App() {
   const savedRef = useRef(saved);
   savedRef.current = saved;
 
+  const previewPr = getPreviewPrNumber();
+  const previewSha = getPreviewSha();
   const [hostName, setHostName] = useState('');
   const [hostColor, setHostColor] = useState<string>(PLAYER_COLORS[0]);
   const [theme, setTheme] = useState<ThemePreference>(() => loadThemePreference());
   const [swReady, setSwReady] = useState<boolean>(() =>
-    typeof navigator !== 'undefined' ? Boolean(navigator.serviceWorker?.controller) : false,
+    !previewPr && typeof navigator !== 'undefined'
+      ? Boolean(navigator.serviceWorker?.controller)
+      : false,
   );
   const [offline, setOffline] = useState<boolean>(() =>
     typeof navigator !== 'undefined' ? !navigator.onLine : false,
@@ -297,14 +303,14 @@ export function App() {
     const onOffline = () => setOffline(true);
     window.addEventListener('online', onOnline);
     window.addEventListener('offline', onOffline);
-    if (navigator.serviceWorker) {
+    if (!previewPr && navigator.serviceWorker) {
       navigator.serviceWorker.ready.then(() => setSwReady(true)).catch(() => {});
     }
     return () => {
       window.removeEventListener('online', onOnline);
       window.removeEventListener('offline', onOffline);
     };
-  }, []);
+  }, [previewPr]);
 
   const returnHome = () => {
     setIncomingInvite(null);
@@ -381,9 +387,22 @@ export function App() {
           <span>Confidence Board</span>
         </div>
         <div className="row">
-          <span className={`pill ${offline ? 'pill-warn' : swReady ? 'pill-success' : ''}`}>
-            {offline ? 'Offline' : swReady ? 'Offline Ready' : 'Online'}
-          </span>
+          {previewPr ? (
+            <span
+              className="pill pill-warn"
+              title={
+                previewSha
+                  ? `Preview build for PR #${previewPr} (${previewSha})`
+                  : `Preview build for PR #${previewPr}`
+              }
+            >
+              {offline ? `Offline · PR #${previewPr}` : `PR #${previewPr}`}
+            </span>
+          ) : (
+            <span className={`pill ${offline ? 'pill-warn' : swReady ? 'pill-success' : ''}`}>
+              {offline ? 'Offline' : swReady ? 'Offline Ready' : 'Online'}
+            </span>
+          )}
           <button
             type="button"
             className="btn-sm"

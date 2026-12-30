@@ -32,20 +32,28 @@ jobs:
           fi
       - name: Run Chromium E2E suite
         run: npm run test:e2e
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-artifact@v4
         with:
+          name: prod-dist
           path: dist
+          retention-days: 1
 
   deploy:
     permissions:
-      pages: write
-      id-token: write
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+      contents: write
     runs-on: ubuntu-latest
     timeout-minutes: 5
     needs: build
     steps:
-      - id: deployment
-        uses: actions/deploy-pages@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: actions/download-artifact@v4
+        with:
+          name: prod-dist
+          path: dist
+      - name: Sync production bundle to gh-pages root
+        env:
+          DEPLOY_SHA: ${{ github.sha }}
+        run: node scripts/gh-pages-sync.mjs --mode prod --source dist --sha "$DEPLOY_SHA"
