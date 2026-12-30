@@ -1,7 +1,8 @@
 import type { ClientRpc, HostSnapshot } from '../engine/types';
 import { utf8ByteLength } from './base64url';
+import { logDiag, type CandidateStats } from './diagnostics';
 import { isClientRpc, isHostSnapshot } from './qrCodec';
-import { compressSdp, decompressSdp } from './sdpCodec';
+import { compressSdp, decompressSdp, inspectSdpCandidates } from './sdpCodec';
 import type { PeerConnectionStatus, SignalingProvider } from './transport';
 
 const DATA_CHANNEL_LABEL = 'confidence-rpc';
@@ -83,6 +84,7 @@ export class LocalWebRtcPeer {
   private closed = false;
   private isOfferer = false;
   private lastStatus: PeerConnectionStatus = 'idle';
+  private lastCandidateStats: CandidateStats | null = null;
 
   constructor(
     callbacks: LocalWebRtcCallbacks = {},
@@ -91,10 +93,31 @@ export class LocalWebRtcPeer {
     this.callbacks = callbacks;
     this.signaling = signaling;
     this.pc = new RTCPeerConnection({ iceServers: [] });
+    logDiag('info', 'webrtc', 'peer:created');
+
+    this.pc.onicegatheringstatechange = () => {
+      if (this.closed) return;
+      logDiag('info', 'webrtc', 'iceGatheringState', { state: this.pc.iceGatheringState });
+    };
+
+    this.pc.onsignalingstatechange = () => {
+      if (this.closed) return;
+      logDiag('info', 'webrtc', 'signalingState', { state: this.pc.signalingState });
+    };
+
+    this.pc.onicecandidateerror = (ev) => {
+      if (this.closed) return;
+      const errEv = ev as RTCPeerConnectionIceErrorEvent;
+      logDiag('warn', 'webrtc', 'iceCandidateError', {
+        errorCode: errEv.errorCode ?? null,
+        errorText: errEv.errorText ?? null,
+      });
+    };
 
     this.pc.onconnectionstatechange = () => {
       if (this.closed) return;
       const st = this.pc.connectionState;
+      logDiag(st === 'failed' ? 'warn' : 'info', 'webrtc', 'connectionState', { state: st });
       if (st === 'connected' && this.dc?.readyState === 'open') this.emitStatus('open');
       else if (st === 'connecting') this.emitStatus('connecting');
       else if (st === 'disconnected') this.emitStatus('disconnected');
@@ -105,6 +128,7 @@ export class LocalWebRtcPeer {
     this.pc.oniceconnectionstatechange = () => {
       if (this.closed) return;
       const st = this.pc.iceConnectionState;
+      logDiag(st === 'failed' ? 'warn' : 'info', 'webrtc', 'iceConnectionState', { state: st });
       if (st === 'failed') this.emitStatus('failed');
       else if (st === 'disconnected') this.emitStatus('disconnected');
     };
@@ -142,14 +166,17 @@ export class LocalWebRtcPeer {
     this.dc = channel;
     channel.onopen = () => {
       if (this.closed || this.dc !== channel) return;
+      logDiag('info', 'webrtc', 'datachannel:open', { label: channel.label });
       this.emitStatus('open');
     };
     channel.onclose = () => {
       if (this.closed || this.dc !== channel) return;
+      logDiag('info', 'webrtc', 'datachannel:close', { label: channel.label });
       this.emitStatus('closed');
     };
     channel.onerror = () => {
       if (this.closed || this.dc !== channel) return;
+      logDiag('warn', 'webrtc', 'datachannel:error', { label: channel.label });
       this.callbacks.onError?.(new Error('WebRTC DataChannel error.'));
       this.emitStatus('failed');
     };
@@ -176,8 +203,10 @@ export class LocalWebRtcPeer {
 
   async createOfferToken(): Promise<string> {
     if (this.closed) throw new Error('Peer closed.');
+    const t0 = Date.now();
     this.isOfferer = true;
     this.emitStatus('gathering');
+    logDiag('info', 'webrtc', 'offer:start');
     const channel = this.pc.createDataChannel(DATA_CHANNEL_LABEL, { ordered: true });
     this.attachDataChannel(channel);
 
@@ -191,13 +220,25 @@ export class LocalWebRtcPeer {
     if (!this.pc.localDescription) {
       throw new Error('Failed to gather local WebRTC offer.');
     }
+    const stats = inspectSdpCandidates(this.pc.localDescription.sdp ?? '');
+    this.lastCandidateStats = stats;
+    logDiag('info', 'webrtc', 'offer:ready', {
+      elapsedMs: Date.now() - t0,
+      keptUdpHost: stats.keptUdpHost,
+      ipv4Lan: stats.ipv4Lan,
+      mdnsLocal: stats.mdnsLocal,
+      loopbackFiltered: stats.loopbackFiltered,
+      tcpFiltered: stats.tcpFiltered,
+    });
     this.emitStatus('awaiting_peer');
     return this.signaling.encodeOffer(this.pc.localDescription);
   }
 
   async acceptOfferAndCreateAnswer(offerToken: string): Promise<string> {
     if (this.closed) throw new Error('Peer closed.');
+    const t0 = Date.now();
     this.emitStatus('gathering');
+    logDiag('info', 'webrtc', 'answer:start');
     const offerDesc = await this.signaling.decodeOffer(offerToken);
     if (offerDesc.type !== 'offer') {
       throw new Error('Expected a Host Offer QR (got Answer).');
@@ -216,6 +257,16 @@ export class LocalWebRtcPeer {
     if (!this.pc.localDescription) {
       throw new Error('Failed to gather local WebRTC answer.');
     }
+    const stats = inspectSdpCandidates(this.pc.localDescription.sdp ?? '');
+    this.lastCandidateStats = stats;
+    logDiag('info', 'webrtc', 'answer:ready', {
+      elapsedMs: Date.now() - t0,
+      keptUdpHost: stats.keptUdpHost,
+      ipv4Lan: stats.ipv4Lan,
+      mdnsLocal: stats.mdnsLocal,
+      loopbackFiltered: stats.loopbackFiltered,
+      tcpFiltered: stats.tcpFiltered,
+    });
     this.emitStatus('connecting');
     return this.signaling.encodeAnswer(this.pc.localDescription);
   }
@@ -223,6 +274,7 @@ export class LocalWebRtcPeer {
   async acceptAnswerToken(answerToken: string): Promise<void> {
     if (this.closed) throw new Error('Peer closed.');
     if (!this.isOfferer) throw new Error('Only the Host offerer can accept an Answer QR.');
+    logDiag('info', 'webrtc', 'acceptAnswer:start');
     const answerDesc = await this.signaling.decodeAnswer(answerToken);
     if (answerDesc.type !== 'answer') {
       throw new Error('Expected a Player Answer QR (got Offer).');
@@ -230,7 +282,20 @@ export class LocalWebRtcPeer {
     if (this.closed) throw new Error('Peer closed.');
     await this.pc.setRemoteDescription(answerDesc);
     if (this.closed) throw new Error('Peer closed.');
+    logDiag('info', 'webrtc', 'acceptAnswer:applied');
     this.emitStatus('connecting');
+  }
+
+  getDiagnostics(): {
+    candidateStats: CandidateStats | null;
+    iceState: string;
+    connectionState: string;
+  } {
+    return {
+      candidateStats: this.lastCandidateStats,
+      iceState: this.pc.iceConnectionState ?? 'unknown',
+      connectionState: this.pc.connectionState ?? 'unknown',
+    };
   }
 
   get isOpen(): boolean {

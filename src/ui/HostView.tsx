@@ -5,6 +5,7 @@ import {
   type RoomState,
   type RoundMode,
 } from '../engine/types';
+import { loadUserPreferences, saveUserPreferences } from '../protocol/preferences';
 import { useHostController } from '../session/hooks';
 import { PlayerBetTray, PlayerEstimateTray } from './PlayerTray';
 import { QrDisplayModal, QrScanModal } from './QrModal';
@@ -13,6 +14,7 @@ import { HostLobby } from './host/HostLobby';
 import { HostLockChecklist } from './host/HostLockChecklist';
 import { HostRevealBoard } from './host/HostRevealBoard';
 import { HostSeatsDrawer } from './host/HostSeatsDrawer';
+import { TableLeaderboardCard } from './host/TableLeaderboardCard';
 import { TableScoreboard } from './host/TableScoreboard';
 import { AlertBanner } from './shared/AlertBanner';
 import { ModeChoiceGrid } from './shared/ModeChoiceGrid';
@@ -23,10 +25,11 @@ import { useWakeLock } from './shared/useWakeLock';
 
 interface HostViewProps {
   initialState: RoomState;
+  onOpenDiagnostics?: () => void;
   onExit: () => void;
 }
 
-export function HostView({ initialState, onExit }: HostViewProps) {
+export function HostView({ initialState, onOpenDiagnostics, onExit }: HostViewProps) {
   const { controller, view } = useHostController(initialState);
   const { state, hostLocalPlayers, readerPlayer, lockedCount, allPlayersLocked, sortedStandings } =
     view;
@@ -37,17 +40,43 @@ export function HostView({ initialState, onExit }: HostViewProps) {
   const [syncQr, setSyncQr] = useState<{ title: string; subtitle?: string; value: string } | null>(
     null,
   );
+  const [enlargedJoinOpen, setEnlargedJoinOpen] = useState(false);
+  const [midGameRepairOpen, setMidGameRepairOpen] = useState(false);
+  const [confirmEndTable, setConfirmEndTable] = useState(false);
   const [seatsDrawerOpen, setSeatsDrawerOpen] = useState(false);
   const [correctAnswerInput, setCorrectAnswerInput] = useState('');
   const [correctNumberRaw, setCorrectNumberRaw] = useState('');
   const [confirmEmptyReveal, setConfirmEmptyReveal] = useState(false);
+
+  // Restore saved Wake Lock preference in Table Display mode
+  useEffect(() => {
+    if (!displayOnly || !wakeLock.supported) return;
+    if (loadUserPreferences().wakeLockEnabled && !wakeLock.enabled) {
+      wakeLock.toggle();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [displayOnly]);
+
+  // Auto-prepare the single unified Lobby Join QR whenever entering Lobby
+  useEffect(() => {
+    if (state.phase === 'lobby') {
+      void controller.prepareLobbyJoinQr();
+    }
+  }, [state.phase, controller]);
 
   // Reset answer draft fields cleanly on every round/phase change
   useEffect(() => {
     setCorrectAnswerInput('');
     setCorrectNumberRaw('');
     setConfirmEmptyReveal(false);
+    setConfirmEndTable(false);
   }, [state.round, state.phase, state.activeRound.mode]);
+
+  const handleToggleWakeLock = () => {
+    const nextEnabled = !wakeLock.enabled;
+    saveUserPreferences({ wakeLockEnabled: nextEnabled });
+    wakeLock.toggle();
+  };
 
   const openSyncQr = (title = 'Table State-Sync QR', subtitle?: string) => {
     setSyncQr({ title, subtitle, value: controller.encodeSyncQr() });
@@ -90,16 +119,22 @@ export function HostView({ initialState, onExit }: HostViewProps) {
     <div className="stack">
       <HostHeader
         roomId={state.roomId}
+        gameNumber={state.gameNumber || 1}
+        hasCompletedGames={state.completedGames.length > 0}
         round={state.round}
         totalRounds={state.config.totalRounds}
         phase={state.phase}
         readerPlayer={readerPlayer}
         displayOnly={displayOnly}
-        wakeLock={wakeLock}
+        wakeLock={{ ...wakeLock, toggle: handleToggleWakeLock }}
         onToggleDrawer={() => setSeatsDrawerOpen((v) => !v)}
       />
 
-      <AlertBanner banner={view.banner} onDismiss={() => controller.dismissBanner()} />
+      <AlertBanner
+        banner={view.banner}
+        onDismiss={() => controller.dismissBanner()}
+        onOpenDiagnostics={onOpenDiagnostics}
+      />
 
       {seatsDrawerOpen && (
         <HostSeatsDrawer
@@ -111,6 +146,7 @@ export function HostView({ initialState, onExit }: HostViewProps) {
           onAddLocalPlayer={(name, color) => controller.addLocalPlayer(name, color)}
           onPairWebRtc={() => {
             setSeatsDrawerOpen(false);
+            setMidGameRepairOpen(true);
             void controller.startWebRtcPairing();
           }}
           onShowSyncQr={() => openSyncQr('State-Sync QR')}
@@ -124,18 +160,31 @@ export function HostView({ initialState, onExit }: HostViewProps) {
       {state.phase === 'lobby' && (
         <HostLobby
           state={state}
-          onPairWebRtc={() => void controller.startWebRtcPairing()}
-          onScanQrJoin={() => setScanRpcOpen(true)}
-          onShowRoomQr={() =>
+          joinQr={view.lobbyJoinQr}
+          onRefreshJoinQr={() => void controller.prepareLobbyJoinQr(true)}
+          onEnlargeJoinQr={() => setEnlargedJoinOpen(true)}
+          onScanReturnQr={() => setScanRpcOpen(true)}
+          onShowSyncQr={() =>
             openSyncQr(
-              'Lobby Room QR',
-              'Scan with a phone camera to open the app with this Room Code pre-filled, or scan in-app.',
+              'Table Sync / Room QR',
+              'Scan with a phone camera to open the app with this Table Code pre-filled, or scan in-app.',
             )
           }
           onAddLocalPlayer={(name, color) => controller.addLocalPlayer(name, color)}
-          onRemoveLocalPlayer={(id) => controller.removeLocalPlayer(id)}
-          onApplyTokens={(csv) => controller.updateTokensFromText(csv)}
+          onRemovePlayer={(id) => controller.removePlayerInLobby(id)}
+          onApplyTokens={(csv) => {
+            const ok = controller.updateTokensFromText(csv);
+            if (ok) {
+              const latest = controller.getViewSnapshot().state.config;
+              saveUserPreferences({
+                tokenValues: latest.tokenValues,
+                totalRounds: latest.totalRounds,
+              });
+            }
+            return ok;
+          }}
           onStartGame={() => controller.startGame()}
+          onOpenDiagnostics={onOpenDiagnostics}
         />
       )}
 
@@ -410,47 +459,107 @@ export function HostView({ initialState, onExit }: HostViewProps) {
         )}
 
       {state.phase === 'finished' && (
-        <StandingsCard
-          standings={sortedStandings}
-          actionLabel="Start New Table"
-          onAction={() => {
-            controller.resetAndClear();
-            onExit();
-          }}
-        >
-          <details>
-            <summary>Round history ({state.history.length} rounds)</summary>
-            <div className="stack" style={{ marginTop: 8 }}>
-              {state.history.map((rec) => {
-                const overrides = Object.values(rec.outcomes).filter((o) => o.overridden).length;
-                return (
-                  <div key={rec.round} className="card-subtle">
-                    <div className="row-between">
-                      <strong>
-                        R{rec.round} · {ROUND_MODE_LABELS[rec.mode]}
-                      </strong>
-                      <span className="pill">Ans: {rec.correctAnswer}</span>
-                    </div>
-                    {overrides > 0 && (
-                      <span className="pill pill-warn">
-                        🤝 {overrides} Friendship Override{overrides === 1 ? '' : 's'}
-                      </span>
-                    )}
-                  </div>
-                );
-              })}
+        <div className="stack">
+          <StandingsCard
+            standings={sortedStandings}
+            actionLabel={`Play Game ${(state.gameNumber || 1) + 1} (Keep Players)`}
+            onAction={() => controller.startNextGame()}
+          >
+            <div className="grid-2">
+              <button type="button" onClick={() => controller.returnToTableLobby()}>
+                Back to Table Lobby
+              </button>
+              {confirmEndTable ? (
+                <div className="row" style={{ gap: 6 }}>
+                  <button
+                    type="button"
+                    className="btn-sm"
+                    onClick={() => setConfirmEndTable(false)}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-sm btn-danger"
+                    onClick={() => {
+                      controller.resetAndClear();
+                      onExit();
+                    }}
+                  >
+                    Confirm End
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  className="btn-danger"
+                  onClick={() => setConfirmEndTable(true)}
+                >
+                  End Table
+                </button>
+              )}
             </div>
-          </details>
-        </StandingsCard>
+            <details>
+              <summary>Round history ({state.history.length} rounds)</summary>
+              <div className="stack" style={{ marginTop: 8 }}>
+                {state.history.map((rec) => {
+                  const overrides = Object.values(rec.outcomes).filter((o) => o.overridden).length;
+                  return (
+                    <div key={rec.round} className="card-subtle">
+                      <div className="row-between">
+                        <strong>
+                          R{rec.round} · {ROUND_MODE_LABELS[rec.mode]}
+                        </strong>
+                        <span className="pill">Ans: {rec.correctAnswer}</span>
+                      </div>
+                      {overrides > 0 && (
+                        <span className="pill pill-warn">
+                          🤝 {overrides} Friendship Override{overrides === 1 ? '' : 's'}
+                        </span>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </details>
+          </StandingsCard>
+
+          <TableLeaderboardCard
+            players={state.players}
+            completedGames={state.completedGames}
+          />
+        </div>
       )}
 
-      {/* Non-stacked pairing modals: Step 1 Display closes before Step 2 Scan opens */}
+      {/* Enlarged Lobby Join QR */}
       <QrDisplayModal
-        open={view.pairingStep === 'show_offer' && Boolean(view.pendingPairing)}
-        title="Pair WebRTC Device (1/2)"
-        subtitle="Have the player scan this QR with their phone camera (or in-app) to open and join, then tap Step 2 below."
+        open={enlargedJoinOpen}
+        title="Table Join QR"
+        subtitle="Friends scan with their phone camera, confirm their name, and show their single Return QR back to you."
+        value={view.lobbyJoinQr.value}
+        onClose={() => setEnlargedJoinOpen(false)}
+        primaryActionLabel="Scan Player's Return QR"
+        onPrimaryAction={() => {
+          setEnlargedJoinOpen(false);
+          setScanRpcOpen(true);
+        }}
+      />
+
+      {/* Mid-game re-pair modal (explicitly opened from Seats & Sync drawer) */}
+      <QrDisplayModal
+        open={
+          midGameRepairOpen &&
+          state.phase !== 'lobby' &&
+          view.pairingStep === 'show_offer' &&
+          Boolean(view.pendingPairing?.offerQrValue)
+        }
+        title="Re-pair Live Wi-Fi (1/2)"
+        subtitle="Have the player scan this QR with their phone camera (or in-app), then tap Step 2 below."
         value={view.pendingPairing?.offerQrValue ?? ''}
-        onClose={() => controller.cancelWebRtcPairing()}
+        onClose={() => {
+          setMidGameRepairOpen(false);
+          controller.cancelWebRtcPairing();
+        }}
         primaryActionLabel="Step 2: Scan Answer QR"
         onPrimaryAction={() => controller.openAnswerScanner()}
       />
@@ -459,16 +568,20 @@ export function HostView({ initialState, onExit }: HostViewProps) {
         open={view.pairingStep === 'scan_answer'}
         title="Scan Player Answer QR (2/2)"
         subtitle="Point at the Answer QR displayed on the player's phone."
-        onScan={(raw) => controller.acceptPairingAnswer(raw)}
+        onScan={async (raw) => {
+          const err = await controller.acceptPairingAnswer(raw);
+          if (!err) setMidGameRepairOpen(false);
+          return err;
+        }}
         onClose={() => controller.backToOfferDisplay()}
       />
 
       <QrScanModal
         open={scanRpcOpen}
         title="Scan Player QR"
-        subtitle="Accepts Join QRs, single bets, or batched multi-seat phone QRs."
-        onScan={(raw) => {
-          const err = controller.ingestClientQr(raw);
+        subtitle="Accepts combined Return QRs, Offline QR joins, single picks, or batched phone picks."
+        onScan={async (raw) => {
+          const err = await controller.ingestReturnOrClientQr(raw);
           if (!err) setScanRpcOpen(false);
           return err;
         }}

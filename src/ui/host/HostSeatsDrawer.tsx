@@ -55,9 +55,9 @@ export function HostSeatsDrawer({
                         : 'Host phone'
                       : dev?.transport === 'webrtc'
                         ? dev.connected
-                          ? 'Local Wi-Fi (connected)'
-                          : 'Local Wi-Fi (offline)'
-                        : 'QR-RPC'}
+                          ? 'Live Wi-Fi (connected)'
+                          : 'Live Wi-Fi (offline)'
+                        : 'Offline QR'}
                   </div>
                 </div>
               </div>
