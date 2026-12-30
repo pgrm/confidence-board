@@ -1001,6 +1001,15 @@ export function applyClientRpc(
     return { state, accepted: false, error: 'Unknown device. Join the lobby first.' };
   }
   const device = state.devices[rpc.deviceId]!;
+  const hostGameNum = state.gameNumber || 1;
+  const rpcGameNum = rpc.gameNumber ?? 1;
+  if (rpcGameNum !== hostGameNum) {
+    return {
+      state,
+      accepted: false,
+      error: `Game mismatch (got Game ${rpcGameNum}, host is on Game ${hostGameNum}). Scan the Host Sync QR to sync for Game ${hostGameNum}.`,
+    };
+  }
   if (rpc.round !== state.round) {
     return {
       state,

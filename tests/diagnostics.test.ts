@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   anonymizeHostAddress,
   buildGitHubBugReportUrl,
@@ -220,20 +220,48 @@ describe('diagnostics & root-cause classifier', () => {
       });
     }
 
-    // Corrupt localStorage recovery
+    // Cold-start corrupt localStorage recovery via fresh module instance (no clearDiagnostics first)
     localStorage.setItem('cb_diag_log_v1', '{broken');
     localStorage.setItem('cb_diag_latest_v1', JSON.stringify({ code: 'NOT_REAL' }));
-    clearDiagnostics();
-    expect(getDiagnosticEvents()).toEqual([]);
-    expect(getLatestDiagnosis()).toBeNull();
+    vi.resetModules();
+    const freshDiag = await import('../src/protocol/diagnostics');
+    expect(freshDiag.getDiagnosticEvents()).toEqual([]);
+    expect(freshDiag.getLatestDiagnosis()).toBeNull();
+    freshDiag.clearDiagnostics();
 
-    // Very long rawError still keeps GitHub Issue URL <= 2000 chars
+    // Very long rawError is recorded and included in decoded report body while URL stays <= 2000 chars
     const longDiag = classifyConnectionFailure({
       webrtcSupported: true,
       stage: 'sdp_or_api',
       errorMessage: 'E'.repeat(1800),
     });
+    recordDiagnosis(longDiag);
     const url = buildGitHubBugReportUrl(longDiag, { role: 'host', roomId: 'ABCDEF' });
     expect(url.length).toBeLessThanOrEqual(2000);
+    const longBody = new URL(url).searchParams.get('body') ?? '';
+    expect(longBody).toContain('EEEEEEEE');
+  });
+
+  it('redacts compressed IPv6 addresses while leaving std::option and 12:34:56 unchanged', () => {
+    const diag = classifyConnectionFailure({
+      webrtcSupported: true,
+      stage: 'sdp_or_api',
+      errorMessage:
+        'Connect failed for fe80::1234, 2001:db8::1, 2001:db8:1::, fe80::1c2a:3b4c:5d6e:7f80 at 12:34:56 (std::option)',
+    });
+    recordDiagnosis(diag);
+
+    const report = formatDiagnosticReport({ role: 'player', roomId: 'ABCDEF' });
+    const body = new URL(buildGitHubBugReportUrl(diag, { role: 'player', roomId: 'ABCDEF' }))
+      .searchParams.get('body') ?? '';
+
+    for (const out of [report, body]) {
+      expect(out).not.toContain('fe80::1234');
+      expect(out).not.toContain('2001:db8::1');
+      expect(out).not.toContain('2001:db8:1::');
+      expect(out).not.toContain('fe80::1c2a:3b4c:5d6e:7f80');
+      expect(out).toContain('12:34:56');
+      expect(out).toContain('std::option');
+    }
   });
 });

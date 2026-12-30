@@ -132,6 +132,7 @@ function packMessage(msg: ClientRpc | HostSnapshot): unknown {
         msg.seq,
         msg.entries.map((x) => [x.playerId, x.value, x.display]),
         auth,
+        ...(msg.gameNumber !== undefined ? [msg.gameNumber] : []),
       ];
     }
     return [
@@ -142,6 +143,7 @@ function packMessage(msg: ClientRpc | HostSnapshot): unknown {
       msg.seq,
       msg.entries.map((x) => [x.playerId, x.choice, x.token]),
       auth,
+      ...(msg.gameNumber !== undefined ? [msg.gameNumber] : []),
     ];
   }
 
@@ -282,8 +284,8 @@ function unpackMessage(raw: unknown): ClientRpc | HostSnapshot {
   }
 
   if (kind === 'e') {
-    if (raw.length < 6 || raw.length > 7) throw new Error('Invalid SUBMIT_ESTIMATES tuple.');
-    const [, roomId, deviceId, round, seq, entries, authRaw] = raw;
+    if (raw.length < 6 || raw.length > 8) throw new Error('Invalid SUBMIT_ESTIMATES tuple.');
+    const [, roomId, deviceId, round, seq, entries, authRaw, gameNumRaw] = raw;
     if (typeof roomId !== 'string' || !roomId || roomId.length > 12) {
       throw new Error('Invalid roomId in SUBMIT_ESTIMATES.');
     }
@@ -297,11 +299,15 @@ function unpackMessage(raw: unknown): ClientRpc | HostSnapshot {
     if (authToken !== undefined && (typeof authToken !== 'string' || authToken.length > 64)) {
       throw new Error('Invalid authToken in SUBMIT_ESTIMATES.');
     }
+    if (gameNumRaw !== undefined && !isSafeInt(gameNumRaw, 1)) {
+      throw new Error('Invalid gameNumber in SUBMIT_ESTIMATES.');
+    }
 
     return {
       v: 1,
       roomId,
       deviceId,
+      ...(gameNumRaw !== undefined ? { gameNumber: gameNumRaw } : {}),
       round,
       seq,
       ...(authToken ? { authToken } : {}),
@@ -320,8 +326,8 @@ function unpackMessage(raw: unknown): ClientRpc | HostSnapshot {
   }
 
     if (kind === 'b') {
-    if (raw.length < 6 || raw.length > 7) throw new Error('Invalid SUBMIT_BETS tuple.');
-    const [, roomId, deviceId, round, seq, entries, authRaw] = raw;
+    if (raw.length < 6 || raw.length > 8) throw new Error('Invalid SUBMIT_BETS tuple.');
+    const [, roomId, deviceId, round, seq, entries, authRaw, gameNumRaw] = raw;
     if (typeof roomId !== 'string' || !roomId || roomId.length > 12) {
       throw new Error('Invalid roomId in SUBMIT_BETS.');
     }
@@ -335,11 +341,15 @@ function unpackMessage(raw: unknown): ClientRpc | HostSnapshot {
     if (authToken !== undefined && (typeof authToken !== 'string' || authToken.length > 64)) {
       throw new Error('Invalid authToken in SUBMIT_BETS.');
     }
+    if (gameNumRaw !== undefined && !isSafeInt(gameNumRaw, 1)) {
+      throw new Error('Invalid gameNumber in SUBMIT_BETS.');
+    }
 
     return {
       v: 1,
       roomId,
       deviceId,
+      ...(gameNumRaw !== undefined ? { gameNumber: gameNumRaw } : {}),
       round,
       seq,
       ...(authToken ? { authToken } : {}),
@@ -867,6 +877,7 @@ export function isClientRpc(msg: unknown): msg is ClientRpc {
   }
 
   if (type === 'SUBMIT_ESTIMATES') {
+    if (msg['gameNumber'] !== undefined && !isSafeInt(msg['gameNumber'], 1)) return false;
     if (!isSafeInt(msg['round'], 1)) return false;
     const entries = msg['entries'];
     if (!Array.isArray(entries) || entries.length === 0 || entries.length > MAX_SEATS_PER_DEVICE) {
@@ -883,6 +894,7 @@ export function isClientRpc(msg: unknown): msg is ClientRpc {
   }
 
   if (type === 'SUBMIT_BETS') {
+    if (msg['gameNumber'] !== undefined && !isSafeInt(msg['gameNumber'], 1)) return false;
     if (!isSafeInt(msg['round'], 1)) return false;
     const entries = msg['entries'];
     if (!Array.isArray(entries) || entries.length === 0 || entries.length > MAX_SEATS_PER_DEVICE) {

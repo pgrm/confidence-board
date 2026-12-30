@@ -284,5 +284,31 @@ describe('qrCodec W1 minimal SDP compression', () => {
     expect(isClientRpc({ v: 1, roomId: 'ABC', deviceId: 'd_1', seq: 1, round: 0, type: 'SUBMIT_BETS', entries: [] })).toBe(false);
     expect(isClientRpc({ v: 1, roomId: 'ABC', deviceId: 'd_1', seq: 1, round: 1, type: 'SUBMIT_ESTIMATES', entries: [] })).toBe(false);
     expect(isHostSnapshot({ ...snap, reveal: { correctAnswer: 'TRUE', outcomes: { bad: { choice: 'TRUE', token: -1, correct: true, overridden: false } } } })).toBe(false);
+
+    // gameNumber round-trip on SUBMIT_BETS & SUBMIT_ESTIMATES + invalid gameNumber rejection
+    const g2Bet = {
+      v: 1 as const,
+      roomId: 'ABC123',
+      deviceId: 'd_1',
+      gameNumber: 2,
+      round: 1,
+      seq: 3,
+      type: 'SUBMIT_BETS' as const,
+      entries: [{ playerId: 'p_1', choice: 'TRUE', token: 5 }],
+    };
+    const g2Est = {
+      v: 1 as const,
+      roomId: 'ABC123',
+      deviceId: 'd_1',
+      gameNumber: 2,
+      round: 2,
+      seq: 4,
+      type: 'SUBMIT_ESTIMATES' as const,
+      entries: [{ playerId: 'p_1', value: 42, display: '42' }],
+    };
+    expect(decodeRpcQr(encodeRpcQr(g2Bet))).toEqual(g2Bet);
+    expect(decodeRpcQr(encodeRpcQr(g2Est))).toEqual(g2Est);
+    expect(isClientRpc({ ...g2Bet, gameNumber: 0 })).toBe(false);
+    expect(isClientRpc({ ...g2Est, gameNumber: 0 })).toBe(false);
   });
 });

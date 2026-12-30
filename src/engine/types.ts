@@ -249,6 +249,7 @@ export interface SubmitEstimatesRpc {
   v: 1;
   roomId: string;
   deviceId: string;
+  gameNumber?: number;
   round: number;
   seq: number;
   authToken?: string;
@@ -260,6 +261,7 @@ export interface SubmitBetsRpc {
   v: 1;
   roomId: string;
   deviceId: string;
+  gameNumber?: number;
   round: number;
   seq: number;
   authToken?: string;

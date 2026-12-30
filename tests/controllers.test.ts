@@ -1373,4 +1373,48 @@ describe('PlayerController deep module', () => {
       vi.useRealTimers();
     }
   });
+
+  it('invalidates pending joinUnified() when seats or pendingOffer change without clicking Skip Wi-Fi', async () => {
+    const storage = createMemoryStorage();
+    let resolveAnswer!: (tok: string) => void;
+    const factory: PeerFactory = {
+      isSupported: () => true,
+      create: (callbacks) => {
+        const p = new FakePeer(callbacks);
+        p.acceptOfferAndCreateAnswer = () =>
+          new Promise<string>((resolve) => {
+            resolveAnswer = resolve;
+          });
+        return p;
+      },
+    };
+
+    // Case 1: adding a seat cancels pending join so late completion cannot drop the 2nd seat
+    const p1 = new PlayerController(createDefaultPlayerSession(), { storage, peers: factory });
+    p1.setPendingOffer({ token: 'W1:OFFER1', roomId: 'ROOM11' });
+    p1.updateSeatDraft(0, { name: 'Dana' });
+    const pending1 = p1.joinUnified();
+
+    p1.addSeatDraft();
+    p1.updateSeatDraft(1, { name: 'Eli' });
+    resolveAnswer('W1:LATE1');
+    expect(await pending1).toBeNull();
+    expect(p1.getViewSnapshot().session.seats).toHaveLength(2);
+    expect(p1.getViewSnapshot().session.joined).toBe(false);
+    p1.dispose();
+
+    // Case 2: staging a new room offer cancels pending join so late completion cannot revert room
+    const p2 = new PlayerController(createDefaultPlayerSession(), { storage, peers: factory });
+    p2.setPendingOffer({ token: 'W1:OFFER1', roomId: 'ROOM11' });
+    p2.updateSeatDraft(0, { name: 'Dana' });
+    const pending2 = p2.joinUnified();
+
+    p2.setPendingOffer({ token: 'W1:OFFER2', roomId: 'ROOM22' });
+    resolveAnswer('W1:LATE2');
+    expect(await pending2).toBeNull();
+    expect(p2.getViewSnapshot().session.roomId).toBe('ROOM22');
+    expect(p2.getViewSnapshot().pendingOffer?.roomId).toBe('ROOM22');
+    expect(p2.getViewSnapshot().session.joined).toBe(false);
+    p2.dispose();
+  });
 });

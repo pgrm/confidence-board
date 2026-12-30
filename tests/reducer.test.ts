@@ -447,11 +447,27 @@ describe('room reducer & RPC engine', () => {
     expect(staleReplay.duplicate).toBe(true);
     expect(staleReplay.state.activeRound.bets['p_bob']).toBeUndefined();
 
-    // Game 2 Round 1: a new increasing seq=3 submission is accepted.
-    const g2Bet = applyClientRpc(staleReplay.state, {
+    // Game 2 Round 1: an UNPROCESSED Game 1 pick (seq=99, omitted/legacy gameNumber=1) is rejected!
+    const unprocessedG1 = applyClientRpc(staleReplay.state, {
       v: 1,
       roomId: state.roomId,
       deviceId: 'd_bob',
+      round: 1,
+      seq: 99,
+      authToken: 'secret_bob_1234',
+      type: 'SUBMIT_BETS',
+      entries: [{ playerId: 'p_bob', choice: 'TRUE', token: 5 }],
+    });
+    expect(unprocessedG1.accepted).toBe(false);
+    expect(unprocessedG1.error).toMatch(/Game mismatch.*Host Sync QR/i);
+    expect(unprocessedG1.state.activeRound.bets['p_bob']).toBeUndefined();
+
+    // Game 2 Round 1: a new increasing seq=3 submission bound to gameNumber=2 is accepted.
+    const g2Bet = applyClientRpc(unprocessedG1.state, {
+      v: 1,
+      roomId: state.roomId,
+      deviceId: 'd_bob',
+      gameNumber: 2,
       round: 1,
       seq: 3,
       authToken: 'secret_bob_1234',

@@ -344,6 +344,9 @@ export class PlayerController {
 
   setRoomId(roomId: string): void {
     const nextRoom = roomId.toUpperCase().slice(0, 6);
+    if (!this.session.joined && nextRoom !== this.session.roomId) {
+      this.cancelPendingJoinAttempt();
+    }
     if (
       this.pendingOffer?.roomId &&
       this.pendingOffer.roomId.toUpperCase() !== nextRoom
@@ -370,6 +373,7 @@ export class PlayerController {
 
   addSeatDraft(): void {
     if (this.session.joined || this.session.seats.length >= MAX_SEATS_PER_DEVICE) return;
+    this.cancelPendingJoinAttempt();
     const nextColor = PLAYER_COLORS[(this.session.seats.length + 1) % PLAYER_COLORS.length]!;
     const nextSeats = [
       ...this.session.seats,
@@ -385,6 +389,7 @@ export class PlayerController {
   updateSeatDraft(idx: number, patch: Partial<PlayerSeatDraft>): void {
     if (this.session.joined) return;
     if (idx < 0 || idx >= this.session.seats.length) return;
+    this.cancelPendingJoinAttempt();
     const next = [...this.session.seats];
     const sanitizedPatch: Partial<PlayerSeatDraft> =
       patch.name !== undefined
@@ -397,6 +402,7 @@ export class PlayerController {
 
   removeSeatDraft(idx: number): void {
     if (this.session.joined || this.session.seats.length <= 1) return;
+    this.cancelPendingJoinAttempt();
     const nextSeats = this.session.seats.filter((_, i) => i !== idx);
     this.persistSeatPrefs(nextSeats);
     this.updateSession({
@@ -864,6 +870,17 @@ export class PlayerController {
     }
   }
 
+  private cancelPendingJoinAttempt(): void {
+    this.joinAttemptGen++;
+    if (this.peer && !this.peer.isOpen) {
+      this.clearConnectTimer();
+      const pendingPeer = this.peer;
+      this.peer = null;
+      this.rtcStatus = 'idle';
+      pendingPeer.close();
+    }
+  }
+
   joinViaQr(): QrPayload | null {
     const cleanRoom = this.session.roomId.trim().toUpperCase();
     if (!cleanRoom) {
@@ -888,14 +905,7 @@ export class PlayerController {
       seats: cleanSeats,
       ...(clearPreJoinSnap ? { snapshot: null } : {}),
     };
-    this.joinAttemptGen++;
-    if (this.peer && !this.peer.isOpen) {
-      this.clearConnectTimer();
-      const pendingPeer = this.peer;
-      this.peer = null;
-      this.rtcStatus = 'idle';
-      pendingPeer.close();
-    }
+    this.cancelPendingJoinAttempt();
     this.pendingOffer = null;
     this.pendingSync = null;
     this.session = nextSession;
@@ -912,6 +922,9 @@ export class PlayerController {
   }
 
   setPendingOffer(offer: { token: string; roomId?: string } | null): void {
+    if (!this.session.joined) {
+      this.cancelPendingJoinAttempt();
+    }
     this.pendingOffer = offer
       ? offer.roomId
         ? { token: offer.token.trim(), roomId: offer.roomId.trim().toUpperCase() }
@@ -1190,6 +1203,7 @@ export class PlayerController {
       v: 1,
       roomId: this.session.roomId,
       deviceId: this.session.deviceId,
+      gameNumber: this.session.snapshot?.gameNumber ?? 1,
       round: view.activeRound,
       seq: this.nextSeq(),
       authToken: this.session.authToken,
@@ -1235,6 +1249,7 @@ export class PlayerController {
       v: 1,
       roomId: this.session.roomId,
       deviceId: this.session.deviceId,
+      gameNumber: this.session.snapshot?.gameNumber ?? 1,
       round: view.activeRound,
       seq: this.nextSeq(),
       authToken: this.session.authToken,
