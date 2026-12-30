@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'react';
+import { forceRefreshLatestVersion } from '../../protocol/appUpdate';
 import {
   buildGitHubBugReportUrl,
   clearDiagnostics,
@@ -32,6 +33,8 @@ export function DiagnosticsModal({
   const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle');
   const [logOpen, setLogOpen] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
+  const [confirmRefresh, setConfirmRefresh] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const [prefsReset, setPrefsReset] = useState(false);
 
   useEffect(() => {
@@ -41,6 +44,8 @@ export function DiagnosticsModal({
       setCopyState('idle');
       setLogOpen(false);
       setConfirmReset(false);
+      setConfirmRefresh(false);
+      setRefreshing(false);
       setPrefsReset(false);
       dialog.showModal();
     }
@@ -187,17 +192,50 @@ export function DiagnosticsModal({
             </div>
           </details>
 
-          <div className="row-between" style={{ flexWrap: 'wrap' }}>
-            <button
-              type="button"
-              className="btn-sm"
-              onClick={() => {
-                clearDiagnostics();
-                setTick((n) => n + 1);
-              }}
-            >
-              Clear Logs
-            </button>
+          <div className="row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
+            <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="btn-sm"
+                onClick={() => {
+                  clearDiagnostics();
+                  setTick((n) => n + 1);
+                }}
+              >
+                Clear Logs
+              </button>
+              {confirmRefresh ? (
+                <>
+                  <button
+                    type="button"
+                    className="btn-sm btn-primary"
+                    disabled={refreshing}
+                    onClick={() => {
+                      setRefreshing(true);
+                      void forceRefreshLatestVersion().catch(() => setRefreshing(false));
+                    }}
+                  >
+                    {refreshing ? 'Refreshing...' : 'Confirm Refresh'}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-sm"
+                    disabled={refreshing}
+                    onClick={() => setConfirmRefresh(false)}
+                  >
+                    Cancel
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  className="btn-sm"
+                  onClick={() => setConfirmRefresh(true)}
+                >
+                  ↻ Force Refresh App
+                </button>
+              )}
+            </div>
             {confirmReset ? (
               <div className="row" style={{ gap: 6 }}>
                 <button

@@ -204,6 +204,7 @@ export function PlayerView({
                 ? () => setEditingProfiles((v) => !v)
                 : undefined
             }
+            onConnectWifi={!needsReconnect ? openWebRtcScanner : undefined}
             onScanSync={() => setScanSyncOpen(true)}
             onLeave={handleLeave}
           />
@@ -584,8 +585,13 @@ export function PlayerView({
       <QrScanModal
         open={scanSyncOpen}
         title="Scan Host Sync QR"
-        subtitle="Syncs current round, scores, used tokens, and Number Line slots."
-        onScan={(raw) => {
+        subtitle="Syncs current round, scores, used tokens, and Number Line slots — or upgrades to Live Wi-Fi if you scan a Join QR."
+        onScan={async (raw) => {
+          if (extractOfferPayload(raw)) {
+            const err = await controller.acceptOfferQr(raw);
+            if (!err) setScanSyncOpen(false);
+            return err;
+          }
           const err = controller.ingestHostSyncQr(raw);
           if (!err) setScanSyncOpen(false);
           return err;

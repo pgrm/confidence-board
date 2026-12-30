@@ -9,6 +9,7 @@ interface PlayerConnectionBarProps {
   ownedSeats: OwnedSeatView[];
   wakeLock?: WakeLockState;
   onEditProfile?: () => void;
+  onConnectWifi?: () => void;
   onScanSync: () => void;
   onLeave: () => void;
 }
@@ -21,6 +22,7 @@ export function PlayerConnectionBar({
   ownedSeats,
   wakeLock,
   onEditProfile,
+  onConnectWifi,
   onScanSync,
   onLeave,
 }: PlayerConnectionBarProps) {
@@ -47,6 +49,11 @@ export function PlayerConnectionBar({
               onClick={wakeLock.toggle}
             >
               {wakeLock.active ? 'Keep Awake: On' : 'Keep Awake: Off'}
+            </button>
+          )}
+          {!isRtcOpen && onConnectWifi && (
+            <button type="button" className="btn-sm btn-primary" onClick={onConnectWifi}>
+              📶 Connect Wi-Fi
             </button>
           )}
           <button type="button" className="btn-sm" onClick={onScanSync}>

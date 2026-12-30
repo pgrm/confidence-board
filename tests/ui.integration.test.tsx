@@ -968,4 +968,204 @@ describe('UI integration flows', () => {
       Reflect.deleteProperty(navigator, 'wakeLock');
     }
   });
+
+  it('shows Connect Wi-Fi only in Offline QR mode and force-refreshes app while preserving hash and localStorage', async () => {
+    const user = userEvent.setup();
+    const { forceRefreshLatestVersion } = await import('../src/protocol/appUpdate');
+
+    // 1. PlayerConnectionBar shows Connect Wi-Fi when !isRtcOpen and hides it when isRtcOpen
+    const offlineSess = createDefaultPlayerSession();
+    offlineSess.roomId = 'WIFI01';
+    offlineSess.joined = true;
+    offlineSess.transport = 'qr';
+    const offlineCtrl = new PlayerController(offlineSess);
+    const offSpy = vi.spyOn(sessionHooks, 'usePlayerController').mockReturnValue({
+      controller: offlineCtrl,
+      view: { ...offlineCtrl.getViewSnapshot(), rtcStatus: 'idle', isRtcOpen: false, needsReconnect: false },
+    });
+    try {
+      const r1 = render(<PlayerView initialSession={offlineSess} onExit={() => {}} />);
+      expect(screen.getByRole('button', { name: /Connect Wi-Fi/ })).toBeInTheDocument();
+      r1.unmount();
+
+      offSpy.mockReturnValue({
+        controller: offlineCtrl,
+        view: { ...offlineCtrl.getViewSnapshot(), rtcStatus: 'open', isRtcOpen: true, needsReconnect: false },
+      });
+      const r2 = render(<PlayerView initialSession={offlineSess} onExit={() => {}} />);
+      expect(screen.queryByRole('button', { name: /Connect Wi-Fi/ })).not.toBeInTheDocument();
+      r2.unmount();
+    } finally {
+      offSpy.mockRestore();
+      offlineCtrl.dispose();
+    }
+
+    // 2. Top-bar Force Refresh button shows confirmation with running version and Cancel
+    const r3 = render(<App />);
+    const refreshBtn = screen.getByRole('button', { name: 'Force refresh latest version' });
+    await user.click(refreshBtn);
+    const region = screen.getByRole('region', { name: 'Force Refresh Confirmation' });
+    expect(region).toHaveTextContent(/clear app cache and force reload/i);
+    expect(within(region).getByRole('button', { name: /Force Refresh Now/ })).toBeInTheDocument();
+    await user.click(within(region).getByRole('button', { name: 'Cancel' }));
+    expect(screen.queryByRole('region', { name: 'Force Refresh Confirmation' })).not.toBeInTheDocument();
+    r3.unmount();
+
+    // 3. forceRefreshLatestVersion unregisters SW, clears caches, keeps localStorage & hash
+    localStorage.setItem('cb_keep_me', 'yes');
+    const unregister = vi.fn(async () => true);
+    const getRegistrations = vi.fn(async () => [{ unregister }]);
+    const cacheDelete = vi.fn(async () => true);
+    const cacheKeys = vi.fn(async () => ['workbox-precache-v2']);
+    const replaceSpy = vi.fn();
+
+    const origSwDesc = Object.getOwnPropertyDescriptor(navigator, 'serviceWorker');
+    const origCaches = (globalThis as { caches?: unknown }).caches;
+    const origLocation = window.location;
+    Object.defineProperty(navigator, 'serviceWorker', {
+      configurable: true,
+      value: { getRegistrations },
+    });
+    Object.defineProperty(globalThis, 'caches', {
+      configurable: true,
+      value: { keys: cacheKeys, delete: cacheDelete },
+    });
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: {
+        href: 'https://pgrm.github.io/confidence-board/#r=ABC123&w=W1:TEST',
+        replace: replaceSpy,
+      },
+    });
+    try {
+      await forceRefreshLatestVersion();
+      expect(getRegistrations).toHaveBeenCalledTimes(1);
+      expect(unregister).toHaveBeenCalledTimes(1);
+      expect(cacheKeys).toHaveBeenCalledTimes(1);
+      expect(cacheDelete).toHaveBeenCalledWith('workbox-precache-v2');
+      expect(localStorage.getItem('cb_keep_me')).toBe('yes');
+      expect(replaceSpy).toHaveBeenCalledTimes(1);
+      const nextUrl = String(replaceSpy.mock.calls[0]![0]);
+      expect(nextUrl).toMatch(/[?&]_v=\d+/);
+      expect(nextUrl).toContain('#r=ABC123&w=W1:TEST');
+    } finally {
+      if (origSwDesc) Object.defineProperty(navigator, 'serviceWorker', origSwDesc);
+      else Reflect.deleteProperty(navigator, 'serviceWorker');
+      if (origCaches !== undefined) {
+        Object.defineProperty(globalThis, 'caches', { configurable: true, value: origCaches });
+      } else {
+        Reflect.deleteProperty(globalThis, 'caches');
+      }
+      Object.defineProperty(window, 'location', { configurable: true, value: origLocation });
+      localStorage.removeItem('cb_keep_me');
+    }
+  });
+
+  it('routes Offer QRs scanned inside Scan Host Sync QR modal and watches SW updates safely', async () => {
+    const user = userEvent.setup();
+    const { watchServiceWorkerUpdates } = await import('../src/protocol/appUpdate');
+
+    // 1. Scanning an Offer QR inside Scan Host Sync QR modal delegates to acceptOfferQr
+    const sess = createDefaultPlayerSession();
+    sess.roomId = 'SYNC99';
+    sess.joined = true;
+    sess.transport = 'qr';
+    const ctrl = new PlayerController(sess);
+    const acceptOfferSpy = vi.spyOn(ctrl, 'acceptOfferQr').mockResolvedValue(null);
+    const hookSpy = vi.spyOn(sessionHooks, 'usePlayerController').mockReturnValue({
+      controller: ctrl,
+      view: { ...ctrl.getViewSnapshot(), rtcStatus: 'idle', isRtcOpen: false, needsReconnect: false },
+    });
+    const offerToken = compressSdp({ type: 'offer', sdp: SAMPLE_OFFER_SDP });
+    try {
+      render(<PlayerView initialSession={sess} onExit={() => {}} />);
+      await user.click(screen.getByRole('button', { name: 'Scan Sync QR' }));
+      const dialog = screen.getByRole('dialog');
+      expect(within(dialog).getByText('Scan Host Sync QR')).toBeInTheDocument();
+      const input = await within(dialog).findByPlaceholderText(
+        /Paste C1:\.\.\., E1:\.\.\., W1:\.\.\./,
+      );
+      await user.click(input);
+      await user.paste(offerToken);
+      await user.click(within(dialog).getByRole('button', { name: 'Submit Code' }));
+      expect(acceptOfferSpy).toHaveBeenCalledWith(offerToken);
+    } finally {
+      hookSpy.mockRestore();
+      acceptOfferSpy.mockRestore();
+      ctrl.dispose();
+    }
+
+    // 2. watchServiceWorkerUpdates ignores first install (controller === null)
+    const origSwDesc = Object.getOwnPropertyDescriptor(navigator, 'serviceWorker');
+    try {
+      const makeSw = (controller: object | null) => {
+        const listeners = new Map<string, Set<EventListener>>();
+        const regListeners = new Map<string, Set<EventListener>>();
+        const installingListeners = new Map<string, Set<EventListener>>();
+        const installing = {
+          state: 'installing',
+          addEventListener: vi.fn((t: string, fn: EventListener) => {
+            if (!installingListeners.has(t)) installingListeners.set(t, new Set());
+            installingListeners.get(t)!.add(fn);
+          }),
+          removeEventListener: vi.fn((t: string, fn: EventListener) => {
+            installingListeners.get(t)?.delete(fn);
+          }),
+        };
+        const reg = {
+          waiting: null,
+          installing,
+          update: vi.fn(async () => {}),
+          addEventListener: vi.fn((t: string, fn: EventListener) => {
+            if (!regListeners.has(t)) regListeners.set(t, new Set());
+            regListeners.get(t)!.add(fn);
+          }),
+          removeEventListener: vi.fn((t: string, fn: EventListener) => {
+            regListeners.get(t)?.delete(fn);
+          }),
+        };
+        const sw = {
+          controller,
+          getRegistrations: vi.fn(async () => [reg]),
+          addEventListener: vi.fn((t: string, fn: EventListener) => {
+            if (!listeners.has(t)) listeners.set(t, new Set());
+            listeners.get(t)!.add(fn);
+          }),
+          removeEventListener: vi.fn((t: string, fn: EventListener) => {
+            listeners.get(t)?.delete(fn);
+          }),
+        };
+        return { sw, reg, installing, listeners, regListeners, installingListeners };
+      };
+
+      const firstInstall = makeSw(null);
+      Object.defineProperty(navigator, 'serviceWorker', { configurable: true, value: firstInstall.sw });
+      const onFirst = vi.fn();
+      const stopFirst = watchServiceWorkerUpdates(onFirst);
+      await Promise.resolve();
+      for (const fn of firstInstall.listeners.get('controllerchange') ?? []) fn(new Event('controllerchange'));
+      for (const fn of firstInstall.regListeners.get('updatefound') ?? []) fn(new Event('updatefound'));
+      firstInstall.installing.state = 'installed';
+      for (const fn of firstInstall.installingListeners.get('statechange') ?? []) fn(new Event('statechange'));
+      expect(onFirst).not.toHaveBeenCalled();
+      stopFirst();
+
+      const returning = makeSw({});
+      Object.defineProperty(navigator, 'serviceWorker', { configurable: true, value: returning.sw });
+      const onReturn = vi.fn();
+      const stopReturn = watchServiceWorkerUpdates(onReturn);
+      await Promise.resolve();
+      for (const fn of returning.regListeners.get('updatefound') ?? []) fn(new Event('updatefound'));
+      returning.installing.state = 'installed';
+      for (const fn of returning.installingListeners.get('statechange') ?? []) fn(new Event('statechange'));
+      expect(onReturn).toHaveBeenCalledTimes(1);
+      expect(returning.installing.removeEventListener).toHaveBeenCalled();
+      stopReturn();
+      expect(returning.sw.removeEventListener).toHaveBeenCalledWith('controllerchange', expect.any(Function));
+      expect(returning.reg.removeEventListener).toHaveBeenCalledWith('updatefound', expect.any(Function));
+    } finally {
+      if (origSwDesc) Object.defineProperty(navigator, 'serviceWorker', origSwDesc);
+      else Reflect.deleteProperty(navigator, 'serviceWorker');
+    }
+  });
 });

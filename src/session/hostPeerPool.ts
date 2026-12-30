@@ -1,6 +1,7 @@
 import type { ClientRpc, HostSnapshot } from '../engine/types';
 import { classifyConnectionFailure, logDiag, recordDiagnosis } from '../protocol/diagnostics';
 import { isClientRpc } from '../protocol/qrCodec';
+import { decompressSdp, extractAnswerOfferTag, extractSdpUfrag } from '../protocol/sdpCodec';
 import { AsyncAttemptGuard } from './asyncGuard';
 import type { Banner, PeerLike, SessionDeps } from './deps';
 
@@ -35,8 +36,10 @@ export interface HostPeerPoolHooks {
 export class HostPeerPool {
   readonly activePeers = new Map<string, PeerLike>();
   readonly pendingSlots = new Map<string, PendingSlot>();
+  private readonly usedOfferUfrags = new Map<string, { generation: number; names: string }>();
   private readonly prepGuard = new AsyncAttemptGuard();
   private activePairingSlotId: string | null = null;
+  private acceptingSlotId: string | null = null;
   private nextOfferTimerId: ReturnType<typeof setTimeout> | null = null;
   private nextOfferQueued = false;
   private lobbyQrError: string | null = null;
@@ -50,6 +53,24 @@ export class HostPeerPool {
 
   getActivePairingSlot(): PendingSlot | null {
     return this.activePairingSlotId ? this.pendingSlots.get(this.activePairingSlotId) ?? null : null;
+  }
+
+  private getSlotOfferTag(slot: PendingSlot): string | null {
+    const fromPeer = slot.peer.getOfferUfrag?.() ?? null;
+    if (fromPeer) return fromPeer;
+    if (!slot.offerToken) return null;
+    try {
+      return extractSdpUfrag(decompressSdp(slot.offerToken).sdp ?? '');
+    } catch {
+      return null;
+    }
+  }
+
+  private describeStaleOffer(answerOfferTag: string): string {
+    const prior = this.usedOfferUfrags.get(answerOfferTag);
+    return prior
+      ? `Join QR #${prior.generation} (already used by ${prior.names})`
+      : 'an earlier Join QR';
   }
 
   getUpgradingNames(): string | null {
@@ -193,7 +214,30 @@ export class HostPeerPool {
       return;
     }
 
+    const answerOfferTag = extractAnswerOfferTag(answerToken);
+    const slotOfferTag = this.getSlotOfferTag(slot);
+    if (answerOfferTag && slotOfferTag && answerOfferTag !== slotOfferTag) {
+      const priorInfo = this.describeStaleOffer(answerOfferTag);
+      recordDiagnosis(
+        classifyConnectionFailure({
+          webrtcSupported: this.deps.peers.isSupported(),
+          stage: 'offer_mismatch',
+          errorMessage: `Stale Return QR for ${priorInfo} (active offer is Join QR #${this.offerGeneration})`,
+          now: this.deps.clock.now(),
+        }),
+      );
+      this.hooks.onFlash(
+        'warn',
+        `${names} scanned ${priorInfo} and joined in Offline QR mode. To connect Live Wi-Fi, have ${names} tap "Connect Wi-Fi" and scan Join QR #${this.offerGeneration}.`,
+        true,
+      );
+      return;
+    }
+
     // Reserve slot for this device; next Lobby Offer spins up once this peer opens/fails (or after fallback delay)
+    if (slotOfferTag) {
+      this.usedOfferUfrags.set(slotOfferTag, { generation: this.offerGeneration, names });
+    }
     slot.boundDeviceId = deviceId;
     slot.preRegisteredNames = names;
     this.activePairingSlotId = null;
@@ -537,11 +581,30 @@ export class HostPeerPool {
   async acceptPairingAnswer(raw: string): Promise<string | null> {
     const slot = this.getActivePairingSlot();
     if (!slot) return 'No active pairing session.';
+    if (this.acceptingSlotId === slot.slotId) {
+      return 'Pairing answer is already being processed.';
+    }
 
+    const trimmed = raw.trim();
+    const answerOfferTag = extractAnswerOfferTag(trimmed);
+    const slotOfferTag = this.getSlotOfferTag(slot);
+    if (answerOfferTag && slotOfferTag && answerOfferTag !== slotOfferTag) {
+      const priorInfo = this.describeStaleOffer(answerOfferTag);
+      return `That Answer QR belongs to ${priorInfo}, not active Join QR #${this.offerGeneration}. Have them scan Join QR #${this.offerGeneration} again.`;
+    }
+
+    const offerGen = this.offerGeneration;
+    this.acceptingSlotId = slot.slotId;
     try {
-      await slot.peer.acceptAnswerToken(raw.trim());
+      await slot.peer.acceptAnswerToken(trimmed);
       if (this.prepGuard.isDisposed() || !this.pendingSlots.has(slot.slotId)) {
         return null;
+      }
+      if (slotOfferTag) {
+        this.usedOfferUfrags.set(slotOfferTag, {
+          generation: offerGen,
+          names: slot.preRegisteredNames ?? 'another player',
+        });
       }
       if (this.activePairingSlotId === slot.slotId) {
         this.activePairingSlotId = null;
@@ -575,6 +638,10 @@ export class HostPeerPool {
       return null;
     } catch (err) {
       return err instanceof Error ? err.message : 'Invalid pairing answer QR.';
+    } finally {
+      if (this.acceptingSlotId === slot.slotId) {
+        this.acceptingSlotId = null;
+      }
     }
   }
 
@@ -610,6 +677,8 @@ export class HostPeerPool {
     }
     this.pendingSlots.clear();
     this.activePairingSlotId = null;
+    this.acceptingSlotId = null;
+    this.usedOfferUfrags.clear();
     for (const peer of this.activePeers.values()) peer.close(false, 'host_deactivated');
     this.activePeers.clear();
   }

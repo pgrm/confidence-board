@@ -134,7 +134,7 @@ export function HostLobby({
           <div className="row" style={{ justifyContent: 'center', flexWrap: 'wrap' }}>
             <span className={`pill ${joinQr.hasWebRtcOffer ? 'pill-success' : 'pill-warn'}`}>
               {joinQr.hasWebRtcOffer
-                ? `Join QR #${joinQr.offerGeneration ?? 1} · Live Wi-Fi + Offline QR Ready`
+                ? `Join QR #${joinQr.offerGeneration ?? 1} · 1 Phone at a Time`
                 : joinQr.upgradingNames
                   ? `Connecting ${joinQr.upgradingNames}...`
                   : joinQr.ready
@@ -150,7 +150,11 @@ export function HostLobby({
           <p className="tiny" style={{ margin: 0 }}>
             {joinQr.upgradingNames
               ? `Upgrading ${joinQr.upgradingNames} in the background — next Join QR appears automatically.`
-              : '1 phone per QR — refreshes automatically after each scan.'}
+              : joinQr.hasWebRtcOffer
+                ? `1 phone per QR — wait for Join QR #${(joinQr.offerGeneration ?? 1) + 1} before the next friend scans.`
+                : joinQr.ready
+                  ? 'Offline QR backup — friends can scan and join right away.'
+                  : 'Preparing Live Wi-Fi Join QR...'}
           </p>
         </div>
 

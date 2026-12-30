@@ -2,7 +2,7 @@ import type { ClientRpc, HostSnapshot } from '../engine/types';
 import { utf8ByteLength } from './base64url';
 import { logDiag, type CandidateStats } from './diagnostics';
 import { isClientRpc, isHostSnapshot } from './qrCodec';
-import { compressSdp, decompressSdp, inspectSdpCandidates } from './sdpCodec';
+import { compressSdp, decompressSdp, extractSdpUfrag, inspectSdpCandidates } from './sdpCodec';
 import type { PeerConnectionStatus, SignalingProvider } from './transport';
 
 const DATA_CHANNEL_LABEL = 'confidence-rpc';
@@ -33,8 +33,8 @@ export class QrSignalingProvider implements SignalingProvider {
     return decompressSdp(payload);
   }
 
-  async encodeAnswer(desc: RTCSessionDescriptionInit): Promise<string> {
-    return compressSdp(desc);
+  async encodeAnswer(desc: RTCSessionDescriptionInit, offerUfrag?: string): Promise<string> {
+    return compressSdp(desc, offerUfrag);
   }
 
   async decodeAnswer(payload: string): Promise<RTCSessionDescriptionInit> {
@@ -99,6 +99,7 @@ export class LocalWebRtcPeer {
   private readonly visibilityHandler: (() => void) | null = null;
   private closed = false;
   private isOfferer = false;
+  private localOfferUfrag: string | null = null;
   private lastStatus: PeerConnectionStatus = 'idle';
   private lastCandidateStats: CandidateStats | null = null;
 
@@ -421,6 +422,7 @@ export class LocalWebRtcPeer {
     if (!this.pc.localDescription) {
       throw new Error('Failed to gather local WebRTC offer.');
     }
+    this.localOfferUfrag = extractSdpUfrag(this.pc.localDescription.sdp ?? '');
     const stats = inspectSdpCandidates(this.pc.localDescription.sdp ?? '');
     this.lastCandidateStats = stats;
     logDiag('info', 'webrtc', 'offer:ready', {
@@ -445,6 +447,7 @@ export class LocalWebRtcPeer {
     if (offerDesc.type !== 'offer') {
       throw new Error('Expected a Host Offer QR (got Answer).');
     }
+    const offerUfrag = extractSdpUfrag(offerDesc.sdp ?? '') ?? undefined;
     if (this.closed) throw new Error('Peer closed.');
     await this.pc.setRemoteDescription(offerDesc);
     if (this.closed) throw new Error('Peer closed.');
@@ -471,7 +474,7 @@ export class LocalWebRtcPeer {
       tcpFiltered: stats.tcpFiltered,
     });
     this.emitStatus('connecting');
-    return this.signaling.encodeAnswer(this.pc.localDescription);
+    return this.signaling.encodeAnswer(this.pc.localDescription, offerUfrag);
   }
 
   async acceptAnswerToken(answerToken: string): Promise<void> {
@@ -495,6 +498,10 @@ export class LocalWebRtcPeer {
       remoteIpv6Global: remoteStats.ipv6Global,
     });
     this.emitStatus('connecting');
+  }
+
+  getOfferUfrag(): string | null {
+    return this.localOfferUfrag;
   }
 
   getDiagnostics(): {

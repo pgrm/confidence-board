@@ -21,6 +21,7 @@ export interface PeerLike {
   acceptAnswerToken(answerToken: string): Promise<void>;
   send(msg: ClientRpc | HostSnapshot): boolean;
   close(notify?: boolean, reason?: string): void;
+  getOfferUfrag?(): string | null;
   getDiagnostics?(): {
     candidateStats: CandidateStats | null;
     iceState: string;

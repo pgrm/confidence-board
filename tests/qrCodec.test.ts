@@ -10,6 +10,7 @@ import {
   isClientRpc,
   isHostSnapshot,
 } from '../src/protocol/qrCodec';
+import { extractAnswerOfferTag, extractSdpUfrag } from '../src/protocol/sdpCodec';
 import {
   addHostLocalPlayer,
   buildHostSnapshot,
@@ -347,5 +348,63 @@ describe('qrCodec W1 minimal SDP compression', () => {
     expect(isClientRpc({ ...profileRpc, players: [] })).toBe(false);
     expect(isClientRpc({ ...profileRpc, players: [{ id: 'p_1', name: '   ', color: '#84cc16' }] })).toBe(false);
     expect(isClientRpc({ ...profileRpc, players: [{ id: 'p_1', name: 'Bad', color: 'red' }] })).toBe(false);
+  });
+
+  it('embeds optional answer ou offer tag, stays backward compatible, and rejects invalid ou', () => {
+    const fp = '00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF';
+    const makeSdp = (setup: string, ufrag: string) =>
+      [
+        'v=0',
+        'o=- 1 2 IN IP4 127.0.0.1',
+        's=-',
+        't=0 0',
+        'a=group:BUNDLE 0',
+        'm=application 9 UDP/DTLS/SCTP webrtc-datachannel',
+        'c=IN IP4 0.0.0.0',
+        `a=ice-ufrag:${ufrag}`,
+        'a=ice-pwd:EfGh5678IjKl9012MnOp3456',
+        `a=fingerprint:sha-256 ${fp}`,
+        `a=setup:${setup}`,
+        'a=mid:0',
+        'a=sctp-port:5000',
+        'a=candidate:1 1 udp 2122260223 192.168.1.42 54321 typ host',
+        'a=end-of-candidates',
+      ].join('\r\n') + '\r\n';
+
+    const offerSdp = makeSdp('actpass', 'OfferUfrag1');
+    const answerSdp = makeSdp('active', 'AnswerUfrag1');
+    expect(extractSdpUfrag(offerSdp)).toBe('OfferUfrag1');
+    expect(extractSdpUfrag('no ufrag here')).toBeNull();
+    expect(extractSdpUfrag('a=ice-ufrag:bad value!\r\n')).toBeNull();
+
+    // Answer with ou tag
+    const taggedAnswer = compressSdp({ type: 'answer', sdp: answerSdp }, 'OfferUfrag1');
+    expect(extractAnswerOfferTag(taggedAnswer)).toBe('OfferUfrag1');
+    expect(decompressSdp(taggedAnswer).type).toBe('answer');
+
+    // Backward-compatible Answer without ou tag
+    const untaggedAnswer = compressSdp({ type: 'answer', sdp: answerSdp });
+    expect(extractAnswerOfferTag(untaggedAnswer)).toBeNull();
+    expect(decompressSdp(untaggedAnswer).type).toBe('answer');
+
+    // Offers never emit ou tag
+    const offerToken = compressSdp({ type: 'offer', sdp: offerSdp }, 'IgnoredUfrag');
+    expect(extractAnswerOfferTag(offerToken)).toBeNull();
+    expect(extractAnswerOfferTag('E1:NOT_AN_ANSWER')).toBeNull();
+    expect(extractAnswerOfferTag('W1:!!!')).toBeNull();
+
+    // Corrupt / invalid ou rejected by decompressSdp (including ou injected into an offer)
+    const rawOfferObj = JSON.parse(
+      Buffer.from(offerToken.slice(3), 'base64url').toString('utf8'),
+    ) as Record<string, unknown>;
+    const badOffer = `W1:${Buffer.from(JSON.stringify({ ...rawOfferObj, ou: 'OfferUfrag1' })).toString('base64url')}`;
+    expect(() => decompressSdp(badOffer)).toThrow(/offer tag/i);
+
+    const rawAnsObj = JSON.parse(
+      Buffer.from(taggedAnswer.slice(3), 'base64url').toString('utf8'),
+    ) as Record<string, unknown>;
+    const badAns = `W1:${Buffer.from(JSON.stringify({ ...rawAnsObj, ou: 'bad ufrag!' })).toString('base64url')}`;
+    expect(() => decompressSdp(badAns)).toThrow(/offer tag/i);
+    expect(extractAnswerOfferTag(badAns)).toBeNull();
   });
 });

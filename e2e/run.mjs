@@ -239,7 +239,7 @@ async function run() {
       const roomCode = (await hostPage.locator('.room-code').textContent()).trim();
       assert.match(roomCode, /^[0-9A-Z]{6}$/);
 
-      await hostPage.getByText('Live Wi-Fi + Offline QR Ready').waitFor({ timeout: 10000 });
+      await hostPage.getByText('Join QR #1 · 1 Phone at a Time').waitFor({ timeout: 10000 });
       await hostPage.getByRole('button', { name: 'Enlarge QR' }).click();
       await hostPage.locator('dialog[open] textarea[readonly]').waitFor({ state: 'attached' });
       const offerCode = await readRawQrCode(hostPage);
@@ -476,7 +476,7 @@ async function run() {
       );
 
       // Enlarge inline Join QR URL and open directly in fresh Player tab
-      await h5.getByText('Live Wi-Fi + Offline QR Ready').waitFor({ timeout: 10000 });
+      await h5.getByText('Join QR #1 · 1 Phone at a Time').waitFor({ timeout: 10000 });
       await h5.getByRole('button', { name: 'Enlarge QR' }).click();
       await h5.locator('dialog[open] textarea[readonly]').waitFor({ state: 'attached' });
       const offerUrl5 = await readRawQrCode(h5);
@@ -604,7 +604,7 @@ async function run() {
       await h6.goto(url);
       await h6.getByPlaceholder('e.g. Alex').fill('Host6');
       await h6.getByRole('button', { name: 'Create Table (Host)' }).click();
-      await h6.getByText(/Join QR #1/).waitFor({ timeout: 10000 });
+      await h6.getByText('Join QR #1 · 1 Phone at a Time').waitFor({ timeout: 10000 });
 
       await h6.getByRole('button', { name: 'Enlarge QR' }).click();
       await h6.locator('dialog[open] textarea[readonly]').waitFor({ state: 'attached' });
@@ -619,7 +619,7 @@ async function run() {
       await h6.getByRole('button', { name: /Scan Player's Return QR/ }).click();
       await pasteQrCode(h6, ret6a);
       await p6a.getByText('Live Wi-Fi Connected').waitFor({ timeout: 10000 });
-      await h6.getByText(/Join QR #2/).waitFor({ timeout: 10000 });
+      await h6.getByText('Join QR #2 · 1 Phone at a Time').waitFor({ timeout: 10000 });
 
       await h6.getByRole('button', { name: 'Enlarge QR' }).click();
       await h6.locator('dialog[open] textarea[readonly]').waitFor({ state: 'attached' });
@@ -635,11 +635,11 @@ async function run() {
       await h6.getByRole('button', { name: /Scan Player's Return QR/ }).click();
       await pasteQrCode(h6, ret6b);
       await p6b.getByText('Live Wi-Fi Connected').waitFor({ timeout: 10000 });
-      await h6.getByText(/Join QR #3/).waitFor({ timeout: 10000 });
+      await h6.getByText('Join QR #3 · 1 Phone at a Time').waitFor({ timeout: 10000 });
 
       // Refresh QR while both connected must keep BOTH phones live
       await h6.getByRole('button', { name: 'Refresh QR' }).click();
-      await h6.getByText(/Join QR #4/).waitFor({ timeout: 10000 });
+      await h6.getByText('Join QR #4 · 1 Phone at a Time').waitFor({ timeout: 10000 });
       await p6a.getByText('Live Wi-Fi Connected').waitFor({ timeout: 5000 });
       await p6b.getByText('Live Wi-Fi Connected').waitFor({ timeout: 5000 });
 
