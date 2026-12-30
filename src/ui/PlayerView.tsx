@@ -102,6 +102,7 @@ export function PlayerView({
   const showManualControls =
     !isRtcOpen &&
     !takenOverAll &&
+    activePhase !== 'lobby' &&
     activePhase !== 'finished' &&
     activePhase !== 'reveal' &&
     activePhase !== 'estimate_reveal';
@@ -400,8 +401,10 @@ export function PlayerView({
                 <div className="card">
                   <h2>Back in Table Lobby</h2>
                   <p className="muted">
-                    Waiting for the Host to start Game {snap?.gameNumber ?? 1}... Your Live Wi-Fi
-                    connection stays active.
+                    Waiting for the Host to start Game {snap?.gameNumber ?? 1}...{' '}
+                    {isRtcOpen
+                      ? 'Your Live Wi-Fi connection stays active.'
+                      : 'Scan the Host Sync QR once Game ' + (snap?.gameNumber ?? 1) + ' starts.'}
                   </p>
                 </div>
               )}

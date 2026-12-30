@@ -79,7 +79,8 @@ const IPV4_RE = /^(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\
 const IPV4_INLINE_RE = /\b(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}\b/g;
 const MDNS_INLINE_RE = /\b[a-z0-9-]+\.local\b/gi;
 const IPV6_INLINE_RE = /\b(?:[0-9a-f]{1,4}:){2,7}[0-9a-f]{0,4}\b/gi;
-const TOKEN_INLINE_RE = /\b(?:C1|E1|W1):[A-Za-z0-9_.-]+/g;
+const TOKEN_INLINE_RE =
+  /\b(?:C1:E1:[A-Za-z0-9_-]+\.W1:[A-Za-z0-9_-]+|(?:C1|E1|W1):[A-Za-z0-9_.-]+)/g;
 
 let eventsCache: DiagnosticEvent[] | null = null;
 let latestDiagnosisCache: ConnectionDiagnosis | null | undefined;
@@ -569,14 +570,15 @@ export function buildGitHubBugReportUrl(
   // Keep total encoded URL <= MAX_GITHUB_URL_LENGTH by trimming from the end of event lines
   let keptLines = reportLines;
   let url = '';
-  while (keptLines.length >= 6) {
+  while (keptLines.length >= 1) {
     const body = ['### What happened?', '', '### Diagnostics', '```markdown', ...keptLines, '```'].join(
       '\n',
     );
     const params = new URLSearchParams({ title, body });
     url = `${GITHUB_ISSUES_NEW_URL}?${params.toString()}`;
-    if (url.length <= MAX_GITHUB_URL_LENGTH) break;
-    keptLines = keptLines.slice(0, Math.max(5, keptLines.length - 4));
+    if (url.length <= MAX_GITHUB_URL_LENGTH) return url;
+    if (keptLines.length === 1) break;
+    keptLines = keptLines.slice(0, Math.max(1, keptLines.length - 4));
   }
-  return url;
+  return `${GITHUB_ISSUES_NEW_URL}?${new URLSearchParams({ title, body: '### What happened?\n' }).toString()}`;
 }
