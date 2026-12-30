@@ -11,6 +11,8 @@ interface HostLobbyProps {
     hasWebRtcOffer: boolean;
     ready: boolean;
     error: string | null;
+    offerGeneration?: number;
+    upgradingNames?: string | null;
   };
   onRefreshJoinQr: () => void;
   onEnlargeJoinQr: () => void;
@@ -124,10 +126,12 @@ export function HostLobby({
         <div className="row" style={{ justifyContent: 'center', flexWrap: 'wrap' }}>
           <span className={`pill ${joinQr.hasWebRtcOffer ? 'pill-success' : 'pill-warn'}`}>
             {joinQr.hasWebRtcOffer
-              ? 'Live Wi-Fi + Offline QR Ready'
-              : joinQr.ready
-                ? 'Offline QR Mode'
-                : 'Preparing Wi-Fi...'}
+              ? `Join QR #${joinQr.offerGeneration ?? 1} · Live Wi-Fi + Offline QR Ready`
+              : joinQr.upgradingNames
+                ? `Connecting ${joinQr.upgradingNames}...`
+                : joinQr.ready
+                  ? 'Offline QR Mode'
+                  : 'Preparing Wi-Fi...'}
           </span>
           {joinQr.error && onOpenDiagnostics && (
             <button type="button" className="btn-sm" onClick={onOpenDiagnostics}>
@@ -135,6 +139,11 @@ export function HostLobby({
             </button>
           )}
         </div>
+        <p className="tiny" style={{ margin: 0 }}>
+          {joinQr.upgradingNames
+            ? `Upgrading ${joinQr.upgradingNames} in the background — next Join QR appears automatically.`
+            : '1 phone per QR — refreshes automatically after each scan.'}
+        </p>
 
         <button type="button" className="btn-primary btn-block" onClick={onScanReturnQr}>
           📷 Scan Player&apos;s Return QR

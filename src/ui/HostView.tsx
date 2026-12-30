@@ -34,7 +34,7 @@ export function HostView({ initialState, onOpenDiagnostics, onExit }: HostViewPr
   const { state, hostLocalPlayers, readerPlayer, lockedCount, allPlayersLocked, sortedStandings } =
     view;
   const displayOnly = Boolean(state.displayOnly);
-  const wakeLock = useWakeLock(displayOnly);
+  const wakeLock = useWakeLock(true);
 
   const [scanRpcOpen, setScanRpcOpen] = useState(false);
   const [syncQr, setSyncQr] = useState<{ title: string; subtitle?: string; value: string } | null>(
@@ -48,14 +48,14 @@ export function HostView({ initialState, onOpenDiagnostics, onExit }: HostViewPr
   const [correctNumberRaw, setCorrectNumberRaw] = useState('');
   const [confirmEmptyReveal, setConfirmEmptyReveal] = useState(false);
 
-  // Restore saved Wake Lock preference in Table Display mode
+  // Restore saved Wake Lock preference on Host / Table Display
   useEffect(() => {
-    if (!displayOnly || !wakeLock.supported) return;
+    if (!wakeLock.supported) return;
     if (loadUserPreferences().wakeLockEnabled && !wakeLock.enabled) {
       wakeLock.toggle();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [displayOnly]);
+  }, []);
 
   // Auto-prepare the single unified Lobby Join QR whenever entering Lobby
   useEffect(() => {

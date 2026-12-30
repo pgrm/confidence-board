@@ -587,6 +587,84 @@ async function run() {
       await h5Ctx.close();
       await p5Ctx.close();
 
+      // ------------------------------------------------------------------
+      // [6] 2-Phone Simultaneous Live Wi-Fi Join, Refresh QR & Betting
+      // ------------------------------------------------------------------
+      const h6Ctx = await browser.newContext();
+      const p6aCtx = await browser.newContext();
+      const p6bCtx = await browser.newContext();
+      const h6 = await h6Ctx.newPage();
+      const p6a = await p6aCtx.newPage();
+      const p6b = await p6bCtx.newPage();
+      attachErrorListeners(h6, 'Host6', pageErrors, consoleErrors);
+      attachErrorListeners(p6a, 'Phone6A', pageErrors, consoleErrors);
+      attachErrorListeners(p6b, 'Phone6B', pageErrors, consoleErrors);
+
+      await h6.goto(url);
+      await h6.getByPlaceholder('e.g. Alex').fill('Host6');
+      await h6.getByRole('button', { name: 'Create Table (Host)' }).click();
+      await h6.getByText(/Join QR #1/).waitFor({ timeout: 10000 });
+
+      await h6.getByRole('button', { name: 'Enlarge QR' }).click();
+      await h6.locator('dialog[open] textarea[readonly]').waitFor({ state: 'attached' });
+      const offer6a = await readRawQrCode(h6);
+      await closeOpenDialog(h6);
+
+      await p6a.goto(offer6a);
+      await p6a.getByPlaceholder('Player 1 name').fill('Alice');
+      await p6a.getByRole('button', { name: /Join Table \(Show Return QR\)/ }).click();
+      await p6a.locator('dialog[open] h2', { hasText: 'Show Return QR to Host' }).waitFor();
+      const ret6a = await readRawQrCode(p6a);
+      await h6.getByRole('button', { name: /Scan Player's Return QR/ }).click();
+      await pasteQrCode(h6, ret6a);
+      await p6a.getByText('Live Wi-Fi Connected').waitFor({ timeout: 10000 });
+      await h6.getByText(/Join QR #2/).waitFor({ timeout: 10000 });
+
+      await h6.getByRole('button', { name: 'Enlarge QR' }).click();
+      await h6.locator('dialog[open] textarea[readonly]').waitFor({ state: 'attached' });
+      const offer6b = await readRawQrCode(h6);
+      await closeOpenDialog(h6);
+      assert.notEqual(offer6a, offer6b, 'Second phone must receive a fresh Offer QR');
+
+      await p6b.goto(offer6b);
+      await p6b.getByPlaceholder('Player 1 name').fill('Bob');
+      await p6b.getByRole('button', { name: /Join Table \(Show Return QR\)/ }).click();
+      await p6b.locator('dialog[open] h2', { hasText: 'Show Return QR to Host' }).waitFor();
+      const ret6b = await readRawQrCode(p6b);
+      await h6.getByRole('button', { name: /Scan Player's Return QR/ }).click();
+      await pasteQrCode(h6, ret6b);
+      await p6b.getByText('Live Wi-Fi Connected').waitFor({ timeout: 10000 });
+      await h6.getByText(/Join QR #3/).waitFor({ timeout: 10000 });
+
+      // Refresh QR while both connected must keep BOTH phones live
+      await h6.getByRole('button', { name: 'Refresh QR' }).click();
+      await h6.getByText(/Join QR #4/).waitFor({ timeout: 10000 });
+      await p6a.getByText('Live Wi-Fi Connected').waitFor({ timeout: 5000 });
+      await p6b.getByText('Live Wi-Fi Connected').waitFor({ timeout: 5000 });
+
+      // Play round 1 with BOTH phones connected over Live Wi-Fi
+      await h6.getByRole('button', { name: /Start Game 1 \(3 Players\)/ }).click();
+      await h6.getByRole('button', { name: 'True / False' }).click();
+      await p6a.getByRole('button', { name: 'True' }).waitFor({ timeout: 5000 });
+      await p6b.getByRole('button', { name: 'False' }).waitFor({ timeout: 5000 });
+      await p6a.getByRole('button', { name: 'True' }).click();
+      await p6a.getByRole('button', { name: 'Token 5' }).click();
+      await p6a.getByRole('button', { name: 'Lock In Bet (5)' }).click();
+      await p6b.getByRole('button', { name: 'False' }).click();
+      await p6b.getByRole('button', { name: 'Token 6' }).click();
+      await p6b.getByRole('button', { name: 'Lock In Bet (6)' }).click();
+      await h6.getByText('2/3 locked').waitFor({ timeout: 5000 });
+      const h6Reveal = h6.getByText('Ready to reveal? Enter card answer:').locator('..');
+      await h6Reveal.getByRole('button', { name: 'True' }).click();
+      await h6Reveal.getByRole('button', { name: 'Reveal Answers & Score' }).click();
+      await p6a.getByText('KEEP +5').waitFor({ timeout: 5000 });
+      await p6b.getByText('DISCARD 6').waitFor({ timeout: 5000 });
+      console.log('PASS [6] 2-phone simultaneous Live Wi-Fi join, Refresh QR, and live betting');
+
+      await h6Ctx.close();
+      await p6aCtx.close();
+      await p6bCtx.close();
+
       assert.equal(pageErrors.length, 0, `Uncaught page errors: ${pageErrors.join(' | ')}`);
       assert.equal(consoleErrors.length, 0, `Console errors: ${consoleErrors.join(' | ')}`);
       console.log('ALL CHROMIUM E2E SCENARIOS PASSED');

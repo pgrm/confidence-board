@@ -15,6 +15,7 @@ import {
 } from '../src/protocol/storage';
 import type { LocalWebRtcCallbacks } from '../src/protocol/webrtc';
 import type { PeerFactory, PeerLike } from '../src/session/deps';
+import { AsyncAttemptGuard } from '../src/session/asyncGuard';
 import { HostController } from '../src/session/hostController';
 import { PlayerController, createDefaultPlayerSession } from '../src/session/playerController';
 
@@ -690,6 +691,7 @@ describe('PlayerController deep module', () => {
       storage,
       peers: factory,
       getBaseUrl: () => 'https://pgrm.github.io/confidence-board/',
+      nextOfferDelayMs: 0,
     });
     const roomId = host.getViewSnapshot().state.roomId;
 
@@ -779,6 +781,7 @@ describe('PlayerController deep module', () => {
       storage,
       peers: factory,
       getBaseUrl: () => 'https://pgrm.github.io/confidence-board/',
+      nextOfferDelayMs: 0,
     });
     const roomId = host.getViewSnapshot().state.roomId;
     await host.prepareLobbyJoinQr();
@@ -1416,5 +1419,103 @@ describe('PlayerController deep module', () => {
     expect(p2.getViewSnapshot().pendingOffer?.roomId).toBe('ROOM22');
     expect(p2.getViewSnapshot().session.joined).toBe(false);
     p2.dispose();
+  });
+
+  it('keeps Phone 1 connected when Phone 2 joins via C1: and across Refresh QR', async () => {
+    const storage = createMemoryStorage();
+    const { factory, peers } = createFakePeerFactory();
+    const { compressSdp } = await import('../src/protocol/sdpCodec');
+    const answerSdp =
+      [
+        'v=0',
+        'o=- 1 2 IN IP4 127.0.0.1',
+        's=-',
+        't=0 0',
+        'a=group:BUNDLE 0',
+        'm=application 9 UDP/DTLS/SCTP webrtc-datachannel',
+        'c=IN IP4 0.0.0.0',
+        'a=ice-ufrag:AbCd1234',
+        'a=ice-pwd:EfGh5678IjKl9012MnOp3456',
+        'a=fingerprint:sha-256 00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF',
+        'a=setup:active',
+        'a=mid:0',
+        'a=sctp-port:5000',
+        'a=candidate:1 1 udp 2122260223 192.168.1.42 54321 typ host',
+        'a=end-of-candidates',
+      ].join('\r\n') + '\r\n';
+    const realAnswer = compressSdp({ type: 'answer', sdp: answerSdp });
+    const realOffer = compressSdp({ type: 'offer', sdp: answerSdp.replace('active', 'actpass') });
+
+    const host = new HostController(createInitialRoom('Host'), {
+      storage,
+      peers: factory,
+      getBaseUrl: () => 'https://pgrm.github.io/confidence-board/',
+      nextOfferDelayMs: 0,
+    });
+    const roomId = host.getViewSnapshot().state.roomId;
+    await host.prepareLobbyJoinQr();
+    expect(host.getViewSnapshot().lobbyJoinQr.offerGeneration).toBe(1);
+    const hostPeer1 = peers[peers.length - 1]!;
+
+    const origCreate = factory.create;
+    factory.create = (cb) => {
+      const p = origCreate(cb) as FakePeer;
+      p.answerToken = realAnswer;
+      return p;
+    };
+
+    const p1 = new PlayerController(createDefaultPlayerSession(), { storage, peers: factory });
+    p1.setPendingOffer({ token: realOffer, roomId });
+    p1.updateSeatDraft(0, { name: 'Phone1' });
+    const r1 = await p1.joinUnified();
+    expect(await host.ingestReturnOrClientQr(r1!.value)).toBeNull();
+    hostPeer1.simulateOpen();
+    expect(host.getViewSnapshot().lobbyJoinQr.offerGeneration).toBe(2);
+    const hostPeer2 = peers[peers.length - 1]!;
+
+    const p2 = new PlayerController(createDefaultPlayerSession(), { storage, peers: factory });
+    p2.setPendingOffer({ token: realOffer, roomId });
+    p2.updateSeatDraft(0, { name: 'Phone2' });
+    const r2 = await p2.joinUnified();
+    expect(await host.ingestReturnOrClientQr(r2!.value)).toBeNull();
+    hostPeer2.simulateOpen();
+
+    // Refresh QR while both connected must NOT close either Phone 1 or Phone 2
+    await host.prepareLobbyJoinQr(true);
+    expect(hostPeer1.closed).toBe(false);
+    expect(hostPeer2.closed).toBe(false);
+
+    const dev1 = host.getViewSnapshot().state.players.find((p) => p.name === 'Phone1')!.deviceId;
+    const dev2 = host.getViewSnapshot().state.players.find((p) => p.name === 'Phone2')!.deviceId;
+    expect(host.getViewSnapshot().state.devices[dev1]?.connected).toBe(true);
+    expect(host.getViewSnapshot().state.devices[dev2]?.connected).toBe(true);
+
+    const sentBefore1 = hostPeer1.sent.length;
+    const sentBefore2 = hostPeer2.sent.length;
+    host.startGame();
+    expect(hostPeer1.sent.length).toBeGreaterThan(sentBefore1);
+    expect(hostPeer2.sent.length).toBeGreaterThan(sentBefore2);
+
+    host.dispose();
+    p1.dispose();
+    p2.dispose();
+  });
+
+  it('AsyncAttemptGuard invalidates superseded generations and tracks disposal', () => {
+    const g = new AsyncAttemptGuard();
+    const g1 = g.begin();
+    expect(g.isCurrent(g1)).toBe(true);
+    const g2 = g.begin();
+    expect(g.isCurrent(g1)).toBe(false);
+    expect(g.isCurrent(g2)).toBe(true);
+    g.invalidate();
+    expect(g.isCurrent(g2)).toBe(false);
+    const g3 = g.begin();
+    g.deactivate();
+    expect(g.isDisposed()).toBe(true);
+    expect(g.isCurrent(g3)).toBe(false);
+    g.activate();
+    expect(g.isDisposed()).toBe(false);
+    expect(g.isCurrent(g3)).toBe(false);
   });
 });

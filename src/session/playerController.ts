@@ -1,10 +1,8 @@
 import { generateAuthToken, randomId } from '../engine/reducer';
 import {
-  DEFAULT_TOKEN_VALUES,
   MAX_NAME_LENGTH,
   MAX_SEATS_PER_DEVICE,
   PLAYER_COLORS,
-  hasOwn,
   isValidAuthToken,
   truncateCodePoints,
   type BetEntry,
@@ -14,7 +12,6 @@ import {
   type Phase,
   type RemoteTransportKind,
   type RoundMode,
-  type SnapshotPlayer,
 } from '../engine/types';
 import { classifyConnectionFailure, recordDiagnosis } from '../protocol/diagnostics';
 import { loadUserPreferences, saveUserPreferences } from '../protocol/preferences';
@@ -28,6 +25,7 @@ import {
   type PlayerSession,
 } from '../protocol/storage';
 import type { PeerConnectionStatus } from '../protocol/transport';
+import { AsyncAttemptGuard } from './asyncGuard';
 import {
   defaultSessionDeps,
   type Banner,
@@ -35,10 +33,15 @@ import {
   type QrPayload,
   type SessionDeps,
 } from './deps';
+import {
+  computeOwnedSeats,
+  computePlayerDerived,
+  flushPendingTokensIntoUsed,
+  mergeHostSnapshot,
+  type OwnedSeatView,
+} from './playerSnapshotSync';
 
-export interface OwnedSeatView extends SnapshotPlayer {
-  pendingToken?: number;
-}
+export type { OwnedSeatView };
 
 export interface PlayerViewSnapshot {
   session: PlayerSession;
@@ -91,21 +94,6 @@ export function createDefaultPlayerSession(
   };
 }
 
-function flushPendingTokensIntoUsed(
-  localUsed: Record<string, number[]>,
-  pending: PlayerSession['pendingBetTokens'],
-): Record<string, number[]> {
-  if (!pending) return localUsed;
-  const next = { ...localUsed };
-  for (const [pid, tok] of Object.entries(pending.byPlayerId)) {
-    const existing = next[pid] ?? [];
-    if (!existing.includes(tok)) {
-      next[pid] = [...existing, tok];
-    }
-  }
-  return next;
-}
-
 /**
  * Deep module owning all Player session state synchronously:
  * - Atomic monotonic RPC sequence counter
@@ -119,13 +107,13 @@ function flushPendingTokensIntoUsed(
 export class PlayerController {
   private readonly deps: SessionDeps;
   private readonly listeners = new Set<() => void>();
+  private readonly joinGuard = new AsyncAttemptGuard();
 
   private session: PlayerSession;
   private peer: PeerLike | null = null;
   private connectTimerId: ReturnType<typeof setTimeout> | null = null;
   private hasSentJoinOnPeer = false;
   private wasRegisteredOnHost = false;
-  private joinAttemptGen = 0;
   private rtcStatus: PeerConnectionStatus = 'idle';
   private answerQrToken: string | null = null;
   private pendingOffer: { token: string; roomId?: string } | null = null;
@@ -137,7 +125,6 @@ export class PlayerController {
   private draftBets: Record<string, BetEntry> = {};
   private prevRoundKey: string;
   private banner: Banner | null = null;
-  private disposed = false;
   private cachedSnapshot: PlayerViewSnapshot;
 
   constructor(initialSession: PlayerSession, deps: Partial<SessionDeps> = {}) {
@@ -169,92 +156,18 @@ export class PlayerController {
 
   getViewSnapshot = (): PlayerViewSnapshot => this.cachedSnapshot;
 
-  private computeDerived(s: PlayerSession) {
-    const snap = s.snapshot;
-    const useManual =
-      Boolean(s.manualOverrideActive) ||
-      !snap ||
-      snap.phase === 'lobby' ||
-      snap.phase === 'mode_select';
-
-    const activeRound =
-      useManual && s.joined
-        ? s.manualRound
-        : snap && snap.round > 0
-          ? snap.round
-          : s.manualRound;
-
-    const activeMode: RoundMode =
-      useManual && s.joined ? s.manualMode : snap?.mode ?? s.manualMode;
-
-    const activePhase: Phase = !s.joined
-      ? 'lobby'
-      : useManual
-        ? s.manualPhase
-        : snap!.phase;
-
-    const currentRoundKey = `${activeRound}:${activeMode}:${activePhase}`;
-    return { activeRound, activeMode, activePhase, currentRoundKey, useManual };
-  }
-
   private computeRoundKey(s: PlayerSession): string {
-    return this.computeDerived(s).currentRoundKey;
+    return computePlayerDerived(s).currentRoundKey;
   }
 
   private buildViewSnapshot(): PlayerViewSnapshot {
     const s = this.session;
-    const { activeRound, activeMode, activePhase, currentRoundKey } = this.computeDerived(s);
-    const snap = s.snapshot;
-    const tokenValues = snap?.config.tokenValues ?? DEFAULT_TOKEN_VALUES;
-
-    const pendingMap =
-      s.pendingBetTokens && s.pendingBetTokens.round === activeRound
-        ? s.pendingBetTokens.byPlayerId
-        : {};
-
-    let ownedSeats: OwnedSeatView[];
-    let takenOverAll = false;
-
-    if (snap && s.joined && snap.phase !== 'lobby') {
-      const remoteOwned = snap.players.filter((p) => p.deviceId === s.deviceId);
-      if (remoteOwned.length === 0) {
-        const draftIds = new Set(s.seats.map((seat) => seat.id));
-        const seatExistsOnHost = snap.players.some((p) => draftIds.has(p.id));
-        if (seatExistsOnHost || this.wasRegisteredOnHost) {
-          ownedSeats = [];
-          takenOverAll = true;
-        } else {
-          // Fresh phone scanned mid-game Sync QR before ever registering on Host
-          ownedSeats = s.seats.map((seat) => ({
-            id: seat.id,
-            name: truncateCodePoints(seat.name.trim(), MAX_NAME_LENGTH).trim() || 'Player',
-            color: seat.color,
-            deviceId: s.deviceId,
-            usedTokens: s.localUsedTokens[seat.id] ?? [],
-            score: 0,
-            pendingToken: pendingMap[seat.id],
-          }));
-        }
-      } else {
-        ownedSeats = remoteOwned.map((p) => ({
-          ...p,
-          usedTokens: Array.from(
-            new Set([...p.usedTokens, ...(s.localUsedTokens[p.id] ?? [])]),
-          ),
-          pendingToken: pendingMap[p.id],
-        }));
-      }
-    } else {
-      ownedSeats = s.seats.map((seat) => ({
-        id: seat.id,
-        name: truncateCodePoints(seat.name.trim(), MAX_NAME_LENGTH).trim() || 'Player',
-        color: seat.color,
-        deviceId: s.deviceId,
-        usedTokens: s.localUsedTokens[seat.id] ?? [],
-        score: 0,
-        pendingToken: pendingMap[seat.id],
-      }));
-    }
+    const { activeRound, activeMode, activePhase, currentRoundKey } = computePlayerDerived(s);
+    const { ownedSeats, takenOverAll, tokenValues } = computeOwnedSeats(
+      s,
+      activeRound,
+      this.wasRegisteredOnHost,
+    );
 
     const isRtcOpen = s.transport === 'webrtc' && this.rtcStatus === 'open';
     const needsReconnect = s.joined && s.transport === 'webrtc' && !isRtcOpen;
@@ -292,7 +205,7 @@ export class PlayerController {
   }
 
   private emit(): void {
-    if (this.disposed) return;
+    if (this.joinGuard.isDisposed()) return;
     this.cachedSnapshot = this.buildViewSnapshot();
     for (const listener of this.listeners) listener();
   }
@@ -483,39 +396,14 @@ export class PlayerController {
   }
 
   private applySnapshot(incoming: HostSnapshot): string | null {
-    if (!isHostSnapshot(incoming)) {
-      return 'Received malformed Host snapshot.';
-    }
-    const prev = this.session;
-    const incomingRoom = incoming.roomId.toUpperCase();
-
-    if (prev.joined && prev.roomId && incomingRoom !== prev.roomId.toUpperCase()) {
-      return `Room mismatch: this QR is for ${incoming.roomId}, not ${prev.roomId}.`;
-    }
-    if (
-      prev.snapshot &&
-      incomingRoom === prev.snapshot.roomId.toUpperCase() &&
-      incoming.rev < prev.snapshot.rev
-    ) {
-      return `Ignored older sync QR (rev ${incoming.rev} < current rev ${prev.snapshot.rev}).`;
+    const merged = mergeHostSnapshot(this.session, incoming, this.wasRegisteredOnHost);
+    if (merged.error || !merged.nextSession) {
+      return merged.error ?? 'Received malformed Host snapshot.';
     }
 
-    const prevOwnedIds =
-      prev.snapshot && prev.snapshot.phase !== 'lobby'
-        ? prev.snapshot.players.filter((p) => p.deviceId === prev.deviceId).map((p) => p.id)
-        : prev.seats.map((s) => s.id);
-    const nextOwnedIds =
-      incoming.phase !== 'lobby'
-        ? incoming.players.filter((p) => p.deviceId === prev.deviceId).map((p) => p.id)
-        : prev.seats.map((s) => s.id);
-
-    // Clear stale batched QR & removed-seat drafts if Host took over a seat mid-game
-    const ownedChanged =
-      prevOwnedIds.length !== nextOwnedIds.length ||
-      prevOwnedIds.some((id) => !nextOwnedIds.includes(id));
-    if (ownedChanged) {
+    if (merged.ownedChanged && merged.keepOwnedIds) {
       this.lastBatchQr = null;
-      const keep = new Set(nextOwnedIds);
+      const keep = merged.keepOwnedIds;
       this.draftBets = Object.fromEntries(
         Object.entries(this.draftBets).filter(([pid]) => keep.has(pid)),
       );
@@ -524,72 +412,31 @@ export class PlayerController {
       );
     }
 
-    const prevGameNum = prev.snapshot?.gameNumber ?? 1;
-    const nextGameNum = incoming.gameNumber ?? 1;
-    const isNewGame =
-      nextGameNum > prevGameNum ||
-      (prev.snapshot?.phase === 'finished' &&
-        (incoming.phase === 'lobby' || incoming.phase === 'mode_select'));
-
-    const isSettledRound = incoming.phase === 'reveal' || incoming.phase === 'finished';
-    const nextUsed: Record<string, number[]> = isNewGame ? {} : { ...prev.localUsedTokens };
-    for (const p of incoming.players) {
-      if (p.deviceId !== prev.deviceId || !hasOwn(p, 'id')) continue;
-      if (isNewGame || isSettledRound || incoming.round > prev.manualRound) {
-        nextUsed[p.id] = [...p.usedTokens];
-      } else {
-        // Keep locally flushed tokens if player scanned an older-phase mid-round QR
-        const existing = nextUsed[p.id] ?? [];
-        nextUsed[p.id] = Array.from(new Set([...existing, ...p.usedTokens]));
-      }
-    }
-
-    if (isNewGame) {
+    if (merged.isNewGame) {
       this.draftEstimates = {};
       this.draftBets = {};
       this.lastBatchQr = null;
       this.hasSubmittedRoundRpc = false;
     }
 
-    const shouldClearPending =
-      isNewGame ||
-      (prev.pendingBetTokens &&
-        (incoming.round > prev.pendingBetTokens.round ||
-          (incoming.round === prev.pendingBetTokens.round && isSettledRound)));
-
-    // Only clear lastJoinQr once Host has actually registered at least one of this device's seats
-    const registeredOnHost = incoming.players.some((p) => p.deviceId === prev.deviceId);
-    const sameRoom = !prev.roomId || prev.roomId.toUpperCase() === incomingRoom;
-    const nextWasRegistered =
-      (sameRoom ? Boolean(prev.wasRegisteredOnHost || this.wasRegisteredOnHost) : false) ||
-      registeredOnHost;
-    this.wasRegisteredOnHost = nextWasRegistered;
-    if (registeredOnHost) {
+    this.wasRegisteredOnHost = Boolean(merged.nextWasRegistered);
+    if (merged.registeredOnHost) {
       this.lastJoinQr = null;
     }
-
-    // Clear stale pendingOffer when a sync QR targets a different room
-    if (this.pendingOffer?.roomId && this.pendingOffer.roomId.toUpperCase() !== incomingRoom) {
+    if (
+      this.pendingOffer?.roomId &&
+      merged.incomingRoom &&
+      this.pendingOffer.roomId.toUpperCase() !== merged.incomingRoom
+    ) {
       this.pendingOffer = null;
     }
-    const normalizedIncoming: HostSnapshot = { ...incoming, roomId: incomingRoom };
-    this.updateSession({
-      ...prev,
-      roomId: incomingRoom,
-      snapshot: normalizedIncoming,
-      localUsedTokens: nextUsed,
-      pendingBetTokens: shouldClearPending ? undefined : prev.pendingBetTokens,
-      manualOverrideActive: false,
-      wasRegisteredOnHost: nextWasRegistered || undefined,
-      manualRound: isNewGame ? Math.max(1, incoming.round) : incoming.round > 0 ? incoming.round : prev.manualRound,
-      manualMode: incoming.mode ?? prev.manualMode,
-      manualPhase: incoming.phase === 'estimate' ? 'estimate' : 'bet',
-    });
+
+    this.updateSession(merged.nextSession);
 
     this.flash(
       'success',
-      isNewGame
-        ? `Game ${nextGameNum} ready! Tokens reset.`
+      merged.isNewGame
+        ? `Game ${merged.nextGameNum} ready! Tokens reset.`
         : `Synced! Round ${incoming.round || 'Lobby'} · ${incoming.phase.replace('_', ' ')}`,
     );
     return null;
@@ -696,7 +543,7 @@ export class PlayerController {
     try {
       peer = this.deps.peers.create({
         onStatus: (status) => {
-          if (this.disposed || this.peer !== peer) return;
+          if (this.joinGuard.isDisposed() || this.peer !== peer) return;
           this.rtcStatus = status;
 
           if (status === 'open') {
@@ -735,17 +582,17 @@ export class PlayerController {
           this.emit();
         },
         onMessage: (msg) => {
-          if (this.disposed || this.peer !== peer) return;
+          if (this.joinGuard.isDisposed() || this.peer !== peer) return;
           if (isHostSnapshot(msg)) {
             this.applySnapshot(msg);
           }
         },
         onWarning: () => {
-          if (this.disposed || this.peer !== peer) return;
+          if (this.joinGuard.isDisposed() || this.peer !== peer) return;
           this.flash('warn', 'Ignored malformed message over Live Wi-Fi.');
         },
         onError: (err) => {
-          if (this.disposed || this.peer !== peer) return;
+          if (this.joinGuard.isDisposed() || this.peer !== peer) return;
           if (this.connectTimerId || this.session.transport !== 'webrtc') {
             const stats = peer.getDiagnostics?.().candidateStats ?? null;
             recordDiagnosis(
@@ -783,22 +630,21 @@ export class PlayerController {
     }
 
     const previousPeer = this.peer;
-    const attemptGen = ++this.joinAttemptGen;
+    const attemptGen = this.joinGuard.begin();
     this.peer = peer;
     this.hasSentJoinOnPeer = true; // Host registers from the C1: combined Return QR itself
 
     let answerToken: string;
     try {
       answerToken = await peer.acceptOfferAndCreateAnswer(offerToken);
-      if (this.disposed || this.joinAttemptGen !== attemptGen || this.peer !== peer) {
-        peer.close();
+      if (!this.joinGuard.isCurrent(attemptGen) || this.peer !== peer) {
+        peer.close(false, 'join_superseded');
         return null;
       }
-      previousPeer?.close();
+      previousPeer?.close(false, 'replaced_by_join');
     } catch (err) {
-      const superseded =
-        this.disposed || this.joinAttemptGen !== attemptGen || this.peer !== peer;
-      peer.close();
+      const superseded = !this.joinGuard.isCurrent(attemptGen) || this.peer !== peer;
+      peer.close(false, superseded ? 'join_superseded' : 'join_error');
       if (superseded) {
         return null;
       }
@@ -849,7 +695,7 @@ export class PlayerController {
     this.clearConnectTimer();
     this.connectTimerId = setTimeout(() => {
       this.connectTimerId = null;
-      if (!this.disposed && this.peer === peer && !peer.isOpen) {
+      if (!this.joinGuard.isDisposed() && this.peer === peer && !peer.isOpen) {
         peer.close();
         this.peer = null;
         this.rtcStatus = 'idle';
@@ -871,13 +717,13 @@ export class PlayerController {
   }
 
   private cancelPendingJoinAttempt(): void {
-    this.joinAttemptGen++;
+    this.joinGuard.invalidate();
     if (this.peer && !this.peer.isOpen) {
       this.clearConnectTimer();
       const pendingPeer = this.peer;
       this.peer = null;
       this.rtcStatus = 'idle';
-      pendingPeer.close();
+      pendingPeer.close(false, 'input_changed');
     }
   }
 
@@ -1062,7 +908,7 @@ export class PlayerController {
     try {
       peer = this.deps.peers.create({
         onStatus: (status) => {
-          if (this.disposed || this.peer !== peer) return;
+          if (this.joinGuard.isDisposed() || this.peer !== peer) return;
           this.rtcStatus = status;
 
           if (status === 'open') {
@@ -1095,17 +941,17 @@ export class PlayerController {
           this.emit();
         },
         onMessage: (msg) => {
-          if (this.disposed || this.peer !== peer) return;
+          if (this.joinGuard.isDisposed() || this.peer !== peer) return;
           if (isHostSnapshot(msg)) {
             this.applySnapshot(msg);
           }
         },
         onWarning: () => {
-          if (this.disposed || this.peer !== peer) return;
+          if (this.joinGuard.isDisposed() || this.peer !== peer) return;
           this.flash('warn', 'Ignored malformed message over WebRTC.');
         },
         onError: () => {
-          if (this.disposed || this.peer !== peer) return;
+          if (this.joinGuard.isDisposed() || this.peer !== peer) return;
           this.flash('warn', 'WebRTC connection error — you can send picks via QR code.');
         },
       });
@@ -1119,7 +965,7 @@ export class PlayerController {
 
     try {
       const answerToken = await peer.acceptOfferAndCreateAnswer(offerToken);
-      if (this.disposed || this.peer !== peer) {
+      if (this.joinGuard.isDisposed() || this.peer !== peer) {
         peer.close();
         return null;
       }
@@ -1266,15 +1112,14 @@ export class PlayerController {
 
   /** React StrictMode-safe activation (re-arms after simulated unmount). */
   activate(): void {
-    this.disposed = false;
+    this.joinGuard.activate();
   }
 
   /** React unmount cleanup: closes live socket while keeping subscribers intact for StrictMode remount. */
   deactivate(): void {
-    this.disposed = true;
-    this.joinAttemptGen++;
+    this.joinGuard.deactivate();
     this.clearConnectTimer();
-    this.peer?.close();
+    this.peer?.close(false, 'player_deactivated');
     this.peer = null;
     this.hasSentJoinOnPeer = false;
     this.rtcStatus = 'idle';

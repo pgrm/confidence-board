@@ -47,7 +47,7 @@ export function HostHeader({
               Round {round}/{totalRounds}
             </span>
           )}
-          {displayOnly && wakeLock?.supported && (
+          {wakeLock?.supported && (
             <button
               type="button"
               className={`btn-sm ${

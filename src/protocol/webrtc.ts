@@ -7,7 +7,17 @@ import type { PeerConnectionStatus, SignalingProvider } from './transport';
 
 const DATA_CHANNEL_LABEL = 'confidence-rpc';
 const ICE_GATHER_TIMEOUT_MS = 6000;
+const DISCONNECT_GRACE_MS = 4000;
+const HEARTBEAT_INTERVAL_MS = 5000;
 const MAX_MESSAGE_BYTES = 64 * 1024;
+const PING_PAYLOAD = JSON.stringify({ v: 1, type: 'PING' });
+const PONG_PAYLOAD = JSON.stringify({ v: 1, type: 'PONG' });
+let nextPeerId = 1;
+
+export interface LocalWebRtcOptions {
+  disconnectGraceMs?: number;
+  heartbeatIntervalMs?: number;
+}
 
 /**
  * Offline zero-server signaling provider using compressed W1: QR payloads.
@@ -76,11 +86,16 @@ function waitForIceComplete(
  * validates channel labels/SDP types/payload shapes, and catches send() errors.
  */
 export class LocalWebRtcPeer {
+  private readonly peerId: string;
   private readonly pc: RTCPeerConnection;
   private readonly signaling: SignalingProvider;
   private readonly callbacks: LocalWebRtcCallbacks;
   private readonly abortController = new AbortController();
+  private readonly disconnectGraceMs: number;
+  private readonly heartbeatIntervalMs: number;
   private dc: RTCDataChannel | null = null;
+  private disconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private closed = false;
   private isOfferer = false;
   private lastStatus: PeerConnectionStatus = 'idle';
@@ -89,26 +104,37 @@ export class LocalWebRtcPeer {
   constructor(
     callbacks: LocalWebRtcCallbacks = {},
     signaling: SignalingProvider = new QrSignalingProvider(),
+    options: LocalWebRtcOptions = {},
   ) {
+    this.peerId = `p${nextPeerId++}`;
     this.callbacks = callbacks;
     this.signaling = signaling;
+    this.disconnectGraceMs = options.disconnectGraceMs ?? DISCONNECT_GRACE_MS;
+    this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? HEARTBEAT_INTERVAL_MS;
     this.pc = new RTCPeerConnection({ iceServers: [] });
-    logDiag('info', 'webrtc', 'peer:created');
+    logDiag('info', 'webrtc', 'peer:created', { peerId: this.peerId });
 
     this.pc.onicegatheringstatechange = () => {
       if (this.closed) return;
-      logDiag('info', 'webrtc', 'iceGatheringState', { state: this.pc.iceGatheringState });
+      logDiag('info', 'webrtc', 'iceGatheringState', {
+        peerId: this.peerId,
+        state: this.pc.iceGatheringState,
+      });
     };
 
     this.pc.onsignalingstatechange = () => {
       if (this.closed) return;
-      logDiag('info', 'webrtc', 'signalingState', { state: this.pc.signalingState });
+      logDiag('info', 'webrtc', 'signalingState', {
+        peerId: this.peerId,
+        state: this.pc.signalingState,
+      });
     };
 
     this.pc.onicecandidateerror = (ev) => {
       if (this.closed) return;
       const errEv = ev as RTCPeerConnectionIceErrorEvent;
       logDiag('warn', 'webrtc', 'iceCandidateError', {
+        peerId: this.peerId,
         errorCode: errEv.errorCode ?? null,
         errorText: errEv.errorText ?? null,
       });
@@ -117,20 +143,47 @@ export class LocalWebRtcPeer {
     this.pc.onconnectionstatechange = () => {
       if (this.closed) return;
       const st = this.pc.connectionState;
-      logDiag(st === 'failed' ? 'warn' : 'info', 'webrtc', 'connectionState', { state: st });
-      if (st === 'connected' && this.dc?.readyState === 'open') this.emitStatus('open');
-      else if (st === 'connecting') this.emitStatus('connecting');
-      else if (st === 'disconnected') this.emitStatus('disconnected');
-      else if (st === 'failed') this.emitStatus('failed');
-      else if (st === 'closed') this.emitStatus('closed');
+      logDiag(st === 'failed' ? 'warn' : 'info', 'webrtc', 'connectionState', {
+        peerId: this.peerId,
+        state: st,
+      });
+      if (st === 'connected' && this.dc?.readyState === 'open') {
+        this.clearDisconnectTimer();
+        this.emitStatus('open');
+      } else if (st === 'connecting') {
+        this.emitStatus('connecting');
+      } else if (st === 'disconnected') {
+        this.handleTransientDisconnect();
+      } else if (st === 'failed') {
+        this.clearDisconnectTimer();
+        this.emitStatus('failed');
+      } else if (st === 'closed') {
+        this.clearDisconnectTimer();
+        this.stopHeartbeat();
+        this.emitStatus('closed');
+      }
     };
 
     this.pc.oniceconnectionstatechange = () => {
       if (this.closed) return;
       const st = this.pc.iceConnectionState;
-      logDiag(st === 'failed' ? 'warn' : 'info', 'webrtc', 'iceConnectionState', { state: st });
-      if (st === 'failed') this.emitStatus('failed');
-      else if (st === 'disconnected') this.emitStatus('disconnected');
+      logDiag(st === 'failed' ? 'warn' : 'info', 'webrtc', 'iceConnectionState', {
+        peerId: this.peerId,
+        state: st,
+      });
+      if ((st === 'connected' || st === 'completed') && this.dc?.readyState === 'open') {
+        this.clearDisconnectTimer();
+        this.emitStatus('open');
+      } else if (st === 'failed') {
+        this.clearDisconnectTimer();
+        this.emitStatus('failed');
+      } else if (st === 'disconnected') {
+        this.handleTransientDisconnect();
+      } else if (st === 'closed') {
+        this.clearDisconnectTimer();
+        this.stopHeartbeat();
+        this.emitStatus('closed');
+      }
     };
 
     this.pc.ondatachannel = (event) => {
@@ -155,6 +208,53 @@ export class LocalWebRtcPeer {
     };
   }
 
+  private clearDisconnectTimer(): void {
+    if (this.disconnectTimer) {
+      clearTimeout(this.disconnectTimer);
+      this.disconnectTimer = null;
+    }
+  }
+
+  private handleTransientDisconnect(): void {
+    // When DataChannel is open, wait out brief mobile ICE blips before declaring disconnected
+    if (this.dc?.readyState !== 'open' || this.disconnectGraceMs <= 0) {
+      this.clearDisconnectTimer();
+      this.emitStatus('disconnected');
+      return;
+    }
+    if (this.disconnectTimer) return;
+    this.disconnectTimer = setTimeout(() => {
+      this.disconnectTimer = null;
+      if (this.closed) return;
+      if (
+        this.pc.iceConnectionState === 'disconnected' ||
+        this.pc.connectionState === 'disconnected'
+      ) {
+        this.emitStatus('disconnected');
+      }
+    }, this.disconnectGraceMs);
+  }
+
+  private startHeartbeat(): void {
+    this.stopHeartbeat();
+    if (this.heartbeatIntervalMs <= 0) return;
+    this.heartbeatTimer = setInterval(() => {
+      if (!this.isOpen || !this.dc) return;
+      try {
+        this.dc.send(PING_PAYLOAD);
+      } catch {
+        // ignore transient send errors; ICE/connection state handlers handle real drops
+      }
+    }, this.heartbeatIntervalMs);
+  }
+
+  private stopHeartbeat(): void {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+  }
+
   private emitStatus(status: PeerConnectionStatus): void {
     if (this.closed && status !== 'closed') return;
     if (this.lastStatus === status) return;
@@ -166,17 +266,32 @@ export class LocalWebRtcPeer {
     this.dc = channel;
     channel.onopen = () => {
       if (this.closed || this.dc !== channel) return;
-      logDiag('info', 'webrtc', 'datachannel:open', { label: channel.label });
+      this.clearDisconnectTimer();
+      this.startHeartbeat();
+      logDiag('info', 'webrtc', 'datachannel:open', {
+        peerId: this.peerId,
+        label: channel.label,
+      });
       this.emitStatus('open');
     };
     channel.onclose = () => {
       if (this.closed || this.dc !== channel) return;
-      logDiag('info', 'webrtc', 'datachannel:close', { label: channel.label });
+      this.clearDisconnectTimer();
+      this.stopHeartbeat();
+      logDiag('info', 'webrtc', 'datachannel:close', {
+        peerId: this.peerId,
+        label: channel.label,
+      });
       this.emitStatus('closed');
     };
     channel.onerror = () => {
       if (this.closed || this.dc !== channel) return;
-      logDiag('warn', 'webrtc', 'datachannel:error', { label: channel.label });
+      this.clearDisconnectTimer();
+      this.stopHeartbeat();
+      logDiag('warn', 'webrtc', 'datachannel:error', {
+        peerId: this.peerId,
+        label: channel.label,
+      });
       this.callbacks.onError?.(new Error('WebRTC DataChannel error.'));
       this.emitStatus('failed');
     };
@@ -188,9 +303,35 @@ export class LocalWebRtcPeer {
       }
       try {
         const parsed: unknown = JSON.parse(ev.data);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const ctrl = parsed as { v?: unknown; type?: unknown };
+          if (ctrl.v === 1 && ctrl.type === 'PING') {
+            this.clearDisconnectTimer();
+            if (this.lastStatus === 'disconnected' && this.dc?.readyState === 'open') {
+              this.emitStatus('open');
+            }
+            try {
+              if (channel.readyState === 'open') channel.send(PONG_PAYLOAD);
+            } catch {
+              // ignore
+            }
+            return;
+          }
+          if (ctrl.v === 1 && ctrl.type === 'PONG') {
+            this.clearDisconnectTimer();
+            if (this.lastStatus === 'disconnected' && this.dc?.readyState === 'open') {
+              this.emitStatus('open');
+            }
+            return;
+          }
+        }
         if (!isClientRpc(parsed) && !isHostSnapshot(parsed)) {
           this.callbacks.onWarning?.(new Error('Ignored unrecognized DataChannel message.'));
           return;
+        }
+        this.clearDisconnectTimer();
+        if (this.lastStatus === 'disconnected' && this.dc?.readyState === 'open') {
+          this.emitStatus('open');
         }
         this.callbacks.onMessage?.(parsed);
       } catch (err) {
@@ -206,7 +347,7 @@ export class LocalWebRtcPeer {
     const t0 = Date.now();
     this.isOfferer = true;
     this.emitStatus('gathering');
-    logDiag('info', 'webrtc', 'offer:start');
+    logDiag('info', 'webrtc', 'offer:start', { peerId: this.peerId });
     const channel = this.pc.createDataChannel(DATA_CHANNEL_LABEL, { ordered: true });
     this.attachDataChannel(channel);
 
@@ -223,6 +364,7 @@ export class LocalWebRtcPeer {
     const stats = inspectSdpCandidates(this.pc.localDescription.sdp ?? '');
     this.lastCandidateStats = stats;
     logDiag('info', 'webrtc', 'offer:ready', {
+      peerId: this.peerId,
       elapsedMs: Date.now() - t0,
       keptUdpHost: stats.keptUdpHost,
       ipv4Lan: stats.ipv4Lan,
@@ -238,7 +380,7 @@ export class LocalWebRtcPeer {
     if (this.closed) throw new Error('Peer closed.');
     const t0 = Date.now();
     this.emitStatus('gathering');
-    logDiag('info', 'webrtc', 'answer:start');
+    logDiag('info', 'webrtc', 'answer:start', { peerId: this.peerId });
     const offerDesc = await this.signaling.decodeOffer(offerToken);
     if (offerDesc.type !== 'offer') {
       throw new Error('Expected a Host Offer QR (got Answer).');
@@ -260,6 +402,7 @@ export class LocalWebRtcPeer {
     const stats = inspectSdpCandidates(this.pc.localDescription.sdp ?? '');
     this.lastCandidateStats = stats;
     logDiag('info', 'webrtc', 'answer:ready', {
+      peerId: this.peerId,
       elapsedMs: Date.now() - t0,
       keptUdpHost: stats.keptUdpHost,
       ipv4Lan: stats.ipv4Lan,
@@ -274,7 +417,7 @@ export class LocalWebRtcPeer {
   async acceptAnswerToken(answerToken: string): Promise<void> {
     if (this.closed) throw new Error('Peer closed.');
     if (!this.isOfferer) throw new Error('Only the Host offerer can accept an Answer QR.');
-    logDiag('info', 'webrtc', 'acceptAnswer:start');
+    logDiag('info', 'webrtc', 'acceptAnswer:start', { peerId: this.peerId });
     const answerDesc = await this.signaling.decodeAnswer(answerToken);
     if (answerDesc.type !== 'answer') {
       throw new Error('Expected a Player Answer QR (got Offer).');
@@ -282,7 +425,7 @@ export class LocalWebRtcPeer {
     if (this.closed) throw new Error('Peer closed.');
     await this.pc.setRemoteDescription(answerDesc);
     if (this.closed) throw new Error('Peer closed.');
-    logDiag('info', 'webrtc', 'acceptAnswer:applied');
+    logDiag('info', 'webrtc', 'acceptAnswer:applied', { peerId: this.peerId });
     this.emitStatus('connecting');
   }
 
@@ -318,10 +461,13 @@ export class LocalWebRtcPeer {
    * Closes the peer connection and aborts any pending ICE wait.
    * Intentional close is silent by default so React unmount cleanup doesn't flash errors.
    */
-  close(notify = false): void {
+  close(notify = false, reason = 'manual'): void {
     if (this.closed) return;
     this.closed = true;
+    this.clearDisconnectTimer();
+    this.stopHeartbeat();
     this.abortController.abort();
+    logDiag('info', 'webrtc', 'peer:closed', { peerId: this.peerId, reason });
     try {
       this.dc?.close();
     } catch {

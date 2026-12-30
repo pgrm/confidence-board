@@ -250,4 +250,82 @@ describe('LocalWebRtcPeer direct lifecycle tests', () => {
     expect(peer.send(snap)).toBe(false);
     peer.close();
   });
+
+  it('absorbs transient ICE disconnects within grace window, recovers on PONG/reconnect, and handles PING/PONG heartbeats', () => {
+    vi.useFakeTimers();
+    try {
+      installMockRtc();
+      const statuses: string[] = [];
+      const onMessage = vi.fn();
+      const onWarning = vi.fn();
+      const peer = new LocalWebRtcPeer(
+        {
+          onStatus: (s) => statuses.push(s),
+          onMessage,
+          onWarning,
+        },
+        undefined,
+        { disconnectGraceMs: 4000, heartbeatIntervalMs: 5000 },
+      );
+      const pc = MockRTCPeerConnection.instances[0]!;
+      const ch = new MockDataChannel('confidence-rpc');
+      ch.readyState = 'open';
+      pc.ondatachannel?.({ channel: ch });
+      ch.onopen?.();
+      expect(statuses).toEqual(['open']);
+
+      // Heartbeat sends PING every 5s
+      vi.advanceTimersByTime(5000);
+      expect(ch.sent.some((s) => JSON.parse(s).type === 'PING')).toBe(true);
+
+      // Incoming PING replies PONG silently (no onMessage / onWarning)
+      const prevSent = ch.sent.length;
+      ch.onmessage?.({ data: JSON.stringify({ v: 1, type: 'PING' }) });
+      expect(JSON.parse(ch.sent[prevSent]!)).toEqual({ v: 1, type: 'PONG' });
+      expect(onMessage).not.toHaveBeenCalled();
+      expect(onWarning).not.toHaveBeenCalled();
+
+      // Transient ICE blip recovering within 4s NEVER emits disconnected
+      pc.iceConnectionState = 'disconnected';
+      pc.oniceconnectionstatechange?.();
+      vi.advanceTimersByTime(2500);
+      expect(statuses).not.toContain('disconnected');
+      pc.iceConnectionState = 'connected';
+      pc.oniceconnectionstatechange?.();
+      vi.advanceTimersByTime(3000);
+      expect(statuses).not.toContain('disconnected');
+
+      // Second disconnect gets a fresh 4s grace window (timer was reset on reconnect)
+      pc.iceConnectionState = 'disconnected';
+      pc.oniceconnectionstatechange?.();
+      vi.advanceTimersByTime(3000);
+      expect(statuses).not.toContain('disconnected');
+      vi.advanceTimersByTime(1000);
+      expect(statuses).toContain('disconnected');
+      ch.onmessage?.({ data: JSON.stringify({ v: 1, type: 'PONG' }) });
+      expect(statuses[statuses.length - 1]).toBe('open');
+
+      // disconnected -> failed cancels pending grace timer (never emits disconnected afterward)
+      const countBeforeFail = statuses.length;
+      pc.iceConnectionState = 'disconnected';
+      pc.oniceconnectionstatechange?.();
+      vi.advanceTimersByTime(1000);
+      pc.iceConnectionState = 'failed';
+      pc.oniceconnectionstatechange?.();
+      vi.advanceTimersByTime(5000);
+      expect(statuses.slice(countBeforeFail)).toEqual(['failed']);
+
+      // ICE closed emits closed and stops heartbeat timer
+      const countAtIceClose = ch.sent.length;
+      pc.iceConnectionState = 'closed';
+      pc.oniceconnectionstatechange?.();
+      expect(statuses[statuses.length - 1]).toBe('closed');
+      vi.advanceTimersByTime(15000);
+      expect(ch.sent.length).toBe(countAtIceClose);
+
+      peer.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
