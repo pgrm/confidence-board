@@ -13,7 +13,6 @@ export function AlertBanner({ banner, onDismiss }: AlertBannerProps) {
       <button
         type="button"
         className="btn-sm"
-        style={{ minHeight: 28, padding: '2px 8px' }}
         onClick={onDismiss}
         aria-label="Dismiss message"
       >

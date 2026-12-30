@@ -13,31 +13,44 @@ export function Scratchpad({ label = 'Local scratchpad (private, never sent)' }:
   const drawingRef = useRef(false);
   const [hasInk, setHasInk] = useState(false);
 
-  const getPoint = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    const canvas = canvasRef.current!;
+  const ensureSized = () => {
+    const canvas = canvasRef.current;
+    if (!canvas) return null;
     const rect = canvas.getBoundingClientRect();
-    if (rect.width === 0 || rect.height === 0) return { x: 0, y: 0 };
-    const scaleX = canvas.width / rect.width;
-    const scaleY = canvas.height / rect.height;
-    return {
-      x: (e.clientX - rect.left) * scaleX,
-      y: (e.clientY - rect.top) * scaleY,
-    };
+    if (rect.width === 0 || rect.height === 0) return null;
+    const dpr = typeof window !== 'undefined' ? Math.max(1, window.devicePixelRatio || 1) : 1;
+    const targetW = Math.round(rect.width * dpr);
+    const targetH = Math.round(rect.height * dpr);
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+      setHasInk(false);
+    }
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+    return { canvas, ctx, rect };
   };
 
+  const getPoint = (e: React.PointerEvent<HTMLCanvasElement>, rect: DOMRect) => ({
+    x: e.clientX - rect.left,
+    y: e.clientY - rect.top,
+  });
+
   const handleDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    const canvas = canvasRef.current;
-    const ctx = canvas?.getContext('2d');
-    if (!canvas || !ctx) return;
+    const sized = ensureSized();
+    if (!sized || !sized.ctx) return;
+    const { canvas, ctx, rect } = sized;
     try {
       canvas.setPointerCapture?.(e.pointerId);
     } catch {
       // ignore on synthetic pointer events
     }
-    const pt = getPoint(e);
+    const pt = getPoint(e, rect);
     drawingRef.current = true;
     ctx.strokeStyle = '#0f172a';
-    ctx.lineWidth = 3;
+    ctx.lineWidth = 2.5;
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
     ctx.beginPath();
@@ -46,9 +59,10 @@ export function Scratchpad({ label = 'Local scratchpad (private, never sent)' }:
 
   const handleMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (!drawingRef.current) return;
-    const ctx = canvasRef.current?.getContext('2d');
-    if (!ctx) return;
-    const pt = getPoint(e);
+    const canvas = canvasRef.current;
+    const ctx = canvas?.getContext('2d');
+    if (!canvas || !ctx) return;
+    const pt = getPoint(e, canvas.getBoundingClientRect());
     ctx.lineTo(pt.x, pt.y);
     ctx.stroke();
     if (!hasInk) setHasInk(true);
@@ -62,18 +76,25 @@ export function Scratchpad({ label = 'Local scratchpad (private, never sent)' }:
     const canvas = canvasRef.current;
     const ctx = canvas?.getContext('2d');
     if (!canvas || !ctx) return;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     setHasInk(false);
   };
 
   return (
-    <details>
+    <details
+      onToggle={(e) => {
+        if (e.currentTarget.open) {
+          requestAnimationFrame(() => ensureSized());
+        }
+      }}
+    >
       <summary>✏️ {label}</summary>
       <div className="stack" style={{ marginTop: 8 }}>
         <canvas
           ref={canvasRef}
-          width={600}
-          height={240}
+          width={320}
+          height={180}
           className="scratchpad-canvas"
           onPointerDown={handleDown}
           onPointerMove={handleMove}

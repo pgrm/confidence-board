@@ -12,6 +12,7 @@ import {
   hasOwn,
   isSafeId,
   isValidAuthToken,
+  truncateCodePoints,
   type ActiveRoundState,
   type BetEntry,
   type ClientRpc,
@@ -75,7 +76,7 @@ function sanitizeColor(color: unknown, fallback: string): string {
 
 function sanitizeName(name: unknown, fallback: string): string {
   if (typeof name !== 'string') return fallback;
-  const trimmed = name.trim().slice(0, MAX_NAME_LENGTH);
+  const trimmed = truncateCodePoints(name.trim(), MAX_NAME_LENGTH).trim();
   return trimmed || fallback;
 }
 
@@ -211,7 +212,8 @@ export function addHostLocalPlayer(
   idGen: (prefix: string, len?: number) => string = randomId,
 ): RoomState {
   if (state.players.length >= MAX_PLAYERS_PER_ROOM) return state;
-  const cleanName = typeof name === 'string' ? name.trim().slice(0, MAX_NAME_LENGTH) : '';
+  const cleanName =
+    typeof name === 'string' ? truncateCodePoints(name.trim(), MAX_NAME_LENGTH).trim() : '';
   if (!cleanName) return state;
   const fallbackColor = PLAYER_COLORS[state.players.length % PLAYER_COLORS.length]!;
   const player: Player = {
@@ -800,7 +802,10 @@ export function applyClientRpc(
       nextEstimates[entry.playerId] = {
         playerId: entry.playerId,
         value: entry.value,
-        display: typeof entry.display === 'string' ? entry.display.slice(0, 32) : String(entry.value),
+        display:
+          typeof entry.display === 'string'
+            ? truncateCodePoints(entry.display, 32)
+            : String(entry.value),
       };
     }
 

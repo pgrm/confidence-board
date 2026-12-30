@@ -297,3 +297,15 @@ export function isSafeId(id: unknown): id is string {
 export function isValidAuthToken(token: unknown): token is string {
   return typeof token === 'string' && AUTH_TOKEN_PATTERN.test(token);
 }
+
+/**
+ * Truncates a string on Unicode code-point boundaries without splitting emoji surrogate pairs.
+ */
+export function truncateCodePoints(str: string, maxUtf16Len: number): string {
+  let out = '';
+  for (const cp of str) {
+    if (out.length + cp.length > maxUtf16Len) break;
+    out += cp;
+  }
+  return out;
+}

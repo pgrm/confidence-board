@@ -1,4 +1,7 @@
 import {
+  HEX_COLOR_PATTERN,
+  MAX_NAME_LENGTH,
+  MAX_SEATS_PER_DEVICE,
   VALID_PHASES,
   VALID_ROUND_MODES,
   isSafeId,
@@ -152,13 +155,17 @@ export function isValidPlayerSession(v: unknown): v is PlayerSession {
   if (v['transport'] !== 'webrtc' && v['transport'] !== 'qr') return false;
   if (typeof v['joined'] !== 'boolean') return false;
   if (typeof v['seq'] !== 'number' || !Number.isSafeInteger(v['seq']) || v['seq'] < 1) return false;
-  if (!Array.isArray(v['seats']) || v['seats'].length === 0) return false;
+  if (!Array.isArray(v['seats']) || v['seats'].length === 0 || v['seats'].length > MAX_SEATS_PER_DEVICE) {
+    return false;
+  }
   for (const s of v['seats']) {
     if (
       !isPlainObject(s) ||
       !isSafeId(s['id']) ||
       typeof s['name'] !== 'string' ||
-      typeof s['color'] !== 'string'
+      s['name'].length > MAX_NAME_LENGTH ||
+      typeof s['color'] !== 'string' ||
+      !HEX_COLOR_PATTERN.test(s['color'])
     ) {
       return false;
     }

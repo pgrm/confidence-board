@@ -19,8 +19,8 @@ export function PlayerConnectionBar({
 }: PlayerConnectionBarProps) {
   return (
     <div className="card-subtle">
-      <div className="row-between">
-        <div className="row">
+      <div className="row-between" style={{ flexWrap: 'wrap' }}>
+        <div className="row-wrap">
           <span className={`pill ${isRtcOpen ? 'pill-success' : 'pill-warn'}`}>
             {isRtcOpen ? 'Wi-Fi Connected' : 'QR-RPC Mode'}
           </span>

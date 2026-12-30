@@ -287,4 +287,24 @@ describe('room reducer & RPC engine', () => {
     expect(state.players.find((p) => p.id === p1!.id)?.score).toBe(55);
     expect(state.players.find((p) => p.id === p2!.id)?.score).toBe(0);
   });
+
+  it('handles 1-round games and truncates emoji names without splitting surrogate pairs', () => {
+    const longEmojiName = '🚀'.repeat(20); // 40 UTF-16 units
+    let state = createInitialRoom(longEmojiName, undefined, { totalRounds: 1, tokenValues: [5] });
+    const hostName = state.players[0]!.name;
+    expect(hostName.length).toBeLessThanOrEqual(32);
+    // No lone surrogates
+    expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(hostName)).toBe(false);
+    expect(/(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(hostName)).toBe(false);
+
+    state = startGame(state);
+    state = selectRoundMode(state, 'true_false');
+    state = submitHostLocalBets(state, [
+      { playerId: state.players[0]!.id, choice: 'TRUE', token: 5 },
+    ]);
+    state = revealRound(state, 'TRUE');
+    state = commitRoundAndAdvance(state);
+    expect(state.phase).toBe('finished');
+    expect(state.players[0]!.score).toBe(5);
+  });
 });

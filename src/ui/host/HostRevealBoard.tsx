@@ -28,7 +28,7 @@ export function HostRevealBoard({
 }: HostRevealBoardProps) {
   return (
     <div className="card">
-      <div className="row-between">
+      <div className="row-between" style={{ flexWrap: 'wrap' }}>
         <h2>Round {round} Reveal</h2>
         <span className="pill pill-success">Answer: {correctAnswer}</span>
       </div>

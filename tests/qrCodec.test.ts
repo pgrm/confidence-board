@@ -158,4 +158,33 @@ describe('qrCodec W1 minimal SDP compression', () => {
     expect(restored.sdp).not.toContain('typ srflx');
     expect(restored.sdp).toContain('a=sctp-port:5000');
   });
+
+  it('rejects expanded IPv6 and IPv4-mapped loopback candidates in SDP and invalid marker playerIds in isHostSnapshot', () => {
+    const fp = 'AA:'.repeat(31) + 'AA';
+    const makeSdp = (cand: string) =>
+      [
+        'v=0',
+        'a=ice-ufrag:AbCd',
+        'a=ice-pwd:1234567890abcdefghijklmn',
+        `a=fingerprint:sha-256 ${fp}`,
+        'a=setup:actpass',
+        `a=candidate:${cand}`,
+      ].join('\r\n');
+
+    expect(() => compressSdp({ type: 'offer', sdp: makeSdp('1 1 udp 2122260223 0:0:0:0:0:0:0:1 54321 typ host') })).toThrow();
+    expect(() => compressSdp({ type: 'offer', sdp: makeSdp('1 1 udp 2122260223 ::ffff:127.0.0.1 54321 typ host') })).toThrow();
+    expect(() => compressSdp({ type: 'offer', sdp: makeSdp('1 1 udp 2122260223 0.0.0.0 54321 typ host') })).toThrow();
+
+    const badSnap = {
+      ...buildHostSnapshot(createInitialRoom('Alice')),
+      numberLine: {
+        markers: [{ value: 10, display: '10', playerIds: ['__proto__'] }],
+        slots: [
+          { id: 'S0', label: '< 10', min: null, max: 10 },
+          { id: 'S1', label: '> 10', min: 10, max: null },
+        ],
+      },
+    };
+    expect(isHostSnapshot(badSnap)).toBe(false);
+  });
 });

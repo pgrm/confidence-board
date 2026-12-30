@@ -1,10 +1,12 @@
 import { generateAuthToken, randomId } from '../engine/reducer';
 import {
   DEFAULT_TOKEN_VALUES,
+  MAX_NAME_LENGTH,
   MAX_SEATS_PER_DEVICE,
   PLAYER_COLORS,
   hasOwn,
   isValidAuthToken,
+  truncateCodePoints,
   type BetEntry,
   type ClientRpc,
   type EstimateEntry,
@@ -112,6 +114,7 @@ export class PlayerController {
   private answerQrToken: string | null = null;
   private lastBatchQr: QrPayload | null = null;
   private lastJoinQr: QrPayload | null = null;
+  private hasSubmittedRoundRpc = false;
   private draftEstimates: Record<string, EstimateEntry> = {};
   private draftBets: Record<string, BetEntry> = {};
   private prevRoundKey: string;
@@ -190,12 +193,26 @@ export class PlayerController {
     if (snap && s.joined && snap.phase !== 'lobby') {
       const remoteOwned = snap.players.filter((p) => p.deviceId === s.deviceId);
       if (remoteOwned.length === 0) {
-        ownedSeats = [];
-        takenOverAll = true;
+        const draftIds = new Set(s.seats.map((seat) => seat.id));
+        const seatExistsOnHost = snap.players.some((p) => draftIds.has(p.id));
+        if (seatExistsOnHost) {
+          ownedSeats = [];
+          takenOverAll = true;
+        } else {
+          // Fresh phone scanned mid-game Sync QR before ever registering on Host
+          ownedSeats = s.seats.map((seat) => ({
+            id: seat.id,
+            name: truncateCodePoints(seat.name.trim(), MAX_NAME_LENGTH).trim() || 'Player',
+            color: seat.color,
+            deviceId: s.deviceId,
+            usedTokens: s.localUsedTokens[seat.id] ?? [],
+            score: 0,
+            pendingToken: pendingMap[seat.id],
+          }));
+        }
       } else {
         ownedSeats = remoteOwned.map((p) => ({
           ...p,
-          // Merge local committed usedTokens if player ran manual rounds ahead of snapshot
           usedTokens: Array.from(
             new Set([...p.usedTokens, ...(s.localUsedTokens[p.id] ?? [])]),
           ),
@@ -205,7 +222,7 @@ export class PlayerController {
     } else {
       ownedSeats = s.seats.map((seat) => ({
         id: seat.id,
-        name: seat.name.trim() || 'Player',
+        name: truncateCodePoints(seat.name.trim(), MAX_NAME_LENGTH).trim() || 'Player',
         color: seat.color,
         deviceId: s.deviceId,
         usedTokens: s.localUsedTokens[seat.id] ?? [],
@@ -222,8 +239,9 @@ export class PlayerController {
       this.rtcStatus !== 'open' &&
       this.rtcStatus !== 'idle';
 
-    // Prefer join QR if player is still in lobby/pre-round-1 before any round RPC
-    const effectiveLastQr = this.lastBatchQr ?? this.lastJoinQr;
+    // Only fall back to Join QR before any round RPC has been submitted
+    const effectiveLastQr =
+      this.lastBatchQr ?? (!this.hasSubmittedRoundRpc && activeRound <= 1 ? this.lastJoinQr : null);
 
     return {
       session: s,
@@ -316,7 +334,11 @@ export class PlayerController {
     if (this.session.joined) return;
     if (idx < 0 || idx >= this.session.seats.length) return;
     const next = [...this.session.seats];
-    next[idx] = { ...next[idx]!, ...patch };
+    const sanitizedPatch: Partial<PlayerSeatDraft> =
+      patch.name !== undefined
+        ? { ...patch, name: truncateCodePoints(patch.name, MAX_NAME_LENGTH) }
+        : patch;
+    next[idx] = { ...next[idx]!, ...sanitizedPatch };
     this.updateSession({ ...this.session, seats: next });
   }
 
@@ -365,6 +387,9 @@ export class PlayerController {
   }
 
   advanceManualRound(): void {
+    const maxRounds = this.cachedSnapshot.tokenValues.length;
+    const nextRound = Math.min(maxRounds, this.cachedSnapshot.activeRound + 1);
+    if (nextRound === this.cachedSnapshot.activeRound) return;
     const nextUsed = flushPendingTokensIntoUsed(
       this.session.localUsedTokens,
       this.session.pendingBetTokens,
@@ -375,7 +400,7 @@ export class PlayerController {
       localUsedTokens: nextUsed,
       pendingBetTokens: undefined,
       manualOverrideActive: true,
-      manualRound: this.cachedSnapshot.activeRound + 1,
+      manualRound: nextRound,
       manualPhase: nextPhase,
     });
   }
@@ -500,12 +525,12 @@ export class PlayerController {
         ? activeOwned
         : this.session.seats.map((s, i) => ({
             id: s.id,
-            name: s.name.trim() || `Player ${i + 1}`,
+            name: truncateCodePoints(s.name.trim(), MAX_NAME_LENGTH).trim() || `Player ${i + 1}`,
             color: s.color,
           }));
     const label =
       cleanSeats.length > 1
-        ? `${cleanSeats.map((s) => s.name).join(' + ')} Phone`.slice(0, 64)
+        ? truncateCodePoints(`${cleanSeats.map((s) => s.name).join(' + ')} Phone`, 64)
         : cleanSeats[0]!.name;
     return {
       v: 1,
@@ -713,6 +738,7 @@ export class PlayerController {
       type: 'SUBMIT_ESTIMATES',
       entries,
     };
+    this.hasSubmittedRoundRpc = true;
     return this.dispatchRpc(
       rpc,
       entries.length > 1 ? `Batched Estimates (${entries.length} seats)` : 'Estimate QR',
@@ -757,6 +783,7 @@ export class PlayerController {
       type: 'SUBMIT_BETS',
       entries,
     };
+    this.hasSubmittedRoundRpc = true;
     return this.dispatchRpc(
       rpc,
       entries.length > 1 ? `Batched Bets (${entries.length} seats)` : 'Bet QR',

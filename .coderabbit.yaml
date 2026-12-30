@@ -1,5 +1,4 @@
 # yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
-version: 2
 language: "en-US"
 early_access: false
 tone_instructions: "Be concise, direct, and technical. Focus on real correctness bugs, security/validation issues, WebRTC/offline edge cases, and test gaps rather than stylistic nitpicks."
@@ -34,4 +33,4 @@ reviews:
       instructions: "Verify least-privilege permissions, concurrency groups, Node 20 compatibility, and reliable headless Chromium E2E execution."
 
 chat:
-  enabled: true
+  auto_reply: true

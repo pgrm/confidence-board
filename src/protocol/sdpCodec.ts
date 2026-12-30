@@ -35,10 +35,60 @@ interface CompactSdp {
   c: string[];
 }
 
+function expandIpv6(addr: string): number[] | null {
+  const clean = addr.split('%')[0]!.toLowerCase();
+  if (!clean.includes(':')) return null;
+
+  // Handle IPv4-mapped tail like ::ffff:127.0.0.1
+  let working = clean;
+  const lastColon = working.lastIndexOf(':');
+  const tail = working.slice(lastColon + 1);
+  if (tail.includes('.')) {
+    if (!IPV4_RE.test(tail)) return null;
+    const octets = tail.split('.').map(Number);
+    const hi = ((octets[0]! << 8) | octets[1]!).toString(16);
+    const lo = ((octets[2]! << 8) | octets[3]!).toString(16);
+    working = `${working.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+
+  const halves = working.split('::');
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(':') : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  const fillCount = 8 - left.length - right.length;
+  if (halves.length === 1 && fillCount !== 0) return null;
+  if (halves.length === 2 && fillCount < 0) return null;
+
+  const groups = [...left, ...Array<string>(Math.max(0, fillCount)).fill('0'), ...right];
+  if (groups.length !== 8) return null;
+  const nums: number[] = [];
+  for (const g of groups) {
+    if (!/^[0-9a-f]{1,4}$/.test(g)) return null;
+    nums.push(parseInt(g, 16));
+  }
+  return nums;
+}
+
+function isLoopbackOrUnspecified(addr: string): boolean {
+  const lower = addr.toLowerCase();
+  if (lower.startsWith('127.') || lower === '0.0.0.0') return true;
+  if (lower.includes(':')) {
+    const groups = expandIpv6(lower);
+    if (!groups) return true;
+    const first7Zero = groups.slice(0, 7).every((g) => g === 0);
+    // :: (unspecified) or ::1 (loopback), including expanded forms
+    if (first7Zero && (groups[7] === 0 || groups[7] === 1)) return true;
+    // ::ffff:127.0.0.0/104 (IPv4-mapped loopback)
+    const first5Zero = groups.slice(0, 5).every((g) => g === 0);
+    if (first5Zero && groups[5] === 0xffff && (groups[6]! >>> 8) === 127) return true;
+  }
+  return false;
+}
+
 function candidateScore(addr: string): number {
   const lower = addr.toLowerCase();
-  // Skip loopback (127.0.0.0/8, ::1)
-  if (lower.startsWith('127.') || lower === '::1') return 99;
+  // Skip loopback & unspecified (IPv4, expanded IPv6, IPv4-mapped IPv6)
+  if (isLoopbackOrUnspecified(lower)) return 99;
   // Prefer private IPv4 LAN addresses first (most reliable on hotspots & home Wi-Fi)
   if (IPV4_RE.test(lower) && /^(192\.168\.|10\.|172\.(1[6-9]|2\d|3[0-1])\.)/.test(lower)) return 0;
   // Next prefer mDNS .local hostnames (modern Chrome/Safari privacy obfuscation)
@@ -223,7 +273,7 @@ export function decompressSdp(encoded: string): RTCSessionDescriptionInit {
   if (typeof maxMsgSize !== 'number' || !Number.isInteger(maxMsgSize) || maxMsgSize < 16384 || maxMsgSize > MAX_SCTP_MESSAGE_SIZE) {
     throw new Error('Invalid SCTP max-message-size in pairing QR.');
   }
-  if (!Array.isArray(c) || c.length === 0 || c.length > 8) {
+  if (!Array.isArray(c) || c.length === 0 || c.length > MAX_CANDIDATES) {
     throw new Error('Invalid ICE candidates list in pairing QR.');
   }
   for (const cand of c) {

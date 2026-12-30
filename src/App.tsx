@@ -222,6 +222,7 @@ export function App() {
                 Your name
                 <input
                   type="text"
+                  maxLength={32}
                   placeholder="e.g. Alex"
                   value={hostName}
                   onChange={(e) => setHostName(e.target.value)}

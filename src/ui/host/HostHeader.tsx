@@ -19,7 +19,7 @@ export function HostHeader({
 }: HostHeaderProps) {
   return (
     <div className="card-subtle">
-      <div className="row-between">
+      <div className="row-between" style={{ flexWrap: 'wrap' }}>
         <div>
           <span className="tiny">ROOM</span>{' '}
           <strong style={{ fontFamily: 'ui-monospace, monospace', letterSpacing: '0.1em' }}>

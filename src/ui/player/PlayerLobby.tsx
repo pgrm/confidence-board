@@ -80,6 +80,7 @@ export function PlayerLobby({
             <div className="row">
               <input
                 type="text"
+                maxLength={32}
                 placeholder={`Player ${idx + 1} name`}
                 value={seat.name}
                 onChange={(e) => onUpdateSeat(idx, { name: e.target.value })}

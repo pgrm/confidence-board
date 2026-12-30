@@ -468,6 +468,10 @@ function unpackMessage(raw: unknown): ClientRpc | HostSnapshot {
       };
     });
 
+    if (readerIdx !== -1 && (typeof readerIdx !== 'number' || readerIdx < 0 || readerIdx >= players.length)) {
+      throw new Error('Out-of-range reader index in snapshot.');
+    }
+
     const idxToId = (idx: unknown): string => {
       if (typeof idx !== 'number' || !Number.isInteger(idx) || idx < 0 || idx >= players.length) {
         return '';
@@ -513,7 +517,7 @@ function unpackMessage(raw: unknown): ClientRpc | HostSnapshot {
         if (!Array.isArray(row) || row.length !== 4) throw new Error('Invalid outcome tuple.');
         const [pIdx, choice, token, flags] = row;
         const pid = idxToId(pIdx);
-        if (!pid) continue;
+        if (!pid) throw new Error('Out-of-range player index in reveal outcomes.');
         if (
           typeof choice !== 'string' ||
           choice.length > 16 ||
@@ -655,19 +659,37 @@ export function isHostSnapshot(msg: unknown): msg is HostSnapshot {
 
   const nl = msg['numberLine'];
   if (nl !== null) {
-    if (!isPlainObj(nl) || !Array.isArray(nl['markers']) || !Array.isArray(nl['slots'])) {
+    if (
+      !isPlainObj(nl) ||
+      !Array.isArray(nl['markers']) ||
+      !Array.isArray(nl['slots']) ||
+      nl['markers'].length > MAX_PLAYERS_PER_ROOM ||
+      nl['slots'].length > MAX_PLAYERS_PER_ROOM + 1
+    ) {
       return false;
     }
+    let prevVal = -Infinity;
     for (const m of nl['markers']) {
-      if (!isPlainObj(m) || !isFiniteNum(m['value']) || typeof m['display'] !== 'string' || !Array.isArray(m['playerIds'])) {
+      if (
+        !isPlainObj(m) ||
+        !isFiniteNum(m['value']) ||
+        m['value'] <= prevVal ||
+        typeof m['display'] !== 'string' ||
+        m['display'].length > 64 ||
+        !Array.isArray(m['playerIds']) ||
+        !m['playerIds'].every((id) => isSafeId(id))
+      ) {
         return false;
       }
+      prevVal = m['value'];
     }
     for (const s of nl['slots']) {
       if (
         !isPlainObj(s) ||
         typeof s['id'] !== 'string' ||
+        s['id'].length > 16 ||
         typeof s['label'] !== 'string' ||
+        s['label'].length > 128 ||
         (s['min'] !== null && !isFiniteNum(s['min'])) ||
         (s['max'] !== null && !isFiniteNum(s['max']))
       ) {
@@ -678,7 +700,12 @@ export function isHostSnapshot(msg: unknown): msg is HostSnapshot {
 
   const rev = msg['reveal'];
   if (rev !== null) {
-    if (!isPlainObj(rev) || typeof rev['correctAnswer'] !== 'string' || !isPlainObj(rev['outcomes'])) {
+    if (
+      !isPlainObj(rev) ||
+      typeof rev['correctAnswer'] !== 'string' ||
+      rev['correctAnswer'].length > 64 ||
+      !isPlainObj(rev['outcomes'])
+    ) {
       return false;
     }
     if (rev['correctNumber'] !== undefined && !isFiniteNum(rev['correctNumber'])) return false;
@@ -686,8 +713,10 @@ export function isHostSnapshot(msg: unknown): msg is HostSnapshot {
       if (!isSafeId(pid) || !hasOwn(rev['outcomes'], pid) || !isPlainObj(o)) return false;
       if (
         typeof o['choice'] !== 'string' ||
+        o['choice'].length > 16 ||
         !isFiniteNum(o['token']) ||
         o['token'] <= 0 ||
+        o['token'] > MAX_TOKEN_VALUE ||
         typeof o['correct'] !== 'boolean' ||
         typeof o['overridden'] !== 'boolean'
       ) {

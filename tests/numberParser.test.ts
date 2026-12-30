@@ -42,6 +42,7 @@ describe('parseSmartNumber', () => {
     expect(parseSmartNumber('NaN')).toBeNull();
     expect(parseSmartNumber('Infinity')).toBeNull();
     expect(parseSmartNumber('3*10^8%')).toBeNull();
+    expect(parseSmartNumber('210^3')).toBeNull();
   });
 
   it('formats numbers compactly', () => {
@@ -49,5 +50,6 @@ describe('parseSmartNumber', () => {
     expect(formatNumberCompact(1500)).toBe('1,500');
     expect(formatNumberCompact(3_500_000)).toBe('3.5M');
     expect(formatNumberCompact(2_000_000_000)).toBe('2B');
+    expect(formatNumberCompact(1_000_000_000_000)).toBe('1T');
   });
 });

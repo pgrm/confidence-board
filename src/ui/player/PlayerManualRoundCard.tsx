@@ -72,8 +72,13 @@ export function PlayerManualRoundCard({
             </button>
           </div>
         )}
-        <button type="button" className="btn-sm" onClick={onAdvanceRound}>
-          Advance Local Round Counter (→ R{round + 1})
+        <button
+          type="button"
+          className="btn-sm"
+          disabled={round >= maxRounds}
+          onClick={onAdvanceRound}
+        >
+          {round >= maxRounds ? `Final Round (R${maxRounds})` : `Advance Local Round Counter (→ R${round + 1})`}
         </button>
       </div>
     </details>

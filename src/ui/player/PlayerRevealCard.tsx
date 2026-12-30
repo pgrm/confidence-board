@@ -10,7 +10,7 @@ export function PlayerRevealCard({ snapshot, ownedSeats }: PlayerRevealCardProps
   if (!snapshot.reveal) return null;
   return (
     <div className="card">
-      <div className="row-between">
+      <div className="row-between" style={{ flexWrap: 'wrap' }}>
         <h2>Round {snapshot.round} Reveal</h2>
         <span className="pill pill-success">Answer: {snapshot.reveal.correctAnswer}</span>
       </div>

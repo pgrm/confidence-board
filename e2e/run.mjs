@@ -24,6 +24,11 @@ function findBrowserExecutable() {
 }
 
 const CHROMIUM_PATH = findBrowserExecutable();
+const ANSI_RE = /\x1b\[[0-9;]*m/g;
+
+function stripAnsi(text) {
+  return text.replace(ANSI_RE, '');
+}
 
 function pickFreePort() {
   return new Promise((resolve, reject) => {
@@ -42,6 +47,33 @@ function pickFreePort() {
   });
 }
 
+function stopServer(proc) {
+  return new Promise((resolve) => {
+    if (!proc || proc.exitCode !== null) {
+      resolve();
+      return;
+    }
+    const forceTimer = setTimeout(() => {
+      try {
+        proc.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+      resolve();
+    }, 3000);
+    proc.once('exit', () => {
+      clearTimeout(forceTimer);
+      resolve();
+    });
+    try {
+      proc.kill('SIGTERM');
+    } catch {
+      clearTimeout(forceTimer);
+      resolve();
+    }
+  });
+}
+
 function startPreviewServer(port) {
   return new Promise((resolve, reject) => {
     const proc = spawn(
@@ -52,18 +84,29 @@ function startPreviewServer(port) {
     let stderrBuf = '';
     let stdoutBuf = '';
     let settled = false;
+    const readyRe = new RegExp(`http://127\\.0\\.0\\.1:${port}(?:/|\\b)`);
 
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
-      proc.kill('SIGTERM');
-      reject(new Error(`vite preview startup timed out\nstdout: ${stdoutBuf}\nstderr: ${stderrBuf}`));
-    }, 10000);
+      void stopServer(proc).then(() =>
+        reject(
+          new Error(
+            `vite preview startup timed out\nstdout: ${stripAnsi(stdoutBuf)}\nstderr: ${stripAnsi(stderrBuf)}`,
+          ),
+        ),
+      );
+    }, 15000);
 
+    proc.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(err);
+    });
     proc.stdout.on('data', (chunk) => {
-      const text = String(chunk);
-      stdoutBuf += text;
-      if (!settled && text.includes(`http://127.0.0.1:${port}`)) {
+      stdoutBuf += String(chunk);
+      if (!settled && readyRe.test(stripAnsi(stdoutBuf))) {
         settled = true;
         clearTimeout(timer);
         resolve(proc);
@@ -76,9 +119,18 @@ function startPreviewServer(port) {
       if (!settled && code !== null && code !== 0) {
         settled = true;
         clearTimeout(timer);
-        reject(new Error(`vite preview exited with code ${code}\nstderr: ${stderrBuf}`));
+        reject(new Error(`vite preview exited with code ${code}\nstderr: ${stripAnsi(stderrBuf)}`));
       }
     });
+  });
+}
+
+function attachErrorListeners(page, label, pageErrors, consoleErrors) {
+  page.on('pageerror', (e) => pageErrors.push(`${label}: ${e.message}`));
+  page.on('console', (m) => {
+    if (m.type() === 'error') {
+      consoleErrors.push(`${label}: ${m.text()}`);
+    }
   });
 }
 
@@ -116,227 +168,287 @@ async function run() {
   const server = await startPreviewServer(port);
   let browser;
   const pageErrors = [];
+  const consoleErrors = [];
+
+  const onSig = () => {
+    void stopServer(server).then(() => process.exit(130));
+  };
+  process.once('SIGINT', onSig);
+  process.once('SIGTERM', onSig);
 
   try {
-    browser = await chromium.launch({
-      ...(CHROMIUM_PATH ? { executablePath: CHROMIUM_PATH } : {}),
-      headless: true,
-      args: ['--no-sandbox', '--disable-dev-shm-usage'],
-    });
+    try {
+      browser = await chromium.launch({
+        ...(CHROMIUM_PATH ? { executablePath: CHROMIUM_PATH } : {}),
+        headless: true,
+        args: ['--no-sandbox', '--disable-dev-shm-usage'],
+      });
 
-    // -----------------------------------------------------------------------
-    // Check 0: PWA manifest & Service Worker served cleanly
-    // -----------------------------------------------------------------------
-    const checkCtx = await browser.newContext();
-    const checkPage = await checkCtx.newPage();
-    const manifestRes = await checkPage.request.get(`${url}manifest.webmanifest`);
-    assert.equal(manifestRes.status(), 200, 'manifest.webmanifest must return 200');
-    const swRes = await checkPage.request.get(`${url}sw.js`);
-    assert.equal(swRes.status(), 200, 'sw.js must return 200');
-    await checkCtx.close();
-    console.log('PASS [0] PWA manifest.webmanifest and sw.js served HTTP 200');
+      // -----------------------------------------------------------------------
+      // Check 0: PWA manifest, icons, Service Worker activation & real OFFLINE reload
+      // -----------------------------------------------------------------------
+      const pwaCtx = await browser.newContext();
+      const pwaPage = await pwaCtx.newPage();
+      attachErrorListeners(pwaPage, 'PWA', pageErrors, consoleErrors);
+      const manifestRes = await pwaPage.request.get(`${url}manifest.webmanifest`);
+      assert.equal(manifestRes.status(), 200, 'manifest.webmanifest must return 200');
+      const swRes = await pwaPage.request.get(`${url}sw.js`);
+      assert.equal(swRes.status(), 200, 'sw.js must return 200');
+      const iconRes = await pwaPage.request.get(`${url}apple-touch-icon.png`);
+      assert.equal(iconRes.status(), 200, 'apple-touch-icon.png must return 200');
 
-    // -----------------------------------------------------------------------
-    // Scenario 1: Real Chromium WebRTC DataChannel Pairing + True/False + Number Line
-    // -----------------------------------------------------------------------
-    const hostCtx = await browser.newContext();
-    const playerCtx = await browser.newContext();
-    const hostPage = await hostCtx.newPage();
-    const playerPage = await playerCtx.newPage();
-    hostPage.on('pageerror', (e) => pageErrors.push(`Host: ${e.message}`));
-    playerPage.on('pageerror', (e) => pageErrors.push(`Player: ${e.message}`));
-    hostPage.on('console', (m) => {
-      if (m.type() === 'error') console.log('[HOST ERROR]', m.text());
-    });
-    playerPage.on('console', (m) => {
-      if (m.type() === 'error') console.log('[PLAYER ERROR]', m.text());
-    });
+      await pwaPage.goto(url);
+      await pwaPage.evaluate(async () => {
+        if (!navigator.serviceWorker) throw new Error('Service Worker API unavailable');
+        await navigator.serviceWorker.ready;
+        if (!navigator.serviceWorker.controller) {
+          await new Promise((resolve) => {
+            navigator.serviceWorker.addEventListener('controllerchange', resolve, { once: true });
+            setTimeout(resolve, 4000);
+          });
+        }
+      });
+      await pwaPage.reload();
+      await pwaPage.getByText('Offline Ready').waitFor({ timeout: 5000 });
+      await pwaCtx.setOffline(true);
+      await pwaPage.reload();
+      await pwaPage.getByText('Travel-Ready Table Companion').waitFor({ timeout: 5000 });
+      await pwaCtx.close();
+      console.log('PASS [0] PWA manifest, PNG icon, SW precache, and offline reload verified');
 
-    await hostPage.goto(url);
-    await playerPage.goto(url);
+      // -----------------------------------------------------------------------
+      // Scenario 1: Real Chromium WebRTC DataChannel Pairing + True/False + Number Line
+      // -----------------------------------------------------------------------
+      const hostCtx = await browser.newContext();
+      const playerCtx = await browser.newContext();
+      const hostPage = await hostCtx.newPage();
+      const playerPage = await playerCtx.newPage();
+      attachErrorListeners(hostPage, 'Host', pageErrors, consoleErrors);
+      attachErrorListeners(playerPage, 'Player', pageErrors, consoleErrors);
 
-    // Host creates table
-    await hostPage.getByPlaceholder('e.g. Alex').fill('Alice');
-    await hostPage.getByRole('button', { name: 'Create Table (Host)' }).click();
-    const roomCode = (await hostPage.locator('.room-code').textContent()).trim();
-    assert.match(roomCode, /^[0-9A-Z]{6}$/);
+      await hostPage.goto(url);
+      await playerPage.goto(url);
 
-    // Host starts WebRTC pairing -> reads real W1: Offer QR
-    await hostPage.getByRole('button', { name: 'Pair Wi-Fi (QR)' }).click();
-    await hostPage.locator('dialog[open] textarea[readonly]').waitFor({ state: 'attached' });
-    const offerCode = await readRawQrCode(hostPage);
-    assert.ok(offerCode.startsWith('W1:'), 'Expected real W1: WebRTC Offer');
+      await hostPage.getByPlaceholder('e.g. Alex').fill('Alice');
+      await hostPage.getByRole('button', { name: 'Create Table (Host)' }).click();
+      const roomCode = (await hostPage.locator('.room-code').textContent()).trim();
+      assert.match(roomCode, /^[0-9A-Z]{6}$/);
 
-    // Player enters room code + name, scans Offer QR -> gets real W1: Answer QR
-    await playerPage.getByRole('button', { name: 'Join Existing Room' }).click();
-    await playerPage.getByPlaceholder('e.g. K7M2P9').fill(roomCode);
-    await playerPage.getByPlaceholder('Player 1 name').fill('Bob');
-    await playerPage.getByRole('button', { name: /Join via Local Wi-Fi WebRTC/ }).click();
-    await pasteQrCode(playerPage, offerCode);
-    await playerPage.locator('dialog[open] h2', { hasText: 'Show Answer QR to Host (2/2)' }).waitFor();
-    const answerCode = await readRawQrCode(playerPage);
-    assert.ok(answerCode.startsWith('W1:'), 'Expected real W1: WebRTC Answer');
+      await hostPage.getByRole('button', { name: 'Pair Wi-Fi (QR)' }).click();
+      await hostPage.locator('dialog[open] textarea[readonly]').waitFor({ state: 'attached' });
+      const offerCode = await readRawQrCode(hostPage);
+      assert.ok(offerCode.startsWith('W1:'), 'Expected real W1: WebRTC Offer');
 
-    // Host advances to Step 2 and pastes Answer QR -> real DataChannel opens!
-    await hostPage.getByRole('button', { name: 'Step 2: Scan Answer QR' }).click();
-    await pasteQrCode(hostPage, answerCode);
+      await playerPage.getByRole('button', { name: 'Join Existing Room' }).click();
+      await playerPage.getByPlaceholder('e.g. K7M2P9').fill(roomCode);
+      await playerPage.getByPlaceholder('Player 1 name').fill('Bob');
+      await playerPage.getByRole('button', { name: /Join via Local Wi-Fi WebRTC/ }).click();
+      await pasteQrCode(playerPage, offerCode);
+      await playerPage.locator('dialog[open] h2', { hasText: 'Show Answer QR to Host (2/2)' }).waitFor();
+      const answerCode = await readRawQrCode(playerPage);
+      assert.ok(answerCode.startsWith('W1:'), 'Expected real W1: WebRTC Answer');
 
-    await playerPage.getByText('Wi-Fi Connected').waitFor({ timeout: 10000 });
-    await hostPage.getByText(/Bob joined via Local Wi-Fi!/).waitFor({ timeout: 10000 });
-    console.log('PASS [1a] Real Chromium WebRTC DataChannel connected via W1: SDP pairing');
+      await hostPage.getByRole('button', { name: 'Step 2: Scan Answer QR' }).click();
+      await pasteQrCode(hostPage, answerCode);
 
-    // Host starts game -> Round 1 True/False over live WebRTC
-    await hostPage.getByRole('button', { name: /Start Game \(2 Players\)/ }).click();
-    await hostPage.getByRole('button', { name: 'True / False' }).click();
+      await playerPage.getByText('Wi-Fi Connected').waitFor({ timeout: 10000 });
+      await hostPage.getByText(/Bob joined via Local Wi-Fi!/).waitFor({ timeout: 10000 });
+      console.log('PASS [1a] Real Chromium WebRTC DataChannel connected via W1: SDP pairing');
 
-    // Player automatically receives Round 1 True/False over WebRTC and locks in TRUE + 10
-    await playerPage.getByRole('button', { name: 'True' }).waitFor({ timeout: 5000 });
-    await playerPage.getByRole('button', { name: 'True' }).click();
-    await playerPage.getByRole('button', { name: 'Token 10' }).click();
-    await playerPage.getByRole('button', { name: 'Lock In Bet (10)' }).click();
-    await hostPage.getByText('1/2 locked').waitFor({ timeout: 5000 });
+      await hostPage.getByRole('button', { name: /Start Game \(2 Players\)/ }).click();
+      await hostPage.getByRole('button', { name: 'True / False' }).click();
 
-    // Host locks in FALSE + 4
-    const hostBetCard = hostPage.getByRole('button', { name: 'Lock In Bet' }).locator('..');
-    await hostBetCard.getByRole('button', { name: 'False' }).click();
-    await hostBetCard.getByRole('button', { name: 'Token 4' }).click();
-    await hostBetCard.getByRole('button', { name: 'Lock In Bet (4)' }).click();
-    await hostPage.getByText('2/2 locked').waitFor({ timeout: 5000 });
+      await playerPage.getByRole('button', { name: 'True' }).waitFor({ timeout: 5000 });
+      await playerPage.getByRole('button', { name: 'True' }).click();
+      await playerPage.getByRole('button', { name: 'Token 10' }).click();
+      await playerPage.getByRole('button', { name: 'Lock In Bet (10)' }).click();
+      await hostPage.getByText('1/2 locked').waitFor({ timeout: 5000 });
 
-    // Host reveals TRUE -> Player automatically receives live reveal over WebRTC!
-    const revealCard = hostPage.getByText('Ready to reveal? Enter card answer:').locator('..');
-    await revealCard.getByRole('button', { name: 'True' }).click();
-    await revealCard.getByRole('button', { name: 'Reveal Answers & Score' }).click();
-    await playerPage.getByText('KEEP +10').waitFor({ timeout: 5000 });
+      const hostBetCard = hostPage.getByRole('button', { name: 'Lock In Bet' }).locator('..');
+      await hostBetCard.getByRole('button', { name: 'False' }).click();
+      await hostBetCard.getByRole('button', { name: 'Token 4' }).click();
+      await hostBetCard.getByRole('button', { name: 'Lock In Bet (4)' }).click();
+      await hostPage.getByText('2/2 locked').waitFor({ timeout: 5000 });
 
-    // Friendship override for Alice -> Host commits -> Round 2 Number Line over WebRTC!
-    await hostPage.getByRole('button', { name: 'Override' }).first().click();
-    await hostPage.getByText('KEEP +4').waitFor();
-    await hostPage.getByRole('button', { name: 'Commit & Next Round' }).click();
-    await hostPage.getByRole('button', { name: 'Number Line' }).click();
+      const revealCard = hostPage.getByText('Ready to reveal? Enter card answer:').locator('..');
+      await revealCard.getByRole('button', { name: 'True' }).click();
+      await revealCard.getByRole('button', { name: 'Reveal Answers & Score' }).click();
+      await playerPage.getByText('KEEP +10').waitFor({ timeout: 5000 });
 
-    await playerPage.getByPlaceholder(/384,400/).waitFor({ timeout: 5000 });
-    await playerPage.getByPlaceholder(/384,400/).fill('1.5k');
-    await playerPage.getByRole('button', { name: 'Lock In Estimate' }).click();
-    await hostPage.getByPlaceholder(/384,400/).fill('500');
-    await hostPage.getByRole('button', { name: 'Lock In Estimate' }).click();
-    await hostPage.getByText('2/2 locked').waitFor({ timeout: 5000 });
-    await hostPage.getByRole('button', { name: 'Reveal Number Line' }).click();
-    await hostPage.getByRole('button', { name: 'Open Betting' }).click();
+      await hostPage.getByRole('button', { name: 'Override' }).first().click();
+      await hostPage.getByText('KEEP +4').waitFor();
+      await hostPage.getByRole('button', { name: 'Commit & Next Round' }).click();
+      await hostPage.getByRole('button', { name: 'Number Line' }).click();
 
-    await playerPage.getByText('500 – 1,500').waitFor({ timeout: 5000 });
-    await playerPage.getByRole('button', { name: /500 – 1,500/ }).click();
-    await playerPage.getByRole('button', { name: 'Token 8' }).click();
-    await playerPage.getByRole('button', { name: 'Lock In Bet (8)' }).click();
-    await hostPage.getByRole('button', { name: /< 500/ }).click();
-    await hostPage.getByRole('button', { name: 'Token 2' }).click();
-    await hostPage.getByRole('button', { name: 'Lock In Bet (2)' }).click();
-    await hostPage.getByPlaceholder(/384,400/).fill('1000');
-    await hostPage.getByRole('button', { name: 'Reveal Answers & Score' }).click();
-    await playerPage.getByText('KEEP +8').waitFor({ timeout: 5000 });
-    console.log('PASS [1b] Full True/False + Friendship Override + 2-phase Number Line over live WebRTC');
+      await playerPage.getByPlaceholder(/384,400/).waitFor({ timeout: 5000 });
+      await playerPage.getByPlaceholder(/384,400/).fill('1.5k');
+      await playerPage.getByRole('button', { name: 'Lock In Estimate' }).click();
+      await hostPage.getByPlaceholder(/384,400/).fill('500');
+      await hostPage.getByRole('button', { name: 'Lock In Estimate' }).click();
+      await hostPage.getByText('2/2 locked').waitFor({ timeout: 5000 });
+      await hostPage.getByRole('button', { name: 'Reveal Number Line' }).click();
+      await hostPage.getByRole('button', { name: 'Open Betting' }).click();
 
-    // -----------------------------------------------------------------------
-    // Scenario 2: Reload Recovery + Mid-Round QR-RPC Failover
-    // -----------------------------------------------------------------------
-    await hostPage.getByRole('button', { name: 'Commit & Next Round' }).click();
-    await hostPage.getByRole('button', { name: 'More or Less' }).click();
+      await playerPage.getByText('500 – 1,500').waitFor({ timeout: 5000 });
+      await playerPage.getByRole('button', { name: /500 – 1,500/ }).click();
+      await playerPage.getByRole('button', { name: 'Token 8' }).click();
+      await playerPage.getByRole('button', { name: 'Lock In Bet (8)' }).click();
+      await hostPage.getByRole('button', { name: /< 500/ }).click();
+      await hostPage.getByRole('button', { name: 'Token 2' }).click();
+      await hostPage.getByRole('button', { name: 'Lock In Bet (2)' }).click();
+      await hostPage.getByPlaceholder(/384,400/).fill('1000');
+      await hostPage.getByRole('button', { name: 'Reveal Answers & Score' }).click();
+      await playerPage.getByText('KEEP +8').waitFor({ timeout: 5000 });
+      console.log('PASS [1b] Full True/False + Friendship Override + 2-phase Number Line over live WebRTC');
 
-    await playerPage.reload();
-    await playerPage.getByRole('button', { name: 'Resume' }).click();
-    await playerPage.getByRole('button', { name: 'Reconnect Wi-Fi' }).waitFor({ timeout: 5000 });
+      // -----------------------------------------------------------------------
+      // Scenario 2: Reload Recovery + Mid-Round QR-RPC Failover
+      // -----------------------------------------------------------------------
+      await hostPage.getByRole('button', { name: 'Commit & Next Round' }).click();
+      await hostPage.getByRole('button', { name: 'More or Less' }).click();
 
-    // Player switches to QR-RPC backup & submits bet via E1: QR without losing progress
-    await playerPage.getByRole('button', { name: 'Use QR-RPC' }).click();
-    await playerPage.getByRole('button', { name: 'More' }).click();
-    await playerPage.getByRole('button', { name: 'Token 7' }).click();
-    await playerPage.getByRole('button', { name: 'Lock In Bet (7)' }).click();
-    const failoverQr = await readRawQrCode(playerPage);
-    await closeOpenDialog(playerPage);
+      await playerPage.reload();
+      await playerPage.getByRole('button', { name: 'Resume' }).click();
+      await playerPage.getByRole('button', { name: 'Reconnect Wi-Fi' }).waitFor({ timeout: 5000 });
 
-    // Host reloads too and resumes!
-    await hostPage.reload();
-    await hostPage.getByRole('button', { name: 'Resume' }).click();
-    await hostPage.getByRole('button', { name: /Scan Player QR/ }).click();
-    await pasteQrCode(hostPage, failoverQr);
-    await hostPage.getByText(/Locked in 1 bet/).waitFor({ timeout: 5000 });
-    console.log('PASS [2] Reload recovery + mid-round WebRTC -> E1: QR-RPC failover');
+      await playerPage.getByRole('button', { name: 'Use QR-RPC' }).click();
+      await playerPage.getByRole('button', { name: 'More' }).click();
+      await playerPage.getByRole('button', { name: 'Token 7' }).click();
+      await playerPage.getByRole('button', { name: 'Lock In Bet (7)' }).click();
+      const failoverQr = await readRawQrCode(playerPage);
+      await closeOpenDialog(playerPage);
 
-    await hostCtx.close();
-    await playerCtx.close();
+      await hostPage.reload();
+      await hostPage.getByRole('button', { name: 'Resume' }).click();
+      await hostPage.getByRole('button', { name: /Scan Player QR/ }).click();
+      await pasteQrCode(hostPage, failoverQr);
+      await hostPage.getByText(/Locked in 1 bet/).waitFor({ timeout: 5000 });
+      console.log('PASS [2] Reload recovery + mid-round WebRTC -> E1: QR-RPC failover');
 
-    // -----------------------------------------------------------------------
-    // Scenario 3: Shared Player Phone (2 seats) Privacy Curtain -> 1 Batched QR + Take Over
-    // -----------------------------------------------------------------------
-    const h3Ctx = await browser.newContext();
-    const p3Ctx = await browser.newContext();
-    const h3 = await h3Ctx.newPage();
-    const p3 = await p3Ctx.newPage();
-    h3.on('pageerror', (e) => pageErrors.push(`Host3: ${e.message}`));
-    p3.on('pageerror', (e) => pageErrors.push(`Player3: ${e.message}`));
+      await hostCtx.close();
+      await playerCtx.close();
 
-    await h3.goto(url);
-    await p3.goto(url);
+      // -----------------------------------------------------------------------
+      // Scenario 3: Shared Player Phone (2 seats) Batched QR + Take Over
+      // -----------------------------------------------------------------------
+      const h3Ctx = await browser.newContext();
+      const p3Ctx = await browser.newContext();
+      const h3 = await h3Ctx.newPage();
+      const p3 = await p3Ctx.newPage();
+      attachErrorListeners(h3, 'Host3', pageErrors, consoleErrors);
+      attachErrorListeners(p3, 'Player3', pageErrors, consoleErrors);
 
-    await h3.getByPlaceholder('e.g. Alex').fill('Host');
-    await h3.getByRole('button', { name: 'Create Table (Host)' }).click();
-    const r3 = (await h3.locator('.room-code').textContent()).trim();
+      await h3.goto(url);
+      await p3.goto(url);
 
-    await p3.getByRole('button', { name: 'Join Existing Room' }).click();
-    await p3.getByPlaceholder('e.g. K7M2P9').fill(r3);
-    await p3.getByPlaceholder('Player 1 name').fill('Bob');
-    await p3.getByRole('button', { name: '+ Share Phone' }).click();
-    await p3.getByPlaceholder('Player 2 name').fill('Carol');
-    await p3.getByRole('button', { name: /Join via QR-RPC/ }).click();
-    const joinQr = await readRawQrCode(p3);
-    await closeOpenDialog(p3);
+      await h3.getByPlaceholder('e.g. Alex').fill('Host');
+      await h3.getByRole('button', { name: 'Create Table (Host)' }).click();
+      const r3 = (await h3.locator('.room-code').textContent()).trim();
 
-    await h3.getByRole('button', { name: 'Scan QR-RPC Join' }).click();
-    await pasteQrCode(h3, joinQr);
-    await h3.getByText(/Bob, Carol joined via QR-RPC!/).waitFor();
-    await h3.getByRole('button', { name: /Start Game \(3 Players\)/ }).click();
-    await h3.getByRole('button', { name: 'True / False' }).click();
+      await p3.getByRole('button', { name: 'Join Existing Room' }).click();
+      await p3.getByPlaceholder('e.g. K7M2P9').fill(r3);
+      await p3.getByPlaceholder('Player 1 name').fill('Bob');
+      await p3.getByRole('button', { name: '+ Share Phone' }).click();
+      await p3.getByPlaceholder('Player 2 name').fill('Carol');
+      await p3.getByRole('button', { name: /Join via QR-RPC/ }).click();
+      const joinQr = await readRawQrCode(p3);
+      await closeOpenDialog(p3);
 
-    // Shared Player phone locks both seats behind privacy curtain -> 1 batched QR
-    await p3.getByRole('button', { name: /Bob/ }).click();
-    await p3.getByRole('button', { name: /I am Bob/ }).click();
-    await p3.getByRole('button', { name: 'True' }).click();
-    await p3.getByRole('button', { name: 'Token 9' }).click();
-    await p3.getByRole('button', { name: 'Lock In Bet (9)' }).click();
+      await h3.getByRole('button', { name: 'Scan QR-RPC Join' }).click();
+      await pasteQrCode(h3, joinQr);
+      await h3.getByText(/Bob, Carol joined via QR-RPC!/).waitFor();
+      await h3.getByRole('button', { name: /Start Game \(3 Players\)/ }).click();
+      await h3.getByRole('button', { name: 'True / False' }).click();
 
-    await p3.getByRole('button', { name: /Carol/ }).click();
-    await p3.getByRole('button', { name: /I am Carol/ }).click();
-    await p3.getByRole('button', { name: 'False' }).click();
-    await p3.getByRole('button', { name: 'Token 3' }).click();
-    await p3.getByRole('button', { name: 'Lock In Bet (3)' }).click();
+      await p3.getByRole('button', { name: /Bob/ }).click();
+      await p3.getByRole('button', { name: /I am Bob/ }).click();
+      await p3.getByRole('button', { name: 'True' }).click();
+      await p3.getByRole('button', { name: 'Token 9' }).click();
+      await p3.getByRole('button', { name: 'Lock In Bet (9)' }).click();
 
-    const batchBetQr = await readRawQrCode(p3);
-    await closeOpenDialog(p3);
+      await p3.getByRole('button', { name: /Carol/ }).click();
+      await p3.getByRole('button', { name: /I am Carol/ }).click();
+      await p3.getByRole('button', { name: 'False' }).click();
+      await p3.getByRole('button', { name: 'Token 3' }).click();
+      await p3.getByRole('button', { name: 'Lock In Bet (3)' }).click();
 
-    await h3.getByRole('button', { name: /Scan Player QR/ }).click();
-    await pasteQrCode(h3, batchBetQr);
-    await h3.getByText(/Locked in 2 bets/).waitFor();
-    await h3.getByText('2/3 locked').waitFor();
+      const batchBetQr = await readRawQrCode(p3);
+      await closeOpenDialog(p3);
 
-    // Host reveals, commits, then takes over Bob mid-game!
-    const r3Reveal = h3.getByText('Ready to reveal? Enter card answer:').locator('..');
-    await r3Reveal.getByRole('button', { name: 'True' }).click();
-    await r3Reveal.getByRole('button', { name: 'Reveal Answers & Score' }).click();
-    await h3.getByRole('button', { name: 'Commit & Next Round' }).click();
-    await h3.getByRole('button', { name: 'Seats & Sync' }).click();
-    await h3.getByRole('button', { name: 'Take Over' }).first().click();
-    await h3.getByText(/Took over Bob on Host phone/).waitFor();
-    await h3.getByText('(9 pts)').waitFor();
-    console.log('PASS [3] Shared 2-seat Player phone batched QR + mid-game Host Take Over');
+      await h3.getByRole('button', { name: /Scan Player QR/ }).click();
+      await pasteQrCode(h3, batchBetQr);
+      await h3.getByText(/Locked in 2 bets/).waitFor();
+      await h3.getByText('2/3 locked').waitFor();
 
-    await h3Ctx.close();
-    await p3Ctx.close();
+      const r3Reveal = h3.getByText('Ready to reveal? Enter card answer:').locator('..');
+      await r3Reveal.getByRole('button', { name: 'True' }).click();
+      await r3Reveal.getByRole('button', { name: 'Reveal Answers & Score' }).click();
+      await h3.getByRole('button', { name: 'Commit & Next Round' }).click();
+      await h3.getByRole('button', { name: 'Seats & Sync' }).click();
+      await h3.getByRole('button', { name: 'Take Over' }).first().click();
+      await h3.getByText(/Took over Bob on Host phone/).waitFor();
+      const bobRow = h3.locator('.player-row', { hasText: 'Bob' }).first();
+      await bobRow.getByText('(9 pts)').waitFor();
+      console.log('PASS [3] Shared 2-seat Player phone batched QR + mid-game Host Take Over');
 
-    assert.equal(pageErrors.length, 0, `Uncaught page errors: ${pageErrors.join(' | ')}`);
-    console.log('ALL CHROMIUM E2E SCENARIOS PASSED');
+      await h3Ctx.close();
+      await p3Ctx.close();
+
+      // -----------------------------------------------------------------------
+      // Scenario 4: 1-Round Tie Game -> Final Standings (both #1)
+      // -----------------------------------------------------------------------
+      const h4Ctx = await browser.newContext();
+      const h4 = await h4Ctx.newPage();
+      attachErrorListeners(h4, 'Host4', pageErrors, consoleErrors);
+      await h4.goto(url);
+
+      await h4.getByPlaceholder('e.g. Alex').fill('Alice');
+      await h4.getByRole('button', { name: 'Create Table (Host)' }).click();
+      await h4.getByPlaceholder('Add local player on Host phone...').fill('Bob');
+      await h4.getByRole('button', { name: '+ Add' }).click();
+      await h4.locator('summary', { hasText: 'Token values & round settings' }).click();
+      await h4.getByLabel(/Token values/).fill('5');
+      await h4.getByRole('button', { name: 'Apply' }).click();
+      await h4.getByRole('button', { name: /Start Game \(2 Players\)/ }).click();
+      await h4.getByRole('button', { name: 'Number Line' }).click();
+
+      // Only 1 estimate submitted (tests 1-estimate Number Line!)
+      await h4.getByRole('button', { name: /Alice/ }).click();
+      await h4.getByRole('button', { name: /I am Alice/ }).click();
+      await h4.getByPlaceholder(/384,400/).fill('100');
+      await h4.getByRole('button', { name: 'Lock In Estimate' }).click();
+      await h4.getByRole('button', { name: 'Reveal Number Line' }).click();
+      await h4.getByText('< 100').waitFor();
+      await h4.getByText('> 100').waitFor();
+      await h4.getByRole('button', { name: 'Open Betting' }).click();
+
+      for (const name of ['Alice', 'Bob']) {
+        await h4.getByRole('button', { name: new RegExp(name) }).click();
+        await h4.getByRole('button', { name: new RegExp(`I am ${name}`) }).click();
+        await h4.getByRole('button', { name: /> 100/ }).click();
+        await h4.getByRole('button', { name: 'Token 5' }).click();
+        await h4.getByRole('button', { name: 'Lock In Bet (5)' }).click();
+      }
+      await h4.getByPlaceholder(/384,400/).fill('200');
+      await h4.getByRole('button', { name: 'Reveal Answers & Score' }).click();
+      await h4.getByRole('button', { name: 'Final Standings' }).click();
+      await h4.getByText('🏆 Final Standings').waitFor();
+      const rankOnes = await h4.locator('.player-row.outcome-win', { hasText: '#1' }).count();
+      assert.equal(rankOnes, 2, 'Both tied winners must display #1 with winner styling');
+      console.log('PASS [4] 1-round 1-estimate Number Line -> Final Standings tie (#1 / #1)');
+
+      await h4Ctx.close();
+
+      assert.equal(pageErrors.length, 0, `Uncaught page errors: ${pageErrors.join(' | ')}`);
+      assert.equal(consoleErrors.length, 0, `Console errors: ${consoleErrors.join(' | ')}`);
+      console.log('ALL CHROMIUM E2E SCENARIOS PASSED');
+    } finally {
+      if (browser) await browser.close();
+    }
   } finally {
-    if (browser) await browser.close();
-    server.kill('SIGTERM');
+    process.removeListener('SIGINT', onSig);
+    process.removeListener('SIGTERM', onSig);
+    await stopServer(server);
   }
 }
 

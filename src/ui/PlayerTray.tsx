@@ -102,7 +102,7 @@ export function PlayerBetTray({
 
   const fallbackSlots = Array.from({ length: Math.max(2, playerCount + 1) }, (_, i) => ({
     id: `S${i}`,
-    label: i === 0 ? 'Slot S0 (< lowest)' : i === playerCount ? `Slot S${i} (> highest)` : `Slot S${i}`,
+    label: i === 0 ? 'Slot S0 (< lowest)' : `Slot S${i}`,
   }));
 
   const handleConfirm = () => {
@@ -122,7 +122,7 @@ export function PlayerBetTray({
           <span className="tiny">
             {numberLine
               ? 'Pick the interval where the true answer lands:'
-              : 'Skipped Host sync QR? Pick the slot ID shown on the Host table display:'}
+              : 'Skipped Host sync QR? Check the Host table for the valid slot ID (fewer slots if estimates tied):'}
           </span>
           {numberLine
             ? numberLine.slots.map((slot) => (

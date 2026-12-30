@@ -40,6 +40,7 @@ export function AddLocalSeatForm({
       <div className="row">
         <input
           type="text"
+          maxLength={32}
           placeholder={placeholder}
           value={name}
           onChange={(e) => setName(e.target.value)}

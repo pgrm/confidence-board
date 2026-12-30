@@ -58,7 +58,10 @@ interface PendingSlot {
   boundDeviceId: string | null;
   offerToken: string;
   step: 'show_offer' | 'scan_answer' | 'connecting';
+  timeoutId?: ReturnType<typeof setTimeout>;
 }
+
+const UNBOUND_HANDSHAKE_TIMEOUT_MS = 25000;
 
 /**
  * Deep module owning all Host session state synchronously:
@@ -476,11 +479,11 @@ export class HostController {
                 const next = setDeviceConnected(this.state, slot.boundDeviceId, false, this.deps.clock.now());
                 this.setState(next);
               }
-            } else if (status === 'failed' || status === 'closed') {
+            } else {
               this.cleanupPendingSlot(slotId);
               this.flash(
                 'error',
-                'Local Wi-Fi pairing failed (Wi-Fi isolation or firewall). Use phone hotspot or QR-RPC backup.',
+                'Local Wi-Fi pairing failed (Wi-Fi isolation or game already started). Use hotspot, QR-RPC, or add a Host local seat.',
               );
             }
           }
@@ -528,6 +531,8 @@ export class HostController {
 
     slot.peer = peer;
     this.pendingSlots.set(slotId, slot);
+    // Track slot immediately so cancelWebRtcPairing() works even during ICE gathering
+    this.activePairingSlotId = slotId;
 
     try {
       const offerToken = await peer.createOfferToken();
@@ -537,7 +542,6 @@ export class HostController {
       }
       slot.offerToken = offerToken;
       slot.step = 'show_offer';
-      this.activePairingSlotId = slotId;
       this.emit();
     } catch (err) {
       this.cleanupPendingSlot(slotId);
@@ -576,6 +580,16 @@ export class HostController {
       }
       if (!slot.boundDeviceId) {
         slot.step = 'connecting';
+        if (slot.timeoutId) clearTimeout(slot.timeoutId);
+        slot.timeoutId = setTimeout(() => {
+          if (!this.disposed && this.pendingSlots.has(slot.slotId) && !slot.boundDeviceId) {
+            this.cleanupPendingSlot(slot.slotId);
+            this.flash(
+              'error',
+              'Local Wi-Fi handshake timed out. Switch to phone hotspot or use QR-RPC backup.',
+            );
+          }
+        }, UNBOUND_HANDSHAKE_TIMEOUT_MS);
         this.flash('success', 'Pairing answer accepted — waiting for local Wi-Fi channel...');
       }
       this.emit();
@@ -594,6 +608,7 @@ export class HostController {
   private cleanupPendingSlot(slotId: string): void {
     const slot = this.pendingSlots.get(slotId);
     if (slot) {
+      if (slot.timeoutId) clearTimeout(slot.timeoutId);
       this.pendingSlots.delete(slotId);
       slot.peer.close();
     }
@@ -610,7 +625,10 @@ export class HostController {
   /** React unmount cleanup: closes live sockets while keeping subscribers intact for StrictMode remount. */
   deactivate(): void {
     this.disposed = true;
-    for (const slot of this.pendingSlots.values()) slot.peer.close();
+    for (const slot of this.pendingSlots.values()) {
+      if (slot.timeoutId) clearTimeout(slot.timeoutId);
+      slot.peer.close();
+    }
     this.pendingSlots.clear();
     this.activePairingSlotId = null;
     for (const peer of this.activePeers.values()) peer.close();

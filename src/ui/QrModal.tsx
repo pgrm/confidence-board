@@ -53,10 +53,11 @@ export function QrDisplayModal({
 
     let cancelled = false;
     setQrError(null);
+    const dpr = typeof window !== 'undefined' ? Math.max(2, Math.ceil(window.devicePixelRatio || 1)) : 2;
     QRCode.toCanvas(canvas, value, {
       errorCorrectionLevel: value.length > 320 ? 'L' : 'M',
       margin: 2,
-      width: 320,
+      scale: dpr * 2,
       color: { dark: '#000000', light: '#ffffff' },
     }).catch(() => {
       if (!cancelled) {
@@ -90,6 +91,9 @@ export function QrDisplayModal({
       ref={dialogRef}
       className="modal"
       aria-labelledby={titleId}
+      onClick={(e) => {
+        if (e.target === dialogRef.current) onClose();
+      }}
       onCancel={(e) => {
         e.preventDefault();
         onClose();
@@ -109,7 +113,7 @@ export function QrDisplayModal({
             {qrError}
           </div>
         ) : (
-          <div className="qr-frame" role="img" aria-label={title || 'QR Code'}>
+          <div className="qr-frame" role="img" aria-label={title ? `${title} QR code` : 'QR Code'}>
             <canvas ref={canvasRef} aria-hidden="true" />
           </div>
         )}
@@ -341,6 +345,9 @@ export function QrScanModal({ open, title, subtitle, onScan, onClose }: QrScanMo
       ref={dialogRef}
       className="modal"
       aria-labelledby={titleId}
+      onClick={(e) => {
+        if (e.target === dialogRef.current) onClose();
+      }}
       onCancel={(e) => {
         e.preventDefault();
         onClose();
