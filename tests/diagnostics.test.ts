@@ -1,0 +1,135 @@
+import { beforeEach, describe, expect, it } from 'vitest';
+import {
+  anonymizeHostAddress,
+  buildGitHubBugReportUrl,
+  classifyConnectionFailure,
+  clearDiagnostics,
+  formatDiagnosticReport,
+  getDiagnosticEvents,
+  getLatestDiagnosis,
+  logDiag,
+  recordDiagnosis,
+} from '../src/protocol/diagnostics';
+import { inspectSdpCandidates } from '../src/protocol/sdpCodec';
+
+describe('diagnostics & root-cause classifier', () => {
+  beforeEach(() => {
+    clearDiagnostics();
+  });
+
+  it('anonymizes IP addresses and mDNS hostnames without leaking raw LAN IPs', () => {
+    expect(anonymizeHostAddress('192.168.1.42')).toBe('192.168.x.x');
+    expect(anonymizeHostAddress('10.20.30.40')).toBe('10.x.x.x');
+    expect(anonymizeHostAddress('172.16.5.9')).toBe('172.x.x.x');
+    expect(anonymizeHostAddress('1234abcd.local')).toBe('mdns:.local');
+    expect(anonymizeHostAddress('127.0.0.1')).toBe('loopback');
+    expect(anonymizeHostAddress('::1')).toBe('loopback');
+    expect(anonymizeHostAddress('fe80::1234')).toBe('ipv6-link-local');
+    expect(anonymizeHostAddress('2001:db8::1')).toBe('ipv6-global');
+  });
+
+  it('inspects SDP candidate mixes accurately', () => {
+    const sdp = [
+      'a=candidate:1 1 udp 100 192.168.1.10 5000 typ host',
+      'a=candidate:2 1 udp 100 abcdef.local 5001 typ host',
+      'a=candidate:3 1 udp 100 127.0.0.1 5002 typ host',
+      'a=candidate:4 1 tcp 100 192.168.1.10 9 typ host',
+      'a=candidate:5 1 udp 100 203.0.113.5 5003 typ srflx',
+      'a=candidate:6 1 udp 100 fe80::1 5004 typ host',
+    ].join('\r\n');
+
+    expect(inspectSdpCandidates(sdp)).toEqual({
+      totalRaw: 6,
+      keptUdpHost: 3,
+      ipv4Lan: 1,
+      mdnsLocal: 1,
+      ipv4Other: 0,
+      ipv6Global: 0,
+      ipv6LinkLocal: 1,
+      loopbackFiltered: 1,
+      tcpFiltered: 1,
+      srflxOrRelay: 1,
+    });
+  });
+
+  it('classifies unsupported browser vs mDNS block vs LAN isolation vs offer mismatch vs bug', () => {
+    expect(
+      classifyConnectionFailure({ webrtcSupported: false, stage: 'support' }).code,
+    ).toBe('UNSUPPORTED_BROWSER');
+
+    expect(
+      classifyConnectionFailure({ webrtcSupported: true, stage: 'offer_mismatch' }).code,
+    ).toBe('OFFER_EXPIRED_OR_USED');
+
+    expect(
+      classifyConnectionFailure({ webrtcSupported: true, stage: 'sdp_or_api' }).category,
+    ).toBe('bug');
+
+    expect(
+      classifyConnectionFailure({
+        webrtcSupported: true,
+        stage: 'gather',
+        candidateStats: inspectSdpCandidates('a=candidate:1 1 udp 1 127.0.0.1 5000 typ host'),
+      }).code,
+    ).toBe('NO_LOCAL_CANDIDATES');
+
+    expect(
+      classifyConnectionFailure({
+        webrtcSupported: true,
+        stage: 'ice_timeout',
+        candidateStats: inspectSdpCandidates('a=candidate:1 1 udp 1 uuid.local 5000 typ host'),
+      }).code,
+    ).toBe('MDNS_ONLY_BLOCKED');
+
+    expect(
+      classifyConnectionFailure({
+        webrtcSupported: true,
+        stage: 'ice_timeout',
+        candidateStats: inspectSdpCandidates('a=candidate:1 1 udp 1 192.168.0.5 5000 typ host'),
+      }).code,
+    ).toBe('LAN_BLOCKED_OR_ISOLATED');
+
+    expect(
+      classifyConnectionFailure({
+        webrtcSupported: true,
+        stage: 'ice_failed',
+        candidateStats: null,
+      }).category,
+    ).toBe('bug');
+  });
+
+  it('redacts secret-like fields, caps ring buffer at 200, formats reports, and builds GitHub issue URL', () => {
+    logDiag('info', 'webrtc', 'test_redact', {
+      authToken: 'super_secret',
+      sdp: 'v=0...',
+      elapsedMs: 120,
+    });
+    expect(getDiagnosticEvents()[0]?.detail).toEqual({
+      authToken: '[redacted]',
+      sdp: '[redacted]',
+      elapsedMs: 120,
+    });
+
+    for (let i = 0; i < 230; i++) {
+      logDiag('info', 'session', `evt_${i}`);
+    }
+    expect(getDiagnosticEvents()).toHaveLength(200);
+
+    const diag = classifyConnectionFailure({
+      webrtcSupported: true,
+      stage: 'ice_timeout',
+      candidateStats: inspectSdpCandidates('a=candidate:1 1 udp 1 192.168.1.42 5000 typ host'),
+    });
+    recordDiagnosis(diag);
+    expect(getLatestDiagnosis()?.code).toBe('LAN_BLOCKED_OR_ISOLATED');
+
+    const report = formatDiagnosticReport({ role: 'host', roomId: 'K7M2P9' });
+    expect(report).toContain('Confidence Board Diagnostic Report');
+    expect(report).toContain('LAN_BLOCKED_OR_ISOLATED');
+    expect(report).not.toContain('192.168.1.42');
+
+    const url = buildGitHubBugReportUrl(diag, { role: 'host', roomId: 'K7M2P9' });
+    expect(url).toContain('https://github.com/pgrm/confidence-board/issues/new');
+    expect(url).toContain('LAN_BLOCKED_OR_ISOLATED');
+  });
+});

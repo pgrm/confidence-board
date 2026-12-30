@@ -157,6 +157,34 @@ export interface RoundRecord {
   outcomes: Record<string, RoundOutcome>;
 }
 
+export interface GameStanding {
+  playerId: string;
+  name: string;
+  color: string;
+  score: number;
+  rank: number;
+  won: boolean;
+}
+
+export interface CompletedGameRecord {
+  gameNumber: number;
+  finishedAt: number;
+  totalRounds: number;
+  standings: GameStanding[];
+  history: RoundRecord[];
+}
+
+export interface TableLeaderboardEntry {
+  playerId: string;
+  name: string;
+  color: string;
+  gamesWon: number;
+  gamesPlayed: number;
+  totalPoints: number;
+  rank: number;
+  active: boolean;
+}
+
 export interface ActiveRoundState {
   mode: RoundMode | null;
   /** Captured when the round starts so mid-game seat additions don't mutate the current reader. */
@@ -177,6 +205,8 @@ export interface RoomState {
   /** When true, Host is a dedicated Table Display centerpiece (no local seats, no Take Over). */
   displayOnly?: boolean;
   config: RoomConfig;
+  /** 1-indexed game counter for the persistent Table. */
+  gameNumber: number;
   round: number;
   /** Monotonic index tracking next reader rotation independently of later player additions. */
   readerCursor: number;
@@ -187,7 +217,9 @@ export interface RoomState {
   players: Player[];
   activeRound: ActiveRoundState;
   history: RoundRecord[];
-  /** Keyed by `${deviceId}:${round}:${type}` for idempotent replay protection. */
+  /** Completed games played at this persistent Table. */
+  completedGames: CompletedGameRecord[];
+  /** Keyed by `${deviceId}:${gameNumber}:${round}:${type}` for idempotent replay protection. */
   processedSeqs: Record<string, number>;
 }
 
@@ -261,6 +293,8 @@ export interface HostSnapshot {
   v: 1;
   roomId: string;
   rev: number;
+  gameNumber?: number;
+  tableWins?: Record<string, number>;
   round: number;
   phase: Phase;
   mode: RoundMode | null;

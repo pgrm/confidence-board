@@ -16,7 +16,9 @@ import {
   type RoundMode,
   type SnapshotPlayer,
 } from '../engine/types';
-import { decodeRpcQr, encodeRpcQr, isHostSnapshot } from '../protocol/qrCodec';
+import { classifyConnectionFailure, recordDiagnosis } from '../protocol/diagnostics';
+import { loadUserPreferences, saveUserPreferences } from '../protocol/preferences';
+import { decodeRpcQr, encodeCombinedReturnQr, encodeRpcQr, isHostSnapshot } from '../protocol/qrCodec';
 import { extractOfferPayload } from '../protocol/qrLink';
 import { decompressSdp } from '../protocol/sdpCodec';
 import {
@@ -62,7 +64,14 @@ export interface PlayerViewSnapshot {
 
 export function createDefaultPlayerSession(
   idGen: (prefix: string, len?: number) => string = randomId,
+  storage?: Parameters<typeof loadUserPreferences>[0],
 ): PlayerSession {
+  const prefs = loadUserPreferences(storage);
+  const seats: PlayerSeatDraft[] = prefs.playerSeats.map((s) => ({
+    id: idGen('p', 6),
+    name: s.name,
+    color: s.color,
+  }));
   return {
     v: 1,
     deviceId: idGen('d', 6),
@@ -72,7 +81,7 @@ export function createDefaultPlayerSession(
     transport: 'qr',
     joined: false,
     seq: 1,
-    seats: [{ id: idGen('p', 6), name: '', color: PLAYER_COLORS[1] }],
+    seats: seats.length > 0 ? seats : [{ id: idGen('p', 6), name: '', color: PLAYER_COLORS[1] }],
     snapshot: null,
     localUsedTokens: {},
     manualOverrideActive: false,
@@ -113,6 +122,7 @@ export class PlayerController {
 
   private session: PlayerSession;
   private peer: PeerLike | null = null;
+  private connectTimerId: ReturnType<typeof setTimeout> | null = null;
   private hasSentJoinOnPeer = false;
   private rtcStatus: PeerConnectionStatus = 'idle';
   private answerQrToken: string | null = null;
@@ -304,8 +314,8 @@ export class PlayerController {
     return seq;
   }
 
-  private flash(kind: Banner['kind'], text: string): void {
-    this.banner = { kind, text };
+  private flash(kind: Banner['kind'], text: string, showDiagnostics = false): void {
+    this.banner = showDiagnostics ? { kind, text, showDiagnostics } : { kind, text };
     this.emit();
   }
 
@@ -342,15 +352,24 @@ export class PlayerController {
     });
   }
 
+  private persistSeatPrefs(seats: PlayerSeatDraft[]): void {
+    saveUserPreferences(
+      { playerSeats: seats.map((s) => ({ name: s.name, color: s.color })) },
+      this.deps.storage,
+    );
+  }
+
   addSeatDraft(): void {
     if (this.session.joined || this.session.seats.length >= MAX_SEATS_PER_DEVICE) return;
     const nextColor = PLAYER_COLORS[(this.session.seats.length + 1) % PLAYER_COLORS.length]!;
+    const nextSeats = [
+      ...this.session.seats,
+      { id: this.deps.ids.nextId('p', 6), name: '', color: nextColor },
+    ];
+    this.persistSeatPrefs(nextSeats);
     this.updateSession({
       ...this.session,
-      seats: [
-        ...this.session.seats,
-        { id: this.deps.ids.nextId('p', 6), name: '', color: nextColor },
-      ],
+      seats: nextSeats,
     });
   }
 
@@ -363,14 +382,17 @@ export class PlayerController {
         ? { ...patch, name: truncateCodePoints(patch.name, MAX_NAME_LENGTH) }
         : patch;
     next[idx] = { ...next[idx]!, ...sanitizedPatch };
+    this.persistSeatPrefs(next);
     this.updateSession({ ...this.session, seats: next });
   }
 
   removeSeatDraft(idx: number): void {
     if (this.session.joined || this.session.seats.length <= 1) return;
+    const nextSeats = this.session.seats.filter((_, i) => i !== idx);
+    this.persistSeatPrefs(nextSeats);
     this.updateSession({
       ...this.session,
-      seats: this.session.seats.filter((_, i) => i !== idx),
+      seats: nextSeats,
     });
   }
 
@@ -487,11 +509,18 @@ export class PlayerController {
       );
     }
 
+    const prevGameNum = prev.snapshot?.gameNumber ?? 1;
+    const nextGameNum = incoming.gameNumber ?? 1;
+    const isNewGame =
+      nextGameNum > prevGameNum ||
+      (prev.snapshot?.phase === 'finished' &&
+        (incoming.phase === 'lobby' || incoming.phase === 'mode_select'));
+
     const isSettledRound = incoming.phase === 'reveal' || incoming.phase === 'finished';
-    const nextUsed = { ...prev.localUsedTokens };
+    const nextUsed: Record<string, number[]> = isNewGame ? {} : { ...prev.localUsedTokens };
     for (const p of incoming.players) {
       if (p.deviceId !== prev.deviceId || !hasOwn(p, 'id')) continue;
-      if (isSettledRound || incoming.round > prev.manualRound) {
+      if (isNewGame || isSettledRound || incoming.round > prev.manualRound) {
         nextUsed[p.id] = [...p.usedTokens];
       } else {
         // Keep locally flushed tokens if player scanned an older-phase mid-round QR
@@ -500,10 +529,18 @@ export class PlayerController {
       }
     }
 
+    if (isNewGame) {
+      this.draftEstimates = {};
+      this.draftBets = {};
+      this.lastBatchQr = null;
+      this.hasSubmittedRoundRpc = false;
+    }
+
     const shouldClearPending =
-      prev.pendingBetTokens &&
-      (incoming.round > prev.pendingBetTokens.round ||
-        (incoming.round === prev.pendingBetTokens.round && isSettledRound));
+      isNewGame ||
+      (prev.pendingBetTokens &&
+        (incoming.round > prev.pendingBetTokens.round ||
+          (incoming.round === prev.pendingBetTokens.round && isSettledRound)));
 
     // Only clear lastJoinQr once Host has actually registered at least one of this device's seats
     const registeredOnHost = incoming.players.some((p) => p.deviceId === prev.deviceId);
@@ -523,14 +560,16 @@ export class PlayerController {
       localUsedTokens: nextUsed,
       pendingBetTokens: shouldClearPending ? undefined : prev.pendingBetTokens,
       manualOverrideActive: false,
-      manualRound: incoming.round > 0 ? incoming.round : prev.manualRound,
+      manualRound: isNewGame ? Math.max(1, incoming.round) : incoming.round > 0 ? incoming.round : prev.manualRound,
       manualMode: incoming.mode ?? prev.manualMode,
       manualPhase: incoming.phase === 'estimate' ? 'estimate' : 'bet',
     });
 
     this.flash(
       'success',
-      `Synced! Round ${incoming.round || 'Lobby'} · ${incoming.phase.replace('_', ' ')}`,
+      isNewGame
+        ? `Game ${nextGameNum} ready! Tokens reset.`
+        : `Synced! Round ${incoming.round || 'Lobby'} · ${incoming.phase.replace('_', ' ')}`,
     );
     return null;
   }
@@ -573,6 +612,244 @@ export class PlayerController {
     };
   }
 
+  /**
+   * Unified single-QR join flow:
+   * - If a Host Offer is loaded and WebRTC is supported, emits a Combined Return QR (`C1:E1... . W1:...`)
+   *   so one scan by the Host joins immediately in Offline QR mode AND upgrades to Live Wi-Fi in background.
+   * - If WebRTC is unsupported or ICE gathering fails, falls back seamlessly to plain Offline QR (`E1:...`)
+   *   and records an anonymized ConnectionDiagnosis.
+   */
+  async joinUnified(): Promise<QrPayload | null> {
+    const cleanRoom = (this.pendingOffer?.roomId || this.session.roomId).trim().toUpperCase();
+    if (!cleanRoom) {
+      this.flash('error', 'Scan the Host Join QR or enter the 6-character Room Code first.');
+      return null;
+    }
+
+    if (!this.pendingOffer) {
+      return this.joinViaQr();
+    }
+
+    const { token: offerToken, roomId: offerRoomId } = this.pendingOffer;
+    if (!this.deps.peers.isSupported()) {
+      recordDiagnosis(
+        classifyConnectionFailure({
+          webrtcSupported: false,
+          stage: 'support',
+          now: this.deps.clock.now(),
+        }),
+      );
+      const qr = this.joinViaQr();
+      this.flash(
+        'warn',
+        'Live Wi-Fi is unsupported in this browser — show this Offline QR to join.',
+        true,
+      );
+      return qr;
+    }
+
+    const cleanSeats = this.session.seats.map((s, i) => ({
+      id: s.id,
+      name: s.name.trim() || `Player ${i + 1}`,
+      color: s.color,
+    }));
+    if (cleanSeats.length === 0) {
+      this.flash('error', 'Add at least 1 seat first.');
+      return null;
+    }
+
+    const targetRoom = (offerRoomId || cleanRoom).toUpperCase();
+    const clearPreJoinSnap =
+      !this.session.joined &&
+      this.session.snapshot &&
+      this.session.snapshot.roomId.toUpperCase() !== targetRoom;
+    this.session = {
+      ...this.session,
+      roomId: targetRoom,
+      seats: cleanSeats,
+      ...(clearPreJoinSnap ? { snapshot: null } : {}),
+    };
+    this.persistSeatPrefs(cleanSeats);
+
+    let peer: PeerLike;
+    try {
+      peer = this.deps.peers.create({
+        onStatus: (status) => {
+          if (this.disposed || this.peer !== peer) return;
+          this.rtcStatus = status;
+
+          if (status === 'open') {
+            this.clearConnectTimer();
+            this.answerQrToken = null;
+            this.session = {
+              ...this.session,
+              roomId: targetRoom,
+              transport: 'webrtc',
+              joined: true,
+            };
+            savePlayerSession(this.session, this.deps.storage);
+            this.flash('success', 'Connected over Live Wi-Fi!');
+          } else if (status === 'failed' || status === 'disconnected' || status === 'closed') {
+            if (this.connectTimerId) {
+              this.clearConnectTimer();
+              const stats = peer.getDiagnostics?.().candidateStats ?? null;
+              recordDiagnosis(
+                classifyConnectionFailure({
+                  webrtcSupported: true,
+                  stage: 'ice_failed',
+                  candidateStats: stats,
+                  errorMessage: `Player WebRTC transitioned to ${status}`,
+                  now: this.deps.clock.now(),
+                }),
+              );
+              this.flash(
+                'warn',
+                "Live Wi-Fi couldn't connect — continuing smoothly in Offline QR mode.",
+                true,
+              );
+            } else if (this.session.transport === 'webrtc') {
+              this.flash('warn', 'Live Wi-Fi dropped — you can still send any pick via Offline QR.');
+            }
+          }
+          this.emit();
+        },
+        onMessage: (msg) => {
+          if (this.disposed || this.peer !== peer) return;
+          if (isHostSnapshot(msg)) {
+            this.applySnapshot(msg);
+          }
+        },
+        onWarning: () => {
+          if (this.disposed || this.peer !== peer) return;
+          this.flash('warn', 'Ignored malformed message over Live Wi-Fi.');
+        },
+        onError: (err) => {
+          if (this.disposed || this.peer !== peer) return;
+          const stats = peer.getDiagnostics?.().candidateStats ?? null;
+          recordDiagnosis(
+            classifyConnectionFailure({
+              webrtcSupported: true,
+              stage: 'sdp_or_api',
+              candidateStats: stats,
+              errorMessage: err.message,
+              now: this.deps.clock.now(),
+            }),
+          );
+          this.flash('warn', 'Live Wi-Fi error — continuing in Offline QR mode.', true);
+        },
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to initialize WebRTC.';
+      recordDiagnosis(
+        classifyConnectionFailure({
+          webrtcSupported: this.deps.peers.isSupported(),
+          stage: 'sdp_or_api',
+          errorMessage: msg,
+          now: this.deps.clock.now(),
+        }),
+      );
+      const qr = this.joinViaQr();
+      this.flash(
+        'warn',
+        'Live Wi-Fi could not start — show this Offline QR to join.',
+        true,
+      );
+      return qr;
+    }
+
+    const previousPeer = this.peer;
+    this.peer = peer;
+    this.hasSentJoinOnPeer = true; // Host registers from the C1: combined Return QR itself
+
+    let answerToken: string;
+    try {
+      answerToken = await peer.acceptOfferAndCreateAnswer(offerToken);
+      if (this.disposed || this.peer !== peer) {
+        peer.close();
+        return null;
+      }
+      previousPeer?.close();
+    } catch (err) {
+      if (this.peer === peer) {
+        this.peer = previousPeer;
+        if (!previousPeer) this.rtcStatus = 'idle';
+      }
+      const msg = err instanceof Error ? err.message : 'Failed to prepare WebRTC answer.';
+      const stats = peer.getDiagnostics?.().candidateStats ?? null;
+      peer.close();
+      recordDiagnosis(
+        classifyConnectionFailure({
+          webrtcSupported: true,
+          stage: /no local wi-fi udp candidates/i.test(msg) ? 'gather' : 'sdp_or_api',
+          candidateStats: stats,
+          errorMessage: msg,
+          now: this.deps.clock.now(),
+        }),
+      );
+      const qr = this.joinViaQr();
+      this.flash(
+        'warn',
+        'Live Wi-Fi unavailable here — show this Offline QR to join.',
+        true,
+      );
+      return qr;
+    }
+
+    this.session = {
+      ...this.session,
+      roomId: targetRoom,
+      transport: 'qr',
+      joined: true,
+      seats: cleanSeats,
+    };
+    const joinRpc = this.buildJoinRpc('qr') as Extract<ClientRpc, { type: 'JOIN_DEVICE' }>;
+    const combinedValue = encodeCombinedReturnQr(joinRpc, answerToken);
+    const qrPayload: QrPayload = {
+      title: 'Show Return QR to Host',
+      subtitle:
+        'Host scans this once — you join immediately, and Live Wi-Fi connects automatically if available.',
+      value: combinedValue,
+    };
+    this.pendingOffer = null;
+    this.lastJoinQr = qrPayload;
+    this.updateSession(this.session);
+
+    // 14s client-side fallback timer if Wi-Fi fails to upgrade
+    this.clearConnectTimer();
+    this.connectTimerId = setTimeout(() => {
+      this.connectTimerId = null;
+      if (!this.disposed && this.peer === peer && !peer.isOpen) {
+        const stats = peer.getDiagnostics?.().candidateStats ?? null;
+        peer.close();
+        this.peer = null;
+        this.rtcStatus = 'idle';
+        recordDiagnosis(
+          classifyConnectionFailure({
+            webrtcSupported: true,
+            stage: 'ice_timeout',
+            candidateStats: stats,
+            errorMessage: 'Combined Return QR WebRTC upgrade timed out after 14s',
+            now: this.deps.clock.now(),
+          }),
+        );
+        this.flash(
+          'warn',
+          "Continuing in Offline QR mode — Live Wi-Fi couldn't connect.",
+          true,
+        );
+      }
+    }, 14000);
+
+    return qrPayload;
+  }
+
+  private clearConnectTimer(): void {
+    if (this.connectTimerId) {
+      clearTimeout(this.connectTimerId);
+      this.connectTimerId = null;
+    }
+  }
+
   joinViaQr(): QrPayload | null {
     const cleanRoom = this.session.roomId.trim().toUpperCase();
     if (!cleanRoom) {
@@ -602,8 +879,8 @@ export class PlayerController {
     this.session = nextSession;
     const rpc = this.buildJoinRpc('qr');
     const qrPayload: QrPayload = {
-      title: 'Join Table QR',
-      subtitle: `Show this QR to the Host phone to register ${cleanSeats.map((s) => s.name).join(', ')}.`,
+      title: 'Show Return QR to Host',
+      subtitle: `Show this Offline QR to the Host to register ${cleanSeats.map((s) => s.name).join(', ')}.`,
       value: encodeRpcQr(rpc),
     };
     this.lastJoinQr = qrPayload;
@@ -689,7 +966,7 @@ export class PlayerController {
 
   async acceptOfferQr(raw: string, explicitRoomId?: string): Promise<string | null> {
     if (!this.deps.peers.isSupported()) {
-      return 'WebRTC is unavailable in this browser. Use QR-RPC instead.';
+      return 'Live Wi-Fi is unavailable in this browser. Use Offline QR instead.';
     }
     const extracted = extractOfferPayload(raw);
     const offerToken = extracted ? extracted.token : raw.trim();
@@ -770,14 +1047,14 @@ export class PlayerController {
               this.flash(
                 sent ? 'success' : 'warn',
                 sent
-                  ? 'Connected over Local Wi-Fi!'
-                  : 'Connected, but failed to send join — scan a QR backup.',
+                  ? 'Connected over Live Wi-Fi!'
+                  : 'Connected, but failed to send join — scan an Offline QR backup.',
               );
             } else {
-              this.flash('success', 'Local Wi-Fi reconnected!');
+              this.flash('success', 'Live Wi-Fi reconnected!');
             }
           } else if (status === 'failed' || status === 'disconnected' || status === 'closed') {
-            this.flash('warn', 'Local Wi-Fi dropped — you can still send any pick via QR code.');
+            this.flash('warn', 'Live Wi-Fi dropped — you can still send any pick via Offline QR.');
           }
           this.emit();
         },
@@ -839,7 +1116,7 @@ export class PlayerController {
     }
     this.updateSession({ ...this.session, transport: kind });
     if (kind === 'qr') {
-      this.flash('success', 'Switched to QR-RPC backup mode.');
+      this.flash('success', 'Switched to Offline QR mode.');
     }
   }
 
@@ -854,7 +1131,7 @@ export class PlayerController {
     if (this.session.transport === 'webrtc' && this.peer?.isOpen) {
       const sent = this.peer.send(rpc);
       if (sent) {
-        this.flash('success', 'Sent via Local Wi-Fi!');
+        this.flash('success', 'Sent via Live Wi-Fi!');
         this.emit();
         return null;
       }
@@ -954,6 +1231,7 @@ export class PlayerController {
   /** React unmount cleanup: closes live socket while keeping subscribers intact for StrictMode remount. */
   deactivate(): void {
     this.disposed = true;
+    this.clearConnectTimer();
     this.peer?.close();
     this.peer = null;
     this.hasSentJoinOnPeer = false;

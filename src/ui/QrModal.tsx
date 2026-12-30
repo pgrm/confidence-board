@@ -82,15 +82,17 @@ export function QrDisplayModal({
   };
 
   const parsedLink = isDeepLinkUrl(value) ? parseQrLinkOrToken(value) : null;
-  const encodingLabel = parsedLink
-    ? parsedLink.kind === 'offer'
-      ? 'Deep-link URL (#fragment, stays client-side) + compressed WebRTC SDP (not encrypted)'
-      : 'Deep-link URL (#fragment, stays client-side) + obfuscated anti-peek snapshot (not encrypted)'
-    : value.startsWith('W1:')
-      ? 'Compressed WebRTC pairing SDP (not encrypted)'
-      : value.startsWith('E1:')
-        ? 'Obfuscated anti-peek encoding (not cryptographic encryption)'
-        : 'QR payload';
+  const encodingLabel = value.startsWith('C1:')
+    ? 'Combined Join + Live Wi-Fi Answer (obfuscated, not encrypted)'
+    : parsedLink
+      ? parsedLink.kind === 'offer'
+        ? 'Deep-link URL (#fragment, stays client-side) + compressed WebRTC SDP (not encrypted)'
+        : 'Deep-link URL (#fragment, stays client-side) + obfuscated anti-peek snapshot (not encrypted)'
+      : value.startsWith('W1:')
+        ? 'Compressed WebRTC pairing SDP (not encrypted)'
+        : value.startsWith('E1:')
+          ? 'Obfuscated anti-peek encoding (not cryptographic encryption)'
+          : 'QR payload';
 
   return (
     <dialog
@@ -404,7 +406,7 @@ export function QrScanModal({ open, title, subtitle, onScan, onClose }: QrScanMo
           <form id={manualFormId} onSubmit={handleManualSubmit} className="stack">
             <textarea
               rows={3}
-              placeholder="Paste E1:..., W1:..., or http(s)://... invite link"
+              placeholder="Paste C1:..., E1:..., W1:..., or http(s)://... invite link"
               value={manualText}
               onChange={(e) => setManualText(e.target.value)}
             />

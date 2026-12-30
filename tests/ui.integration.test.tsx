@@ -40,6 +40,8 @@ describe('UI integration flows', () => {
   it('runs Host full True/False round with Friendship Override and commits score', async () => {
     const user = userEvent.setup();
     render(<App />);
+    // Verify plain-language copy (no QR-RPC jargon)
+    expect(screen.queryByText(/QR-RPC/)).not.toBeInTheDocument();
 
     await user.type(screen.getByPlaceholderText('e.g. Alex'), 'Alice');
     await user.click(screen.getByRole('button', { name: 'Create Table (Host)' }));
@@ -47,7 +49,7 @@ describe('UI integration flows', () => {
     // Lobby: add local seat Bob and start
     await user.type(screen.getByPlaceholderText('Add local player on Host phone...'), 'Bob');
     await user.click(screen.getByRole('button', { name: '+ Add' }));
-    await user.click(screen.getByRole('button', { name: /Start Game \(2 Players\)/ }));
+    await user.click(screen.getByRole('button', { name: /Start Game 1 \(2 Players\)/ }));
 
     // Round 1 mode select
     await user.click(screen.getByRole('button', { name: 'True / False' }));
@@ -101,10 +103,10 @@ describe('UI integration flows', () => {
     await user.click(screen.getByRole('button', { name: '+ Share Phone' }));
     await user.type(screen.getByPlaceholderText('Player 2 name'), 'Carol');
 
-    // Join via QR-RPC -> shows Join QR
-    await user.click(screen.getByRole('button', { name: /Join via QR-RPC/ }));
+    // Join via Offline QR -> shows Return QR
+    await user.click(screen.getByRole('button', { name: /Join Table \(Offline QR\)/ }));
     const joinDialog = screen.getByRole('dialog');
-    expect(within(joinDialog).getByText('Join Table QR')).toBeInTheDocument();
+    expect(within(joinDialog).getByText('Show Return QR to Host')).toBeInTheDocument();
     await user.click(within(joinDialog).getAllByRole('button', { name: 'Close' })[0]!);
 
     // Re-show Join QR button is STILL preserved after closing Join QR!
@@ -155,7 +157,7 @@ describe('UI integration flows', () => {
     await user.click(screen.getByRole('button', { name: 'Resume' }));
 
     expect(screen.getByRole('button', { name: 'Reconnect Wi-Fi' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Use QR-RPC' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Use Offline QR' })).toBeInTheDocument();
   });
 
   it('guards empty 0-bet reveal on Host and allows mid-game local seat add without crashing', async () => {
@@ -197,7 +199,7 @@ describe('UI integration flows', () => {
     await user.click(screen.getByRole('button', { name: 'Create Table (Host)' }));
     await user.type(screen.getByPlaceholderText('Add local player on Host phone...'), 'Bob');
     await user.click(screen.getByRole('button', { name: '+ Add' }));
-    expect(screen.getByText('Players (2)')).toBeInTheDocument();
+    expect(screen.getByText('Players at Table (2)')).toBeInTheDocument();
   });
 
   it('shows corrupt storage recovery notice and supports QrScanModal accessible paste fallback', async () => {
@@ -217,7 +219,7 @@ describe('UI integration flows', () => {
       />,
     );
     const dialog = screen.getByRole('dialog', { name: 'Scan Test QR' });
-    await user.type(within(dialog).getByPlaceholderText(/Paste E1/), 'BAD');
+    await user.type(within(dialog).getByPlaceholderText(/Paste C1/), 'BAD');
     await user.click(within(dialog).getByRole('button', { name: 'Submit Code' }));
     expect(within(dialog).getByRole('alert')).toHaveTextContent('Rejected code');
   });
@@ -241,8 +243,8 @@ describe('UI integration flows', () => {
       await user.click(screen.getByRole('button', { name: 'Launch Table Display' }));
 
       expect(screen.getByText('Table Display')).toBeInTheDocument();
-      expect(screen.getByText('Players (0)')).toBeInTheDocument();
-      expect(screen.getByRole('button', { name: /Start Game \(0 Players\)/ })).toBeDisabled();
+      expect(screen.getByText('Players at Table (0)')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /Start Game 1 \(0 Players\)/ })).toBeDisabled();
       expect(
         screen.queryByPlaceholderText('Add local player on Host phone...'),
       ).not.toBeInTheDocument();
@@ -299,7 +301,7 @@ describe('UI integration flows', () => {
     const first = render(<App />);
     expect(window.location.hash).toBe('');
     expect(screen.getByDisplayValue('ROOM1A')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Generate Answer QR (Step 2/2)' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Join Table \(Show Return QR\)/ })).toBeInTheDocument();
     first.unmount();
     localStorage.clear();
 
@@ -371,7 +373,7 @@ describe('UI integration flows', () => {
     expect(await screen.findByText('Invite link detected for Room OTHER9')).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Switch to Room OTHER9' }));
     expect(screen.getByDisplayValue('OTHER9')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Generate Answer QR (Step 2/2)' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Join Table \(Show Return QR\)/ })).toBeInTheDocument();
     fifth.unmount();
 
     // 6. Corrupt hash displays role="alert" error banner
@@ -385,7 +387,7 @@ describe('UI integration flows', () => {
     render(<App />);
     await user.click(screen.getByRole('button', { name: 'Join Existing Room' }));
     await user.type(screen.getByPlaceholderText('e.g. K7M2P9'), 'AAA111');
-    await user.click(screen.getByRole('button', { name: /Join via QR-RPC/ }));
+    await user.click(screen.getByRole('button', { name: /Join Table \(Offline QR\)/ }));
     const joinModal = screen.getByRole('dialog');
     await user.click(within(joinModal).getAllByRole('button', { name: 'Close' })[0]!);
     await act(async () => {
@@ -393,5 +395,29 @@ describe('UI integration flows', () => {
       window.dispatchEvent(new HashChangeEvent('hashchange'));
     });
     expect(await screen.findByText('Invite link detected for Room OTHER9')).toBeInTheDocument();
+  });
+
+  it('opens How to Play guide and Diagnostics modal with GitHub bug report link, and remembers Host defaults', async () => {
+    const user = userEvent.setup();
+    const first = render(<App />);
+
+    await user.click(screen.getByRole('button', { name: 'How to Play' }));
+    expect(screen.getByText('How Confidence Board Works')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Got it' }));
+
+    await user.click(screen.getByRole('button', { name: 'Open Diagnostics' }));
+    expect(screen.getByText('Diagnostics & Bug Report')).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Open GitHub Issue' })).toHaveAttribute(
+      'href',
+      expect.stringContaining('github.com/pgrm/confidence-board/issues/new'),
+    );
+    await user.click(screen.getAllByRole('button', { name: 'Close' })[0]!);
+
+    await user.type(screen.getByPlaceholderText('e.g. Alex'), 'SavedAlex');
+    await user.click(screen.getByRole('button', { name: 'Create Table (Host)' }));
+    first.unmount();
+
+    render(<App />);
+    expect(screen.getByPlaceholderText('e.g. Alex')).toHaveValue('SavedAlex');
   });
 });
