@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import QRCode from 'qrcode';
+import { normalizeColor } from '../../engine/helpers';
 import type { RoomState } from '../../engine/types';
+import { PlayerProfileEditor } from '../shared/PlayerProfileEditor';
 import { AddLocalSeatForm } from './AddLocalSeatForm';
 import { TableLeaderboardCard } from './TableLeaderboardCard';
 
@@ -19,6 +21,8 @@ interface HostLobbyProps {
   onScanReturnQr: () => void;
   onShowSyncQr: () => void;
   onAddLocalPlayer: (name: string, color: string) => boolean;
+  onEditPlayer: (playerId: string, patch: { name: string; color: string }) => string | null;
+  onReconnectDevice: (targetLabel: string) => void;
   onRemovePlayer: (playerId: string) => void;
   onApplyTokens: (csv: string) => boolean;
   onStartGame: () => void;
@@ -33,6 +37,8 @@ export function HostLobby({
   onScanReturnQr,
   onShowSyncQr,
   onAddLocalPlayer,
+  onEditPlayer,
+  onReconnectDevice,
   onRemovePlayer,
   onApplyTokens,
   onStartGame,
@@ -40,6 +46,7 @@ export function HostLobby({
 }: HostLobbyProps) {
   const [customTokensText, setCustomTokensText] = useState(state.config.tokenValues.join(','));
   const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle');
+  const [editingPlayerId, setEditingPlayerId] = useState<string | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const displayOnly = Boolean(state.displayOnly);
@@ -188,14 +195,38 @@ export function HostLobby({
           {state.players.map((p) => {
             const dev = state.devices[p.deviceId];
             const isHostSeat = p.deviceId === state.hostDeviceId;
+            const isWifiOffline = !isHostSeat && dev?.transport === 'webrtc' && !dev.connected;
             const canRemove =
               displayOnly || !isHostSeat || (isHostSeat && state.players.length > 1);
+            const otherColors = state.players.filter((x) => x.id !== p.id).map((x) => x.color);
+            const otherOwners = Object.fromEntries(
+              state.players
+                .filter((x) => x.id !== p.id)
+                .map((x) => [normalizeColor(x.color), x.name]),
+            );
+            if (editingPlayerId === p.id) {
+              return (
+                <PlayerProfileEditor
+                  key={p.id}
+                  title={`Edit ${p.name}`}
+                  initialName={p.name}
+                  initialColor={p.color}
+                  disabledColors={otherColors}
+                  disabledOwners={otherOwners}
+                  onSave={(patch) => onEditPlayer(p.id, patch)}
+                  onCancel={() => setEditingPlayerId(null)}
+                />
+              );
+            }
             return (
-              <div key={p.id} className="player-row">
+              <div key={p.id} className="player-row" style={{ flexWrap: 'wrap' }}>
                 <div className="row">
                   <span className="seat-dot" style={{ background: p.color }} />
                   <div>
-                    <strong>{p.name}</strong>
+                    <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+                      <strong>{p.name}</strong>
+                      {isWifiOffline && <span className="pill pill-danger">Wi-Fi Offline</span>}
+                    </div>
                     <div className="tiny">
                       {isHostSeat
                         ? displayOnly
@@ -211,16 +242,35 @@ export function HostLobby({
                     </div>
                   </div>
                 </div>
-                {canRemove && (
+                <div className="row" style={{ gap: 6 }}>
+                  {isWifiOffline && (
+                    <button
+                      type="button"
+                      className="btn-sm btn-primary"
+                      onClick={() => onReconnectDevice(p.name)}
+                    >
+                      Reconnect
+                    </button>
+                  )}
                   <button
                     type="button"
-                    className="btn-sm btn-danger"
-                    onClick={() => onRemovePlayer(p.id)}
-                    aria-label={`Remove ${p.name}`}
+                    className="btn-sm"
+                    onClick={() => setEditingPlayerId(p.id)}
+                    aria-label={`Edit ${p.name}`}
                   >
-                    ✕
+                    ✏️ Edit
                   </button>
-                )}
+                  {canRemove && (
+                    <button
+                      type="button"
+                      className="btn-sm btn-danger"
+                      onClick={() => onRemovePlayer(p.id)}
+                      aria-label={`Remove ${p.name}`}
+                    >
+                      ✕
+                    </button>
+                  )}
+                </div>
               </div>
             );
           })}
@@ -229,7 +279,10 @@ export function HostLobby({
         {!displayOnly && (
           <AddLocalSeatForm
             placeholder="Add local player on Host phone..."
-            defaultColorIndex={state.players.length}
+            takenColors={state.players.map((p) => p.color)}
+            takenOwners={Object.fromEntries(
+              state.players.map((p) => [normalizeColor(p.color), p.name]),
+            )}
             onAdd={onAddLocalPlayer}
           />
         )}

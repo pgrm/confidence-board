@@ -1496,6 +1496,26 @@ describe('PlayerController deep module', () => {
     expect(hostPeer1.sent.length).toBeGreaterThan(sentBefore1);
     expect(hostPeer2.sent.length).toBeGreaterThan(sentBefore2);
 
+    // Disconnect Phone1 -> Host surfaces disconnectedDevices & warning banner
+    hostPeer1.simulateStatus('closed');
+    expect(host.getViewSnapshot().disconnectedDevices).toHaveLength(1);
+    expect(host.getViewSnapshot().disconnectedDevices[0]!.names).toBe('Phone1');
+    expect(host.getViewSnapshot().banner?.text).toContain('disconnected');
+
+    // Host edits Phone1's name/color and blocks duplicate color with Phone2
+    const p1Id = host.getViewSnapshot().state.players.find((p) => p.name === 'Phone1')!.id;
+    const p2Color = host.getViewSnapshot().state.players.find((p) => p.name === 'Phone2')!.color;
+    expect(host.updatePlayerProfile(p1Id, { color: p2Color })).toContain('taken');
+    expect(host.updatePlayerProfile(p1Id, { name: 'Phone1-Renamed', color: '#84cc16' })).toBeNull();
+    expect(host.getViewSnapshot().state.players.find((p) => p.id === p1Id)?.name).toBe('Phone1-Renamed');
+
+    // Offline player profile update returns a QR payload when not connected live
+    const offlineUpdate = p1.updateOwnedProfiles([
+      { id: p1.getViewSnapshot().session.seats[0]!.id, name: 'Phone1-QR', color: '#eab308' },
+    ]);
+    expect(offlineUpdate.error).toBeNull();
+    expect(offlineUpdate.qr?.value.startsWith('E1:')).toBe(true);
+
     host.dispose();
     p1.dispose();
     p2.dispose();

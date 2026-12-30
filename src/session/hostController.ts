@@ -1,3 +1,4 @@
+import { isColorTaken, normalizeColor, pickUniqueColor } from '../engine/helpers';
 import { parseSmartNumber } from '../engine/numberParser';
 import {
   addHostLocalPlayer,
@@ -21,10 +22,10 @@ import {
   submitHostLocalEstimates,
   takeOverPlayerOnHost,
   toggleFriendshipOverride,
+  updatePlayerProfile as reduceUpdatePlayerProfile,
   updateRoomConfig,
 } from '../engine/reducer';
 import {
-  PLAYER_COLORS,
   hasOwn,
   type BetEntry,
   type ClientRpc,
@@ -50,6 +51,12 @@ import {
 } from './deps';
 import { HostPeerPool, type PendingSlot } from './hostPeerPool';
 
+export interface DisconnectedDeviceInfo {
+  deviceId: string;
+  names: string;
+  playerIds: string[];
+}
+
 export interface HostViewSnapshot {
   state: RoomState;
   banner: Banner | null;
@@ -63,6 +70,7 @@ export interface HostViewSnapshot {
     offerGeneration: number;
     upgradingNames: string | null;
   };
+  disconnectedDevices: DisconnectedDeviceInfo[];
   hostLocalPlayers: Player[];
   readerPlayer: Player | null;
   lockedCount: number;
@@ -115,7 +123,20 @@ export class HostController {
         }
       },
       onPeerConnectedChange: (deviceId, connected) => {
+        const prevConnected = this.state.devices[deviceId]?.connected;
         this.setState(setDeviceConnected(this.state, deviceId, connected, this.deps.clock.now()));
+        if (!connected && prevConnected !== false) {
+          const names = this.state.players
+            .filter((p) => p.deviceId === deviceId)
+            .map((p) => p.name)
+            .join(', ');
+          if (names) {
+            this.flash(
+              'warn',
+              `${names} disconnected from Live Wi-Fi (screen lock or Wi-Fi drop). Tap Reconnect below.`,
+            );
+          }
+        }
       },
       onFlash: (kind, text, showDiag) => this.flash(kind, text, showDiag),
       onEmit: () => this.emit(),
@@ -146,6 +167,17 @@ export class HostController {
           : 0;
     const allPlayersLocked = s.players.length > 0 && lockedCount === s.players.length;
     const sortedStandings = [...s.players].sort((a, b) => b.score - a.score);
+    const disconnectedDevices: DisconnectedDeviceInfo[] = [];
+    for (const dev of Object.values(s.devices)) {
+      if (dev.isHost || dev.transport !== 'webrtc' || dev.connected) continue;
+      const owned = s.players.filter((p) => p.deviceId === dev.id);
+      if (owned.length === 0) continue;
+      disconnectedDevices.push({
+        deviceId: dev.id,
+        names: owned.map((p) => p.name).join(', '),
+        playerIds: owned.map((p) => p.id),
+      });
+    }
 
     const qrMeta = this.peerPool.getLobbyQrMeta();
     const activePending = qrMeta.activePending;
@@ -195,6 +227,7 @@ export class HostController {
         : null,
       pairingStep: activePending ? activePending.step : 'idle',
       lobbyJoinQr,
+      disconnectedDevices,
       hostLocalPlayers,
       readerPlayer,
       lockedCount,
@@ -240,11 +273,36 @@ export class HostController {
 
   addLocalPlayer(name: string, color?: string): boolean {
     if (this.state.displayOnly) return false;
-    const nextColor = color ?? PLAYER_COLORS[this.state.players.length % PLAYER_COLORS.length]!;
+    const usedColors = new Set(this.state.players.map((p) => normalizeColor(p.color)));
+    if (color !== undefined && usedColors.has(normalizeColor(color))) {
+      const owner = isColorTaken(this.state.players, color);
+      this.flash('warn', `That color is already taken by ${owner?.name ?? 'another player'}.`);
+      return false;
+    }
+    const nextColor = color ?? pickUniqueColor(usedColors);
     const next = addHostLocalPlayer(this.state, name, nextColor, this.deps.ids.nextId);
     if (next === this.state) return false;
     this.setState(next);
     return true;
+  }
+
+  updatePlayerProfile(
+    playerId: string,
+    patch: { name?: string; color?: string },
+  ): string | null {
+    const res = reduceUpdatePlayerProfile(this.state, playerId, patch);
+    if (res.error) {
+      this.flash('error', res.error);
+      return res.error;
+    }
+    if (res.state !== this.state) {
+      this.setState(res.state);
+      const updated = res.state.players.find((p) => p.id === playerId);
+      if (updated) {
+        this.flash('success', `Updated ${updated.name}'s profile.`);
+      }
+    }
+    return null;
   }
 
   removeLocalPlayer(playerId: string): void {
@@ -462,12 +520,24 @@ export class HostController {
         `Already received this ${rpc.type === 'SUBMIT_BETS' ? 'bet' : 'update'} (duplicate ignored).`,
       );
     } else if (rpc.type === 'JOIN_DEVICE') {
+      const assignedPlayers = res.state.players.filter((p) => p.deviceId === rpc.deviceId);
+      const colorAdjusted = rpc.players.some((inp, idx) => {
+        const assigned = assignedPlayers.find((p) =>
+          inp.id ? p.id === inp.id : p.name === inp.name.trim(),
+        ) ?? assignedPlayers[idx];
+        return assigned && normalizeColor(assigned.color) !== normalizeColor(inp.color);
+      });
       const names = rpc.players.map((p) => p.name).join(', ');
       const verb = this.state.phase === 'lobby' ? 'joined' : 'reconnected';
       this.flash(
-        'success',
-        `${names} ${verb} via ${rpc.transport === 'webrtc' ? 'Live Wi-Fi' : 'Offline QR'}!`,
+        colorAdjusted ? 'warn' : 'success',
+        `${names} ${verb} via ${rpc.transport === 'webrtc' ? 'Live Wi-Fi' : 'Offline QR'}!${
+          colorAdjusted ? ' (Color adjusted to avoid duplicate.)' : ''
+        }`,
       );
+    } else if (rpc.type === 'UPDATE_PROFILE') {
+      const names = rpc.players.map((p) => p.name).join(', ');
+      this.flash('success', `Updated profile for ${names}.`);
     } else if (rpc.type === 'SUBMIT_ESTIMATES') {
       this.flash('success', `Received ${rpc.entries.length} estimate${rpc.entries.length === 1 ? '' : 's'}!`);
     } else if (rpc.type === 'SUBMIT_BETS') {

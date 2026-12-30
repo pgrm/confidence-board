@@ -330,7 +330,8 @@ async function run() {
 
       await hostPage.reload();
       await hostPage.getByRole('button', { name: 'Resume' }).click();
-      await hostPage.getByRole('button', { name: /Scan Player QR/ }).click();
+      await hostPage.getByText(/1 Phone Disconnected/).waitFor({ timeout: 5000 });
+      await hostPage.getByRole('button', { name: /Scan Player QR \(Batched or Single\)/ }).click();
       await pasteQrCode(hostPage, failoverQr);
       await hostPage.getByText(/Locked in 1 bet/).waitFor({ timeout: 5000 });
       console.log('PASS [2] Reload recovery + mid-round Live Wi-Fi -> Offline QR failover');
@@ -641,6 +642,12 @@ async function run() {
       await h6.getByText(/Join QR #4/).waitFor({ timeout: 10000 });
       await p6a.getByText('Live Wi-Fi Connected').waitFor({ timeout: 5000 });
       await p6b.getByText('Live Wi-Fi Connected').waitFor({ timeout: 5000 });
+
+      // Live profile editing over WebRTC: Alice renames to Alicia & picks a free color; Host updates live
+      await p6a.getByRole('button', { name: 'Edit name and color' }).click();
+      await p6a.getByLabel('Player name').fill('Alicia');
+      await p6a.getByRole('button', { name: 'Save' }).click();
+      await h6.getByText('Alicia', { exact: true }).waitFor({ timeout: 5000 });
 
       // Play round 1 with BOTH phones connected over Live Wi-Fi
       await h6.getByRole('button', { name: /Start Game 1 \(3 Players\)/ }).click();

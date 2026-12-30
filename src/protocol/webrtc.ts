@@ -96,6 +96,7 @@ export class LocalWebRtcPeer {
   private dc: RTCDataChannel | null = null;
   private disconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private readonly visibilityHandler: (() => void) | null = null;
   private closed = false;
   private isOfferer = false;
   private lastStatus: PeerConnectionStatus = 'idle';
@@ -206,6 +207,48 @@ export class LocalWebRtcPeer {
       }
       this.attachDataChannel(event.channel);
     };
+
+    if (typeof document !== 'undefined') {
+      this.visibilityHandler = () => {
+        if (this.closed) return;
+        const iceState = this.pc.iceConnectionState;
+        const dcState = this.dc?.readyState ?? 'none';
+        if (document.visibilityState === 'hidden') {
+          logDiag('info', 'webrtc', 'page:hidden', {
+            peerId: this.peerId,
+            iceState,
+            dcState,
+          });
+          return;
+        }
+        logDiag('info', 'webrtc', 'page:visible', {
+          peerId: this.peerId,
+          iceState,
+          dcState,
+        });
+        if (this.dc?.readyState === 'open') {
+          try {
+            this.dc.send(PING_PAYLOAD);
+          } catch {
+            this.clearDisconnectTimer();
+            this.stopHeartbeat();
+            this.emitStatus('disconnected');
+            return;
+          }
+        }
+        if (iceState === 'failed') {
+          this.clearDisconnectTimer();
+          this.emitStatus('failed');
+        } else if (iceState === 'disconnected') {
+          this.handleTransientDisconnect();
+        } else if (this.dc && this.dc.readyState !== 'open' && this.lastStatus === 'open') {
+          this.clearDisconnectTimer();
+          this.stopHeartbeat();
+          this.emitStatus('closed');
+        }
+      };
+      document.addEventListener('visibilitychange', this.visibilityHandler);
+    }
   }
 
   private clearDisconnectTimer(): void {
@@ -466,6 +509,9 @@ export class LocalWebRtcPeer {
     this.closed = true;
     this.clearDisconnectTimer();
     this.stopHeartbeat();
+    if (this.visibilityHandler && typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.visibilityHandler);
+    }
     this.abortController.abort();
     logDiag('info', 'webrtc', 'peer:closed', { peerId: this.peerId, reason });
     try {

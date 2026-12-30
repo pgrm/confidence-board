@@ -310,5 +310,21 @@ describe('qrCodec W1 minimal SDP compression', () => {
     expect(decodeRpcQr(encodeRpcQr(g2Est))).toEqual(g2Est);
     expect(isClientRpc({ ...g2Bet, gameNumber: 0 })).toBe(false);
     expect(isClientRpc({ ...g2Est, gameNumber: 0 })).toBe(false);
+
+    // UPDATE_PROFILE round-trip & strict validation
+    const profileRpc = {
+      v: 1 as const,
+      roomId: 'ABC123',
+      deviceId: 'd_1',
+      seq: 5,
+      authToken: 'secret_token_1234',
+      type: 'UPDATE_PROFILE' as const,
+      players: [{ id: 'p_1', name: 'Renamed', color: '#84cc16' }],
+    };
+    expect(isClientRpc(profileRpc)).toBe(true);
+    expect(decodeRpcQr(encodeRpcQr(profileRpc))).toEqual(profileRpc);
+    expect(isClientRpc({ ...profileRpc, players: [] })).toBe(false);
+    expect(isClientRpc({ ...profileRpc, players: [{ id: 'p_1', name: '   ', color: '#84cc16' }] })).toBe(false);
+    expect(isClientRpc({ ...profileRpc, players: [{ id: 'p_1', name: 'Bad', color: 'red' }] })).toBe(false);
   });
 });

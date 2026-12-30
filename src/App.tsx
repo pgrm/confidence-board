@@ -602,7 +602,10 @@ export function App() {
               </label>
               <ColorSwatchPicker
                 selected={hostColor}
-                onChange={setHostColor}
+                onChange={(c) => {
+                  setHostColor(c);
+                  saveUserPreferences({ hostColor: c });
+                }}
                 ariaPrefix="Host color"
               />
               <button type="submit" className="btn-primary btn-block">

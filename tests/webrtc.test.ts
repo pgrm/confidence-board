@@ -328,4 +328,30 @@ describe('LocalWebRtcPeer direct lifecycle tests', () => {
       vi.useRealTimers();
     }
   });
+
+  it('probes with PING on visibility restore and clears stale open state if DataChannel closed while locked', () => {
+    installMockRtc();
+    const statuses: string[] = [];
+    const peer = new LocalWebRtcPeer({
+      onStatus: (s) => statuses.push(s),
+    });
+    const pc = MockRTCPeerConnection.instances[0]!;
+    const ch = new MockDataChannel('confidence-rpc');
+    ch.readyState = 'open';
+    pc.ondatachannel?.({ channel: ch });
+    ch.onopen?.();
+    expect(statuses).toEqual(['open']);
+
+    const sentBefore = ch.sent.length;
+    Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(ch.sent.length).toBe(sentBefore + 1);
+    expect(JSON.parse(ch.sent[sentBefore]!)).toEqual({ v: 1, type: 'PING' });
+
+    // If DataChannel died silently while phone was locked, unlock clears stale open immediately
+    ch.readyState = 'closed';
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(statuses[statuses.length - 1]).toBe('closed');
+    peer.close();
+  });
 });

@@ -56,31 +56,36 @@ export function PlayerLobby({
         </li>
       </ol>
 
-      <label className="field">
-        Table Code (from Host screen)
-        <div className="row">
-          <input
-            type="text"
-            placeholder="e.g. K7M2P9"
-            maxLength={6}
-            value={roomId}
-            onChange={(e) => onChangeRoomId(e.target.value)}
-            style={{
-              fontFamily: 'ui-monospace, monospace',
-              letterSpacing: '0.14em',
-              fontWeight: 700,
-            }}
-          />
-          <button type="button" onClick={onScanJoinQr} style={{ whiteSpace: 'nowrap' }}>
-            📷 Scan QR
-          </button>
-        </div>
-      </label>
-
-      <hr className="divider" />
+      {!hasPendingOffer && (
+        <>
+          <label className="field">
+            Table Code (from Host screen)
+            <div className="row">
+              <input
+                type="text"
+                placeholder="e.g. K7M2P9"
+                maxLength={6}
+                value={roomId}
+                onChange={(e) => onChangeRoomId(e.target.value)}
+                style={{
+                  fontFamily: 'ui-monospace, monospace',
+                  letterSpacing: '0.14em',
+                  fontWeight: 700,
+                }}
+              />
+              <button type="button" onClick={onScanJoinQr} style={{ whiteSpace: 'nowrap' }}>
+                📷 Scan QR
+              </button>
+            </div>
+          </label>
+          <hr className="divider" />
+        </>
+      )}
 
       <div className="row-between">
-        <h3>Seats on This Phone ({seats.length})</h3>
+        <h3>
+          {seats.length === 1 ? 'Your Name & Color' : `Seats on This Phone (${seats.length})`}
+        </h3>
         {seats.length < 6 && (
           <button type="button" className="btn-sm" onClick={onAddSeat}>
             + Share Phone
@@ -88,47 +93,76 @@ export function PlayerLobby({
         )}
       </div>
       <p className="tiny">
-        Sharing one phone? Add friends here before Game 1 starts. Picks stay hidden between players
-        and bundle into <strong>one QR code</strong>.
+        Pick your name and a unique color (saved on this phone for next time). Sharing one phone?
+        Add friends before Game 1 starts.
       </p>
 
       <div className="stack">
-        {seats.map((seat, idx) => (
-          <div key={seat.id} className="card-subtle">
-            <div className="row">
-              <input
-                type="text"
-                maxLength={32}
-                placeholder={`Player ${idx + 1} name`}
-                value={seat.name}
-                onChange={(e) => onUpdateSeat(idx, { name: e.target.value })}
+        {seats.map((seat, idx) => {
+          const otherSeatColors = seats.filter((_, i) => i !== idx).map((s) => s.color);
+          return (
+            <div key={seat.id} className="card-subtle">
+              <label className="field">
+                {seats.length === 1 ? 'Your name' : `Player ${idx + 1} name`}
+                <div className="row">
+                  <input
+                    type="text"
+                    maxLength={32}
+                    placeholder={`Player ${idx + 1} name`}
+                    value={seat.name}
+                    onChange={(e) => onUpdateSeat(idx, { name: e.target.value })}
+                  />
+                  {seats.length > 1 && (
+                    <button
+                      type="button"
+                      className="btn-sm btn-danger"
+                      onClick={() => onRemoveSeat(idx)}
+                      aria-label={`Remove seat ${idx + 1}`}
+                    >
+                      ✕
+                    </button>
+                  )}
+                </div>
+              </label>
+              <ColorSwatchPicker
+                selected={seat.color}
+                onChange={(color) => onUpdateSeat(idx, { color })}
+                ariaPrefix={`Seat ${idx + 1} color`}
+                disabledColors={otherSeatColors}
               />
-              {seats.length > 1 && (
-                <button
-                  type="button"
-                  className="btn-sm btn-danger"
-                  onClick={() => onRemoveSeat(idx)}
-                  aria-label={`Remove seat ${idx + 1}`}
-                >
-                  ✕
-                </button>
-              )}
             </div>
-            <ColorSwatchPicker
-              selected={seat.color}
-              onChange={(color) => onUpdateSeat(idx, { color })}
-              ariaPrefix={`Seat ${idx + 1} color`}
-            />
-          </div>
-        ))}
+          );
+        })}
       </div>
 
       {hasPendingOffer && (
-        <div className="alert alert-success" role="status">
-          Table <strong>{pendingOfferRoomId || roomId}</strong> ready — confirm your name(s) above
-          and tap <strong>Join Table</strong>. Live Wi-Fi connects automatically when supported,
-          otherwise it keeps playing with Offline QR.
-        </div>
+        <>
+          <div className="alert alert-success" role="status">
+            Table <strong>{pendingOfferRoomId || roomId}</strong> ready — confirm your name &amp;
+            color above and tap <strong>Join Table</strong>. Live Wi-Fi connects automatically when
+            supported, otherwise it keeps playing with Offline QR.
+          </div>
+          <label className="field">
+            Table Code
+            <div className="row">
+              <input
+                type="text"
+                placeholder="e.g. K7M2P9"
+                maxLength={6}
+                value={roomId}
+                onChange={(e) => onChangeRoomId(e.target.value)}
+                style={{
+                  fontFamily: 'ui-monospace, monospace',
+                  letterSpacing: '0.14em',
+                  fontWeight: 700,
+                }}
+              />
+              <button type="button" onClick={onScanJoinQr} style={{ whiteSpace: 'nowrap' }}>
+                📷 Scan QR
+              </button>
+            </div>
+          </label>
+        </>
       )}
 
       {bannerSlot}

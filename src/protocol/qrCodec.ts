@@ -123,6 +123,16 @@ function packMessage(msg: ClientRpc | HostSnapshot): unknown {
         auth,
       ];
     }
+    if (msg.type === 'UPDATE_PROFILE') {
+      return [
+        'u',
+        msg.roomId,
+        msg.deviceId,
+        msg.seq,
+        msg.players.map((p) => [p.id, p.name, p.color]),
+        auth,
+      ];
+    }
     if (msg.type === 'SUBMIT_ESTIMATES') {
       return [
         'e',
@@ -279,6 +289,45 @@ function unpackMessage(raw: unknown): ClientRpc | HostSnapshot {
           return { name, color, id };
         }
         return { name, color };
+      }),
+    };
+  }
+
+  if (kind === 'u') {
+    if (raw.length < 5 || raw.length > 6) throw new Error('Invalid UPDATE_PROFILE tuple.');
+    const [, roomId, deviceId, seq, players, authRaw] = raw;
+    if (typeof roomId !== 'string' || !roomId || roomId.length > 12) {
+      throw new Error('Invalid roomId in UPDATE_PROFILE.');
+    }
+    if (!isSafeId(deviceId)) throw new Error('Invalid deviceId in UPDATE_PROFILE.');
+    if (!isSafeInt(seq, 1)) throw new Error('Invalid seq in UPDATE_PROFILE.');
+    if (!Array.isArray(players) || players.length === 0 || players.length > MAX_SEATS_PER_DEVICE) {
+      throw new Error('Invalid players array in UPDATE_PROFILE.');
+    }
+    const authToken = authRaw === undefined || authRaw === '' ? undefined : authRaw;
+    if (authToken !== undefined && (typeof authToken !== 'string' || authToken.length > 64)) {
+      throw new Error('Invalid authToken in UPDATE_PROFILE.');
+    }
+    return {
+      v: 1,
+      roomId,
+      deviceId,
+      seq,
+      ...(authToken ? { authToken } : {}),
+      type: 'UPDATE_PROFILE',
+      players: players.map((p) => {
+        if (!Array.isArray(p) || p.length !== 3) {
+          throw new Error('Invalid player tuple in UPDATE_PROFILE.');
+        }
+        const [id, name, color] = p;
+        if (!isSafeId(id)) throw new Error('Invalid player id in UPDATE_PROFILE.');
+        if (typeof name !== 'string' || !name.trim() || name.length > MAX_NAME_LENGTH) {
+          throw new Error('Invalid player name in UPDATE_PROFILE.');
+        }
+        if (typeof color !== 'string' || !HEX_COLOR_PATTERN.test(color)) {
+          throw new Error('Invalid player color in UPDATE_PROFILE.');
+        }
+        return { id, name, color };
       }),
     };
   }
@@ -873,6 +922,23 @@ export function isClientRpc(msg: unknown): msg is ClientRpc {
         typeof p['color'] === 'string' &&
         HEX_COLOR_PATTERN.test(p['color']) &&
         (p['id'] === undefined || isSafeId(p['id'])),
+    );
+  }
+
+  if (type === 'UPDATE_PROFILE') {
+    const players = msg['players'];
+    if (!Array.isArray(players) || players.length === 0 || players.length > MAX_SEATS_PER_DEVICE) {
+      return false;
+    }
+    return players.every(
+      (p) =>
+        isPlainObj(p) &&
+        isSafeId(p['id']) &&
+        typeof p['name'] === 'string' &&
+        p['name'].trim().length > 0 &&
+        p['name'].length <= MAX_NAME_LENGTH &&
+        typeof p['color'] === 'string' &&
+        HEX_COLOR_PATTERN.test(p['color']),
     );
   }
 

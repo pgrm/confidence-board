@@ -1,14 +1,16 @@
 import {
   bumpRev,
+  normalizeColor,
+  pickUniqueColor,
   randomId,
-  sanitizeColor,
   sanitizeName,
   validateBetChoice,
 } from './helpers';
 import {
+  HEX_COLOR_PATTERN,
+  MAX_NAME_LENGTH,
   MAX_PLAYERS_PER_ROOM,
   MAX_SEATS_PER_DEVICE,
-  PLAYER_COLORS,
   hasOwn,
   isSafeId,
   isValidAuthToken,
@@ -70,8 +72,9 @@ export function applyClientRpc(
     };
   }
 
-  const rpcRound = rpc.type === 'JOIN_DEVICE' ? 0 : rpc.round;
-  if (rpc.type !== 'JOIN_DEVICE' && (!Number.isSafeInteger(rpcRound) || rpcRound < 1)) {
+  const isRoomLevelRpc = rpc.type === 'JOIN_DEVICE' || rpc.type === 'UPDATE_PROFILE';
+  const rpcRound = isRoomLevelRpc ? 0 : rpc.round;
+  if (!isRoomLevelRpc && (!Number.isSafeInteger(rpcRound) || rpcRound < 1)) {
     return { state, accepted: false, error: 'Invalid round number.' };
   }
 
@@ -185,15 +188,19 @@ export function applyClientRpc(
       lastSeenAt: now,
     };
 
+    const usedColors = new Set(otherPlayers.map((p) => normalizeColor(p.color)));
     const nextOwned: Player[] = rpc.players.map((input, idx) => {
       const prior = input.id ? existingOwned.find((p) => p.id === input.id) : undefined;
+      const preferred =
+        typeof input.color === 'string' && HEX_COLOR_PATTERN.test(input.color)
+          ? input.color
+          : undefined;
+      const assignedColor = pickUniqueColor(usedColors, preferred);
+      usedColors.add(normalizeColor(assignedColor));
       return {
         id: input.id ?? prior?.id ?? idGen('p', 6),
         name: sanitizeName(input.name, `Player ${otherPlayers.length + idx + 1}`),
-        color: sanitizeColor(
-          input.color,
-          PLAYER_COLORS[(otherPlayers.length + idx) % PLAYER_COLORS.length]!,
-        ),
+        color: assignedColor,
         deviceId: rpc.deviceId,
         usedTokens: prior?.usedTokens ?? [],
         keptTokens: prior?.keptTokens ?? [],
@@ -216,6 +223,79 @@ export function applyClientRpc(
         devices: { ...state.devices, [rpc.deviceId]: nextDevice },
         deviceSecrets: nextSecrets,
         players: [...otherPlayers, ...nextOwned],
+        processedSeqs: { ...state.processedSeqs, [dedupeKey]: rpc.seq },
+      }),
+      accepted: true,
+    };
+  }
+
+  if (rpc.type === 'UPDATE_PROFILE') {
+    if (!hasOwn(state.devices, rpc.deviceId)) {
+      return { state, accepted: false, error: 'Unknown device. Join the lobby first.' };
+    }
+    if (
+      !Array.isArray(rpc.players) ||
+      rpc.players.length === 0 ||
+      rpc.players.length > MAX_SEATS_PER_DEVICE
+    ) {
+      return { state, accepted: false, error: 'Invalid profile update payload.' };
+    }
+    const seenIds = new Set<string>();
+    const updates = new Map<string, { name: string; color: string }>();
+    for (const entry of rpc.players) {
+      if (!entry || typeof entry !== 'object' || !isSafeId(entry.id)) {
+        return { state, accepted: false, error: 'Invalid player ID in profile update.' };
+      }
+      if (seenIds.has(entry.id)) {
+        return { state, accepted: false, error: 'Duplicate player ID in profile update.' };
+      }
+      seenIds.add(entry.id);
+      const owner = state.players.find((p) => p.id === entry.id);
+      if (!owner || owner.deviceId !== rpc.deviceId) {
+        return { state, accepted: false, error: 'Seat does not belong to this device.' };
+      }
+      const trimmedName =
+        typeof entry.name === 'string'
+          ? truncateCodePoints(entry.name.trim(), MAX_NAME_LENGTH).trim()
+          : '';
+      if (!trimmedName) {
+        return { state, accepted: false, error: 'Player name cannot be empty.' };
+      }
+      if (typeof entry.color !== 'string' || !HEX_COLOR_PATTERN.test(entry.color)) {
+        return { state, accepted: false, error: 'Invalid color in profile update.' };
+      }
+      updates.set(entry.id, { name: trimmedName, color: entry.color });
+    }
+
+    const otherColors = new Set(
+      state.players
+        .filter((p) => !updates.has(p.id))
+        .map((p) => normalizeColor(p.color)),
+    );
+    for (const { color } of updates.values()) {
+      const norm = normalizeColor(color);
+      if (otherColors.has(norm)) {
+        return {
+          state,
+          accepted: false,
+          error: 'That color is already taken by another player.',
+        };
+      }
+      otherColors.add(norm);
+    }
+
+    const existingDevice = state.devices[rpc.deviceId]!;
+    return {
+      state: bumpRev({
+        ...state,
+        devices: {
+          ...state.devices,
+          [rpc.deviceId]: { ...existingDevice, lastSeenAt: now },
+        },
+        players: state.players.map((p) => {
+          const patch = updates.get(p.id);
+          return patch ? { ...p, name: patch.name, color: patch.color } : p;
+        }),
         processedSeqs: { ...state.processedSeqs, [dedupeKey]: rpc.seq },
       }),
       accepted: true,

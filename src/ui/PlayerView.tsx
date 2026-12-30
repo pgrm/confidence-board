@@ -1,4 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
+import { normalizeColor } from '../engine/helpers';
+import { loadUserPreferences, saveUserPreferences } from '../protocol/preferences';
 import { extractOfferPayload } from '../protocol/qrLink';
 import type { PlayerSession } from '../protocol/storage';
 import type { QrPayload } from '../session/deps';
@@ -11,8 +13,10 @@ import { PlayerManualRoundCard } from './player/PlayerManualRoundCard';
 import { PlayerRevealCard } from './player/PlayerRevealCard';
 import { AlertBanner } from './shared/AlertBanner';
 import { NumberLineBoard } from './shared/NumberLineBoard';
+import { PlayerProfileEditor } from './shared/PlayerProfileEditor';
 import { SeatInputSection } from './shared/SeatInputSection';
 import { StandingsCard } from './shared/StandingsCard';
+import { useWakeLock } from './shared/useWakeLock';
 
 export interface IncomingPlayerInvite {
   id: number;
@@ -58,8 +62,23 @@ export function PlayerView({
   const [scanSyncOpen, setScanSyncOpen] = useState(false);
   const [scanOfferOpen, setScanOfferOpen] = useState(false);
   const [joining, setJoining] = useState(false);
+  const [editingProfiles, setEditingProfiles] = useState(false);
   const [rpcQrModal, setRpcQrModal] = useState<QrPayload | null>(null);
   const lastHandledInviteIdRef = useRef<number | null>(null);
+  const wakeLock = useWakeLock(session.joined);
+
+  useEffect(() => {
+    if (!wakeLock.supported || !session.joined) return;
+    if (loadUserPreferences().wakeLockEnabled && !wakeLock.enabled) {
+      wakeLock.toggle();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [session.joined]);
+
+  const handleToggleWakeLock = () => {
+    saveUserPreferences({ wakeLockEnabled: !wakeLock.enabled });
+    wakeLock.toggle();
+  };
 
   useEffect(() => {
     onRoomIdChange?.(session.roomId);
@@ -164,16 +183,67 @@ export function PlayerView({
             isRtcOpen={isRtcOpen}
             hasSnapshot={Boolean(snap)}
             ownedSeats={ownedSeats}
+            wakeLock={{ ...wakeLock, toggle: handleToggleWakeLock }}
+            onEditProfile={
+              ownedSeats.length > 0 && !takenOverAll
+                ? () => setEditingProfiles((v) => !v)
+                : undefined
+            }
             onScanSync={() => setScanSyncOpen(true)}
             onLeave={handleLeave}
           />
+
+          {editingProfiles && ownedSeats.length > 0 && (
+            <div className="card stack">
+              <div className="row-between">
+                <h3>Edit Name &amp; Color</h3>
+                <button
+                  type="button"
+                  className="btn-sm"
+                  onClick={() => setEditingProfiles(false)}
+                >
+                  Done
+                </button>
+              </div>
+              {ownedSeats.map((seat) => {
+                const otherPlayers = (snap?.players ?? []).filter((p) => p.id !== seat.id);
+                const disabledColors = otherPlayers.map((p) => p.color);
+                const disabledOwners = Object.fromEntries(
+                  otherPlayers.map((p) => [normalizeColor(p.color), p.name]),
+                );
+                return (
+                  <PlayerProfileEditor
+                    key={seat.id}
+                    title={ownedSeats.length > 1 ? seat.name : undefined}
+                    initialName={seat.name}
+                    initialColor={seat.color}
+                    disabledColors={disabledColors}
+                    disabledOwners={disabledOwners}
+                    onSave={(patch) => {
+                      const nextUpdates = ownedSeats.map((s) =>
+                        s.id === seat.id
+                          ? { id: s.id, name: patch.name, color: patch.color }
+                          : { id: s.id, name: s.name, color: s.color },
+                      );
+                      const res = controller.updateOwnedProfiles(nextUpdates);
+                      if (res.error) return res.error;
+                      if (res.qr) setRpcQrModal(res.qr);
+                      setEditingProfiles(false);
+                      return null;
+                    }}
+                    onCancel={() => setEditingProfiles(false)}
+                  />
+                );
+              })}
+            </div>
+          )}
 
           {needsReconnect && (
             <div className="alert alert-warn stack">
               <span>
                 {view.rtcStatus === 'idle'
-                  ? 'Live Wi-Fi is not connected after reload. Re-pair via Host QR or continue with Offline QR.'
-                  : 'Live Wi-Fi dropped — re-pair or send your picks via Offline QR without losing progress.'}
+                  ? 'Live Wi-Fi paused after reload. 1. Ask the Host to tap Reconnect. 2. Tap Reconnect Wi-Fi below to scan their QR.'
+                  : 'Live Wi-Fi dropped (often from phone screen lock). 1. Ask the Host to tap Reconnect. 2. Tap Reconnect Wi-Fi below to scan their QR.'}
               </span>
               <div className="grid-2">
                 <button type="button" className="btn-sm btn-primary" onClick={openWebRtcScanner}>

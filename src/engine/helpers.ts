@@ -2,10 +2,60 @@ import {
   HEX_COLOR_PATTERN,
   MAX_NAME_LENGTH,
   MODE_CHOICES,
+  PLAYER_COLORS,
   truncateCodePoints,
   type ActiveRoundState,
+  type Player,
   type RoomState,
 } from './types';
+
+export const OVERFLOW_PLAYER_COLORS = [
+  '#0ea5e9',
+  '#d97706',
+  '#059669',
+  '#e11d48',
+  '#7c3aed',
+  '#ea580c',
+  '#0d9488',
+  '#c026d3',
+  '#65a30d',
+  '#dc2626',
+  '#4f46e5',
+  '#ca8a04',
+] as const;
+
+export function normalizeColor(color: string): string {
+  return color.toLowerCase();
+}
+
+export function pickUniqueColor(
+  usedColors: ReadonlySet<string>,
+  preferred?: string,
+): string {
+  if (
+    preferred &&
+    HEX_COLOR_PATTERN.test(preferred) &&
+    !usedColors.has(normalizeColor(preferred))
+  ) {
+    return preferred;
+  }
+  const palette: readonly string[] = [...PLAYER_COLORS, ...OVERFLOW_PLAYER_COLORS];
+  for (const c of palette) {
+    if (!usedColors.has(normalizeColor(c))) return c;
+  }
+  return PLAYER_COLORS[0];
+}
+
+export function isColorTaken(
+  players: readonly Player[],
+  color: string,
+  excludePlayerId?: string,
+): Player | undefined {
+  const norm = normalizeColor(color);
+  return players.find(
+    (p) => p.id !== excludePlayerId && normalizeColor(p.color) === norm,
+  );
+}
 
 const CROCKFORD_ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
 

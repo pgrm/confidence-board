@@ -18,6 +18,7 @@ import {
   submitHostLocalBets,
   takeOverPlayerOnHost,
   toggleFriendshipOverride,
+  updatePlayerProfile,
 } from '../src/engine/reducer';
 import { DEFAULT_TOKEN_VALUES } from '../src/engine/types';
 import { isValidRoomState, loadHostStateResult } from '../src/protocol/storage';
@@ -497,5 +498,76 @@ describe('room reducer & RPC engine', () => {
     // Corrupt completedGames entries are rejected by storage validator
     expect(isValidRoomState({ ...state, completedGames: [null] })).toBe(false);
     expect(isValidRoomState({ ...state, completedGames: [{ gameNumber: 1, standings: null }] })).toBe(false);
+  });
+
+  it('enforces unique player colors across Host seats, JOIN_DEVICE, and UPDATE_PROFILE', () => {
+    let state = createInitialRoom('Alice', '#38bdf8');
+    // Explicit duplicate on addHostLocalPlayer is rejected
+    expect(addHostLocalPlayer(state, 'DupHost', '#38BDF8')).toBe(state);
+    // Omitted color picks a distinct unused color
+    state = addHostLocalPlayer(state, 'LocalBob');
+    expect(state.players[1]!.color.toLowerCase()).not.toBe('#38bdf8');
+
+    // JOIN_DEVICE auto-resolves accidental duplicate color collision
+    const join = applyClientRpc(state, {
+      v: 1,
+      roomId: state.roomId,
+      deviceId: 'd_remote',
+      seq: 1,
+      authToken: 'secret_remote_1234',
+      type: 'JOIN_DEVICE',
+      transport: 'webrtc',
+      label: 'Phone',
+      players: [{ id: 'p_rem1', name: 'Carol', color: '#38bdf8' }],
+    });
+    expect(join.accepted).toBe(true);
+    state = join.state;
+    const carol = state.players.find((p) => p.id === 'p_rem1')!;
+    expect(carol.color.toLowerCase()).not.toBe('#38bdf8');
+    expect(new Set(state.players.map((p) => p.color.toLowerCase())).size).toBe(3);
+
+    // Host updatePlayerProfile rejects duplicate color and accepts unique name/color
+    expect(updatePlayerProfile(state, state.players[0]!.id, { color: carol.color }).error).toContain('Carol');
+    const hostEdit = updatePlayerProfile(state, state.players[0]!.id, { name: 'Alicia', color: '#84cc16' });
+    expect(hostEdit.error).toBeUndefined();
+    state = hostEdit.state;
+    expect(state.players[0]!.name).toBe('Alicia');
+    expect(state.players[0]!.color).toBe('#84cc16');
+
+    // Remote UPDATE_PROFILE rejects taken color & non-owned seat, accepts unique update
+    const dupRpc = applyClientRpc(state, {
+      v: 1,
+      roomId: state.roomId,
+      deviceId: 'd_remote',
+      seq: 2,
+      authToken: 'secret_remote_1234',
+      type: 'UPDATE_PROFILE',
+      players: [{ id: 'p_rem1', name: 'Caroline', color: '#84cc16' }],
+    });
+    expect(dupRpc.accepted).toBe(false);
+
+    const wrongSeat = applyClientRpc(state, {
+      v: 1,
+      roomId: state.roomId,
+      deviceId: 'd_remote',
+      seq: 3,
+      authToken: 'secret_remote_1234',
+      type: 'UPDATE_PROFILE',
+      players: [{ id: state.players[0]!.id, name: 'Spoof', color: '#eab308' }],
+    });
+    expect(wrongSeat.accepted).toBe(false);
+
+    const okRpc = applyClientRpc(state, {
+      v: 1,
+      roomId: state.roomId,
+      deviceId: 'd_remote',
+      seq: 4,
+      authToken: 'secret_remote_1234',
+      type: 'UPDATE_PROFILE',
+      players: [{ id: 'p_rem1', name: 'Caroline', color: '#eab308' }],
+    });
+    expect(okRpc.accepted).toBe(true);
+    expect(okRpc.state.players.find((p) => p.id === 'p_rem1')?.name).toBe('Caroline');
+    expect(okRpc.state.players.find((p) => p.id === 'p_rem1')?.color).toBe('#eab308');
   });
 });

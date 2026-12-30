@@ -1,4 +1,5 @@
 import type { OwnedSeatView } from '../../session/playerController';
+import type { WakeLockState } from '../shared/useWakeLock';
 
 interface PlayerConnectionBarProps {
   roomId: string;
@@ -6,6 +7,8 @@ interface PlayerConnectionBarProps {
   isRtcOpen: boolean;
   hasSnapshot: boolean;
   ownedSeats: OwnedSeatView[];
+  wakeLock?: WakeLockState;
+  onEditProfile?: () => void;
   onScanSync: () => void;
   onLeave: () => void;
 }
@@ -16,6 +19,8 @@ export function PlayerConnectionBar({
   isRtcOpen,
   hasSnapshot,
   ownedSeats,
+  wakeLock,
+  onEditProfile,
   onScanSync,
   onLeave,
 }: PlayerConnectionBarProps) {
@@ -31,7 +36,19 @@ export function PlayerConnectionBar({
           </span>
           {gameNumber > 1 && <span className="pill">Game {gameNumber}</span>}
         </div>
-        <div className="row">
+        <div className="row" style={{ flexWrap: 'wrap' }}>
+          {wakeLock?.supported && (
+            <button
+              type="button"
+              className={`btn-sm ${
+                wakeLock.active ? 'btn-success' : wakeLock.enabled ? 'btn-warn' : ''
+              }`}
+              aria-pressed={wakeLock.enabled}
+              onClick={wakeLock.toggle}
+            >
+              {wakeLock.active ? 'Keep Awake: On' : 'Keep Awake: Off'}
+            </button>
+          )}
           <button type="button" className="btn-sm" onClick={onScanSync}>
             Scan Sync QR
           </button>
@@ -41,7 +58,7 @@ export function PlayerConnectionBar({
         </div>
       </div>
       {ownedSeats.length > 0 && (
-        <div className="row-wrap" style={{ gap: 6 }}>
+        <div className="row-wrap" style={{ gap: 6, alignItems: 'center' }}>
           {ownedSeats.map((s) => (
             <span key={s.id} className="pill">
               <span className="seat-dot" style={{ background: s.color }} />
@@ -50,6 +67,16 @@ export function PlayerConnectionBar({
               {s.pendingToken !== undefined ? ` · pending ${s.pendingToken}` : ''}
             </span>
           ))}
+          {onEditProfile && (
+            <button
+              type="button"
+              className="btn-sm"
+              onClick={onEditProfile}
+              aria-label="Edit name and color"
+            >
+              ✏️ Edit Name
+            </button>
+          )}
         </div>
       )}
     </div>

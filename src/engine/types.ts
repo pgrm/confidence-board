@@ -36,6 +36,10 @@ export const PLAYER_COLORS = [
   '#fb923c', // orange
   '#2dd4bf', // teal
   '#e879f9', // fuchsia
+  '#84cc16', // lime
+  '#ef4444', // red
+  '#6366f1', // indigo
+  '#eab308', // yellow
 ] as const;
 
 export const VALID_ROUND_MODES: readonly RoundMode[] = [
@@ -269,7 +273,21 @@ export interface SubmitBetsRpc {
   entries: BetEntry[];
 }
 
-export type ClientRpc = JoinDeviceRpc | SubmitEstimatesRpc | SubmitBetsRpc;
+export interface UpdateProfileRpc {
+  v: 1;
+  roomId: string;
+  deviceId: string;
+  seq: number;
+  authToken?: string;
+  type: 'UPDATE_PROFILE';
+  players: Array<{ id: string; name: string; color: string }>;
+}
+
+export type ClientRpc =
+  | JoinDeviceRpc
+  | UpdateProfileRpc
+  | SubmitEstimatesRpc
+  | SubmitBetsRpc;
 
 export interface SnapshotPlayer {
   id: string;

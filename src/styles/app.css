@@ -420,6 +420,20 @@ label.field {
   box-shadow: 0 0 0 2px var(--bg-elevated) inset;
 }
 
+.swatch.taken {
+  opacity: 0.25;
+  position: relative;
+  cursor: not-allowed;
+}
+
+.swatch.taken::after {
+  content: '✕';
+  color: #ffffff;
+  font-size: 0.9rem;
+  font-weight: 800;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.85);
+}
+
 /* Tactile numbered confidence tokens */
 .token-grid {
   display: grid;

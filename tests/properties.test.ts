@@ -455,6 +455,10 @@ function assertInvariants(state: RoomState, prevRev: number): void {
     expect(keptSet.size + discSet.size).toBe(p.usedTokens.length);
   }
 
+  // Unique color invariant across all players at the table (case-insensitive)
+  const colorSet = new Set(state.players.map((p) => p.color.toLowerCase()));
+  expect(colorSet.size).toBe(state.players.length);
+
   // Snapshot MUST NEVER leak secret estimates/bets or deviceSecrets
   const snap = buildHostSnapshot(state);
   const snapJson = JSON.stringify(snap);

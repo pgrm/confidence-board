@@ -1,6 +1,9 @@
 import {
   bumpRev,
   emptyActiveRound,
+  isColorTaken,
+  normalizeColor,
+  pickUniqueColor,
   randomId,
   sanitizeColor,
   sanitizeName,
@@ -11,6 +14,7 @@ import {
   DEFAULT_TOKEN_VALUES,
   DEFAULT_TOTAL_ROUNDS,
   FRIENDSHIP_OVERRIDE_MESSAGE,
+  HEX_COLOR_PATTERN,
   MAX_NAME_LENGTH,
   MAX_PLAYERS_PER_ROOM,
   MAX_TOKEN_VALUE,
@@ -204,11 +208,20 @@ export function addHostLocalPlayer(
   const cleanName =
     typeof name === 'string' ? truncateCodePoints(name.trim(), MAX_NAME_LENGTH).trim() : '';
   if (!cleanName) return state;
-  const fallbackColor = PLAYER_COLORS[state.players.length % PLAYER_COLORS.length]!;
+  const usedColors = new Set(state.players.map((p) => normalizeColor(p.color)));
+  let chosenColor: string;
+  if (color !== undefined) {
+    if (!HEX_COLOR_PATTERN.test(color) || usedColors.has(normalizeColor(color))) {
+      return state;
+    }
+    chosenColor = color;
+  } else {
+    chosenColor = pickUniqueColor(usedColors);
+  }
   const player: Player = {
     id: idGen('p', 6),
     name: cleanName,
-    color: sanitizeColor(color, fallbackColor),
+    color: chosenColor,
     deviceId: state.hostDeviceId,
     usedTokens: [],
     keptTokens: [],
@@ -219,6 +232,47 @@ export function addHostLocalPlayer(
     ...state,
     players: [...state.players, player],
   });
+}
+
+export function updatePlayerProfile(
+  state: RoomState,
+  playerId: string,
+  patch: { name?: string; color?: string },
+): { state: RoomState; error?: string } {
+  const target = state.players.find((p) => p.id === playerId);
+  if (!target) return { state, error: 'Player not found.' };
+
+  let nextName = target.name;
+  if (patch.name !== undefined) {
+    const trimmed = truncateCodePoints(patch.name.trim(), MAX_NAME_LENGTH).trim();
+    if (!trimmed) return { state, error: 'Player name cannot be empty.' };
+    nextName = trimmed;
+  }
+
+  let nextColor = target.color;
+  if (patch.color !== undefined) {
+    if (!HEX_COLOR_PATTERN.test(patch.color)) {
+      return { state, error: 'Invalid color format.' };
+    }
+    const owner = isColorTaken(state.players, patch.color, playerId);
+    if (owner) {
+      return { state, error: `Color is already taken by ${owner.name}.` };
+    }
+    nextColor = patch.color;
+  }
+
+  if (nextName === target.name && nextColor === target.color) {
+    return { state };
+  }
+
+  return {
+    state: bumpRev({
+      ...state,
+      players: state.players.map((p) =>
+        p.id === playerId ? { ...p, name: nextName, color: nextColor } : p,
+      ),
+    }),
+  };
 }
 
 export function removeHostLocalPlayer(state: RoomState, playerId: string): RoomState {

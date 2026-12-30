@@ -1,5 +1,7 @@
+import { normalizeColor, pickUniqueColor } from '../engine/helpers';
 import { generateAuthToken, randomId } from '../engine/reducer';
 import {
+  HEX_COLOR_PATTERN,
   MAX_NAME_LENGTH,
   MAX_SEATS_PER_DEVICE,
   PLAYER_COLORS,
@@ -12,6 +14,7 @@ import {
   type Phase,
   type RemoteTransportKind,
   type RoundMode,
+  type UpdateProfileRpc,
 } from '../engine/types';
 import { classifyConnectionFailure, recordDiagnosis } from '../protocol/diagnostics';
 import { loadUserPreferences, saveUserPreferences } from '../protocol/preferences';
@@ -287,7 +290,8 @@ export class PlayerController {
   addSeatDraft(): void {
     if (this.session.joined || this.session.seats.length >= MAX_SEATS_PER_DEVICE) return;
     this.cancelPendingJoinAttempt();
-    const nextColor = PLAYER_COLORS[(this.session.seats.length + 1) % PLAYER_COLORS.length]!;
+    const used = new Set(this.session.seats.map((s) => normalizeColor(s.color)));
+    const nextColor = pickUniqueColor(used);
     const nextSeats = [
       ...this.session.seats,
       { id: this.deps.ids.nextId('p', 6), name: '', color: nextColor },
@@ -302,6 +306,16 @@ export class PlayerController {
   updateSeatDraft(idx: number, patch: Partial<PlayerSeatDraft>): void {
     if (this.session.joined) return;
     if (idx < 0 || idx >= this.session.seats.length) return;
+    if (patch.color !== undefined) {
+      const norm = normalizeColor(patch.color);
+      const conflict = this.session.seats.some(
+        (s, i) => i !== idx && normalizeColor(s.color) === norm,
+      );
+      if (conflict) {
+        this.flash('warn', 'Each player on this phone needs a different color.');
+        return;
+      }
+    }
     this.cancelPendingJoinAttempt();
     const next = [...this.session.seats];
     const sanitizedPatch: Partial<PlayerSeatDraft> =
@@ -311,6 +325,95 @@ export class PlayerController {
     next[idx] = { ...next[idx]!, ...sanitizedPatch };
     this.persistSeatPrefs(next);
     this.updateSession({ ...this.session, seats: next });
+  }
+
+  updateOwnedProfiles(
+    updates: Array<{ id: string; name: string; color: string }>,
+  ): { error: string | null; qr?: QrPayload } {
+    if (!this.session.joined) {
+      return { error: 'Join a table first.' };
+    }
+    if (updates.length === 0) {
+      return { error: 'No seats to update.' };
+    }
+
+    const updateMap = new Map<string, { id: string; name: string; color: string }>();
+    const otherTableColors = new Set(
+      (this.session.snapshot?.players ?? [])
+        .filter((p) => p.deviceId !== this.session.deviceId)
+        .map((p) => normalizeColor(p.color)),
+    );
+    const usedInBatch = new Set<string>(otherTableColors);
+
+    for (const raw of updates) {
+      const cleanName = truncateCodePoints(raw.name.trim(), MAX_NAME_LENGTH).trim();
+      if (!cleanName) {
+        return { error: 'Player name cannot be empty.' };
+      }
+      if (!HEX_COLOR_PATTERN.test(raw.color)) {
+        return { error: 'Please pick a valid color.' };
+      }
+      const norm = normalizeColor(raw.color);
+      if (usedInBatch.has(norm)) {
+        const owner = (this.session.snapshot?.players ?? []).find(
+          (p) => p.deviceId !== this.session.deviceId && normalizeColor(p.color) === norm,
+        );
+        return {
+          error: owner
+            ? `That color is already taken by ${owner.name}.`
+            : 'Each player needs a different color.',
+        };
+      }
+      usedInBatch.add(norm);
+      updateMap.set(raw.id, { id: raw.id, name: cleanName, color: raw.color });
+    }
+
+    const nextSeats = this.session.seats.map((s) => {
+      const patch = updateMap.get(s.id);
+      return patch ? { ...s, name: patch.name, color: patch.color } : s;
+    });
+    this.persistSeatPrefs(nextSeats);
+    const nextSnap = this.session.snapshot
+      ? {
+          ...this.session.snapshot,
+          players: this.session.snapshot.players.map((p) => {
+            const patch = updateMap.get(p.id);
+            return patch ? { ...p, name: patch.name, color: patch.color } : p;
+          }),
+        }
+      : null;
+
+    const rpc: UpdateProfileRpc = {
+      v: 1,
+      roomId: this.session.roomId,
+      deviceId: this.session.deviceId,
+      seq: this.nextSeq(),
+      authToken: this.session.authToken,
+      type: 'UPDATE_PROFILE',
+      players: Array.from(updateMap.values()),
+    };
+
+    this.updateSession({
+      ...this.session,
+      seats: nextSeats,
+      ...(nextSnap ? { snapshot: nextSnap } : {}),
+    });
+
+    if (this.peer?.isOpen && this.session.transport === 'webrtc') {
+      if (this.peer.send(rpc)) {
+        this.flash('success', 'Updated name & color!');
+        return { error: null };
+      }
+      this.flash('warn', 'Live Wi-Fi hiccup — show this QR to the Host to update.');
+    }
+
+    const qr: QrPayload = {
+      title: 'Show Profile Update QR to Host',
+      subtitle: 'Updates your name and color on the Host board.',
+      value: encodeRpcQr(rpc),
+      kind: 'join_return',
+    };
+    return { error: null, qr };
   }
 
   removeSeatDraft(idx: number): void {

@@ -141,6 +141,10 @@ export class HostPeerPool {
   }
 
   promotePeerFromJoinRpc(deviceId: string, pendingSlot: PendingSlot): boolean {
+    if (pendingSlot.timeoutId) {
+      clearTimeout(pendingSlot.timeoutId);
+      pendingSlot.timeoutId = undefined;
+    }
     const previous = this.activePeers.get(deviceId);
     if (previous && previous !== pendingSlot.peer) {
       previous.close(false, 'replaced_by_reconnect');
@@ -156,6 +160,9 @@ export class HostPeerPool {
       activePeerCount: this.activePeers.size,
       pendingSlotCount: this.pendingSlots.size,
     });
+    if (this.hooks.getStatePhase() === 'lobby') {
+      this.scheduleNextLobbyOffer(true);
+    }
     return true;
   }
 
