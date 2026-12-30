@@ -1,4 +1,5 @@
 import type { Player } from '../../engine/types';
+import type { WakeLockState } from '../shared/useWakeLock';
 
 interface HostHeaderProps {
   roomId: string;
@@ -6,6 +7,8 @@ interface HostHeaderProps {
   totalRounds: number;
   phase: string;
   readerPlayer: Player | null;
+  displayOnly?: boolean;
+  wakeLock?: WakeLockState;
   onToggleDrawer: () => void;
 }
 
@@ -15,22 +18,43 @@ export function HostHeader({
   totalRounds,
   phase,
   readerPlayer,
+  displayOnly = false,
+  wakeLock,
   onToggleDrawer,
 }: HostHeaderProps) {
   return (
     <div className="card-subtle">
       <div className="row-between" style={{ flexWrap: 'wrap' }}>
-        <div>
-          <span className="tiny">ROOM</span>{' '}
-          <strong style={{ fontFamily: 'ui-monospace, monospace', letterSpacing: '0.1em' }}>
-            {roomId}
-          </strong>
+        <div className="row" style={{ flexWrap: 'wrap' }}>
+          <div>
+            <span className="tiny">ROOM</span>{' '}
+            <strong style={{ fontFamily: 'ui-monospace, monospace', letterSpacing: '0.1em' }}>
+              {roomId}
+            </strong>
+          </div>
+          {displayOnly && <span className="pill">Table Display</span>}
         </div>
-        <div className="row">
+        <div className="row" style={{ flexWrap: 'wrap' }}>
           {round > 0 && phase !== 'finished' && (
             <span className="pill">
               Round {round}/{totalRounds}
             </span>
+          )}
+          {displayOnly && wakeLock?.supported && (
+            <button
+              type="button"
+              className={`btn-sm ${
+                wakeLock.active ? 'btn-success' : wakeLock.enabled ? 'btn-warn' : ''
+              }`}
+              aria-pressed={wakeLock.enabled}
+              onClick={wakeLock.toggle}
+            >
+              {wakeLock.active
+                ? 'Keep Awake: On'
+                : wakeLock.enabled
+                  ? 'Keep Awake: Unavailable'
+                  : 'Keep Awake: Off'}
+            </button>
           )}
           <button type="button" className="btn-sm" onClick={onToggleDrawer}>
             Seats & Sync

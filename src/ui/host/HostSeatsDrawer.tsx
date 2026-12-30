@@ -24,6 +24,7 @@ export function HostSeatsDrawer({
   onShowSyncQr,
   onResetGame,
 }: HostSeatsDrawerProps) {
+  const displayOnly = Boolean(state.displayOnly);
   return (
     <div className="card">
       <div className="row-between">
@@ -34,6 +35,9 @@ export function HostSeatsDrawer({
       </div>
 
       <div className="stack">
+        {state.players.length === 0 && (
+          <p className="muted">No players joined yet.</p>
+        )}
         {state.players.map((p) => {
           const dev = state.devices[p.deviceId];
           const isHostSeat = p.deviceId === state.hostDeviceId;
@@ -46,7 +50,9 @@ export function HostSeatsDrawer({
                   <span className="tiny">({p.score} pts)</span>
                   <div className="tiny">
                     {isHostSeat
-                      ? 'Host phone'
+                      ? displayOnly
+                        ? 'Table Display'
+                        : 'Host phone'
                       : dev?.transport === 'webrtc'
                         ? dev.connected
                           ? 'Local Wi-Fi (connected)'
@@ -70,16 +76,18 @@ export function HostSeatsDrawer({
                     >
                       Use {dev.transport === 'webrtc' ? 'QR' : 'Wi-Fi'}
                     </button>
-                    <button
-                      type="button"
-                      className="btn-sm btn-warn"
-                      onClick={() => onTakeOverPlayer(p.id)}
-                    >
-                      Take Over
-                    </button>
+                    {!displayOnly && (
+                      <button
+                        type="button"
+                        className="btn-sm btn-warn"
+                        onClick={() => onTakeOverPlayer(p.id)}
+                      >
+                        Take Over
+                      </button>
+                    )}
                   </>
                 )}
-                {isHostSeat && state.phase === 'lobby' && state.players.length > 1 && (
+                {!displayOnly && isHostSeat && state.phase === 'lobby' && state.players.length > 1 && (
                   <button
                     type="button"
                     className="btn-sm btn-danger"
@@ -94,11 +102,13 @@ export function HostSeatsDrawer({
         })}
       </div>
 
-      <AddLocalSeatForm
-        label="Add Local Pass-and-Play Seat on Host (allowed anytime)"
-        defaultColorIndex={state.players.length}
-        onAdd={onAddLocalPlayer}
-      />
+      {!displayOnly && (
+        <AddLocalSeatForm
+          label="Add Local Pass-and-Play Seat on Host (allowed anytime)"
+          defaultColorIndex={state.players.length}
+          onAdd={onAddLocalPlayer}
+        />
+      )}
 
       <hr className="divider" />
       <div className="grid-2">

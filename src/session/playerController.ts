@@ -17,6 +17,8 @@ import {
   type SnapshotPlayer,
 } from '../engine/types';
 import { decodeRpcQr, encodeRpcQr, isHostSnapshot } from '../protocol/qrCodec';
+import { extractOfferPayload } from '../protocol/qrLink';
+import { decompressSdp } from '../protocol/sdpCodec';
 import {
   clearPlayerSession,
   savePlayerSession,
@@ -50,6 +52,8 @@ export interface PlayerViewSnapshot {
   needsReconnect: boolean;
   showDroppedBanner: boolean;
   answerQrToken: string | null;
+  pendingOffer: { token: string; roomId?: string } | null;
+  pendingSync: { token: string; snapshot: HostSnapshot } | null;
   lastBatchQr: QrPayload | null;
   draftEstimates: Record<string, EstimateEntry>;
   draftBets: Record<string, BetEntry>;
@@ -112,6 +116,8 @@ export class PlayerController {
   private hasSentJoinOnPeer = false;
   private rtcStatus: PeerConnectionStatus = 'idle';
   private answerQrToken: string | null = null;
+  private pendingOffer: { token: string; roomId?: string } | null = null;
+  private pendingSync: { token: string; snapshot: HostSnapshot } | null = null;
   private lastBatchQr: QrPayload | null = null;
   private lastJoinQr: QrPayload | null = null;
   private hasSubmittedRoundRpc = false;
@@ -257,6 +263,8 @@ export class PlayerController {
       needsReconnect,
       showDroppedBanner,
       answerQrToken: this.answerQrToken,
+      pendingOffer: this.pendingOffer,
+      pendingSync: this.pendingSync,
       lastBatchQr: effectiveLastQr,
       draftEstimates: this.draftEstimates,
       draftBets: this.draftBets,
@@ -307,14 +315,30 @@ export class PlayerController {
     this.emit();
   }
 
+  flashError(text: string): void {
+    this.flash('error', text);
+  }
+
   // ---------------------------------------------------------------------------
   // Pre-join Seat Setup & Offline Manual Controls
   // ---------------------------------------------------------------------------
 
   setRoomId(roomId: string): void {
+    const nextRoom = roomId.toUpperCase().slice(0, 6);
+    if (
+      this.pendingOffer?.roomId &&
+      this.pendingOffer.roomId.toUpperCase() !== nextRoom
+    ) {
+      this.pendingOffer = null;
+    }
+    const clearPreJoinSnap =
+      !this.session.joined &&
+      this.session.snapshot &&
+      this.session.snapshot.roomId.toUpperCase() !== nextRoom;
     this.updateSession({
       ...this.session,
-      roomId: roomId.toUpperCase().slice(0, 6),
+      roomId: nextRoom,
+      ...(clearPreJoinSnap ? { snapshot: null } : {}),
     });
   }
 
@@ -487,6 +511,10 @@ export class PlayerController {
       this.lastJoinQr = null;
     }
 
+    // Clear stale pendingOffer when a sync QR targets a different room
+    if (this.pendingOffer?.roomId && this.pendingOffer.roomId.toUpperCase() !== incomingRoom) {
+      this.pendingOffer = null;
+    }
     const normalizedIncoming: HostSnapshot = { ...incoming, roomId: incomingRoom };
     this.updateSession({
       ...prev,
@@ -557,13 +585,20 @@ export class PlayerController {
       color: s.color,
     }));
 
+    const clearPreJoinSnap =
+      !this.session.joined &&
+      this.session.snapshot &&
+      this.session.snapshot.roomId.toUpperCase() !== cleanRoom;
     const nextSession: PlayerSession = {
       ...this.session,
       roomId: cleanRoom,
       transport: 'qr',
       joined: true,
       seats: cleanSeats,
+      ...(clearPreJoinSnap ? { snapshot: null } : {}),
     };
+    this.pendingOffer = null;
+    this.pendingSync = null;
     this.session = nextSession;
     const rpc = this.buildJoinRpc('qr');
     const qrPayload: QrPayload = {
@@ -576,13 +611,131 @@ export class PlayerController {
     return qrPayload;
   }
 
-  async acceptOfferQr(raw: string): Promise<string | null> {
+  setPendingOffer(offer: { token: string; roomId?: string } | null): void {
+    this.pendingOffer = offer
+      ? offer.roomId
+        ? { token: offer.token.trim(), roomId: offer.roomId.trim().toUpperCase() }
+        : { token: offer.token.trim() }
+      : null;
+    if (offer && this.banner?.kind === 'error') {
+      this.banner = null;
+    }
+    if (!this.session.joined && offer?.roomId) {
+      const cleanRoom = offer.roomId.trim().toUpperCase();
+      const clearSnap =
+        this.session.snapshot && this.session.snapshot.roomId.toUpperCase() !== cleanRoom;
+      if (this.session.roomId !== cleanRoom || clearSnap) {
+        this.session = {
+          ...this.session,
+          roomId: cleanRoom,
+          ...(clearSnap ? { snapshot: null } : {}),
+        };
+        savePlayerSession(this.session, this.deps.storage);
+      }
+    }
+    this.emit();
+  }
+
+  stagePendingSync(rawToken: string): string | null {
+    try {
+      const decoded = decodeRpcQr(rawToken);
+      if (!isHostSnapshot(decoded)) {
+        return 'That is not a Host Sync QR code.';
+      }
+      if (
+        this.session.joined &&
+        this.session.roomId &&
+        decoded.roomId.toUpperCase() !== this.session.roomId.toUpperCase()
+      ) {
+        return `Room mismatch: this sync link is for ${decoded.roomId}, not ${this.session.roomId}.`;
+      }
+      this.pendingSync = { token: rawToken, snapshot: decoded };
+      this.emit();
+      return null;
+    } catch (err) {
+      return err instanceof Error ? err.message : 'Invalid sync link.';
+    }
+  }
+
+  clearPendingSync(): void {
+    if (!this.pendingSync) return;
+    this.pendingSync = null;
+    this.emit();
+  }
+
+  applyPendingSync(): string | null {
+    if (!this.pendingSync) return null;
+    const { snapshot } = this.pendingSync;
+    this.pendingSync = null;
+    const err = this.applySnapshot(snapshot);
+    if (err) this.flash('error', err);
+    else this.emit();
+    return err;
+  }
+
+  async acceptPendingOffer(): Promise<string | null> {
+    if (!this.pendingOffer) return 'No pending Wi-Fi offer to accept.';
+    const { token, roomId } = this.pendingOffer;
+    if (!this.session.joined && roomId && !this.session.roomId.trim()) {
+      this.session = { ...this.session, roomId };
+      savePlayerSession(this.session, this.deps.storage);
+    }
+    const err = await this.acceptOfferQr(token, roomId);
+    if (err) {
+      this.flash('error', err);
+    }
+    return err;
+  }
+
+  async acceptOfferQr(raw: string, explicitRoomId?: string): Promise<string | null> {
     if (!this.deps.peers.isSupported()) {
       return 'WebRTC is unavailable in this browser. Use QR-RPC instead.';
     }
-    const cleanRoom = this.session.roomId.trim().toUpperCase();
+    const extracted = extractOfferPayload(raw);
+    const offerToken = extracted ? extracted.token : raw.trim();
+    const offerRoomId = (extracted?.roomId ?? explicitRoomId)?.trim().toUpperCase() || undefined;
+
+    if (
+      this.session.joined &&
+      this.session.roomId &&
+      offerRoomId &&
+      offerRoomId !== this.session.roomId.toUpperCase()
+    ) {
+      return `Offer QR is for room ${offerRoomId}, not your current room ${this.session.roomId}.`;
+    }
+
+    const cleanRoom = (
+      this.session.joined ? this.session.roomId : offerRoomId || this.session.roomId
+    )
+      .trim()
+      .toUpperCase();
     if (!cleanRoom) {
       return 'Enter the 6-character Room Code before pairing.';
+    }
+
+    // Protect a healthy live WebRTC connection from being torn down by a malformed Offer or Answer QR
+    if (this.peer?.isOpen) {
+      try {
+        const desc = decompressSdp(offerToken);
+        if (desc.type !== 'offer') {
+          return 'That pairing QR is an Answer QR, not a Host Offer QR.';
+        }
+      } catch (err) {
+        return err instanceof Error ? err.message : 'Invalid Host Offer QR.';
+      }
+    }
+
+    if (!this.session.joined && offerRoomId) {
+      const clearSnap =
+        this.session.snapshot && this.session.snapshot.roomId.toUpperCase() !== offerRoomId;
+      if (this.session.roomId !== offerRoomId || clearSnap) {
+        this.session = {
+          ...this.session,
+          roomId: offerRoomId,
+          ...(clearSnap ? { snapshot: null } : {}),
+        };
+        savePlayerSession(this.session, this.deps.storage);
+      }
     }
 
     const cleanSeats = this.session.seats.map((s, i) => ({
@@ -591,9 +744,6 @@ export class PlayerController {
       color: s.color,
     }));
     if (cleanSeats.length === 0) return 'Add at least 1 seat first.';
-
-    this.peer?.close();
-    this.hasSentJoinOnPeer = false;
 
     let peer: PeerLike;
     try {
@@ -649,21 +799,26 @@ export class PlayerController {
     } catch (err) {
       return err instanceof Error ? err.message : 'Failed to initialize WebRTC peer.';
     }
+
+    const previousPeer = this.peer;
     this.peer = peer;
+    this.hasSentJoinOnPeer = false;
 
     try {
-      const answerToken = await peer.acceptOfferAndCreateAnswer(raw.trim());
+      const answerToken = await peer.acceptOfferAndCreateAnswer(offerToken);
       if (this.disposed || this.peer !== peer) {
         peer.close();
         return null;
       }
+      previousPeer?.close();
+      this.pendingOffer = null;
       this.answerQrToken = answerToken;
       this.emit();
       return null;
     } catch (err) {
       if (this.peer === peer) {
-        this.peer = null;
-        this.rtcStatus = 'idle';
+        this.peer = previousPeer;
+        if (!previousPeer) this.rtcStatus = 'idle';
       }
       peer.close();
       return err instanceof Error ? err.message : 'Invalid Host Offer QR.';

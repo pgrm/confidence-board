@@ -1,7 +1,8 @@
-import { render, screen } from '@testing-library/react';
+import { act, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { StandingsCard } from '../src/ui/shared/StandingsCard';
+import { useWakeLock } from '../src/ui/shared/useWakeLock';
 import { LocalHandoff } from '../src/ui/LocalHandoff';
 import { Scratchpad } from '../src/ui/Scratchpad';
 
@@ -54,5 +55,94 @@ describe('shared UI components', () => {
   it('Scratchpad renders cleanly and disables Clear until drawn on', () => {
     render(<Scratchpad />);
     expect(screen.getByRole('button', { name: 'Clear' })).toBeDisabled();
+  });
+
+  it('useWakeLock retries rapid toggle-off/on, re-acquires on visibilitychange, and releases on unmount', async () => {
+    const user = userEvent.setup();
+    const sentinels: Array<{
+      released: boolean;
+      release: ReturnType<typeof vi.fn>;
+      listeners: Set<() => void>;
+    }> = [];
+    let resolveFirst: (() => void) | null = null;
+    let callCount = 0;
+
+    const makeSentinel = () => {
+      const listeners = new Set<() => void>();
+      const s = {
+        released: false,
+        release: vi.fn(async () => {
+          s.released = true;
+          for (const fn of listeners) fn();
+        }),
+        addEventListener: (_t: 'release', fn: () => void) => listeners.add(fn),
+        removeEventListener: (_t: 'release', fn: () => void) => listeners.delete(fn),
+        listeners,
+      };
+      sentinels.push(s);
+      return s;
+    };
+
+    Object.defineProperty(navigator, 'wakeLock', {
+      configurable: true,
+      value: {
+        request: vi.fn(async () => {
+          callCount += 1;
+          const s = makeSentinel();
+          if (callCount === 1) {
+            await new Promise<void>((res) => {
+              resolveFirst = res;
+            });
+          }
+          return s;
+        }),
+      },
+    });
+
+    function Harness() {
+      const wl = useWakeLock(true);
+      return (
+        <button type="button" onClick={wl.toggle}>
+          {wl.active ? 'active' : wl.enabled ? 'enabled' : 'off'}
+        </button>
+      );
+    }
+
+    try {
+      const view = render(<Harness />);
+      const btn = screen.getByRole('button');
+
+      // Rapid true -> false -> true while first request is still pending
+      await user.click(btn);
+      await user.click(btn);
+      await user.click(btn);
+      await act(async () => {
+        resolveFirst?.();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(sentinels[0]!.release).toHaveBeenCalledTimes(1);
+      expect(sentinels[1]).toBeDefined();
+      expect(btn).toHaveTextContent('active');
+
+      // External release -> visibilitychange re-acquires
+      await act(async () => {
+        sentinels[1]!.released = true;
+        for (const fn of sentinels[1]!.listeners) fn();
+      });
+      expect(btn).toHaveTextContent('enabled');
+      await act(async () => {
+        document.dispatchEvent(new Event('visibilitychange'));
+        await Promise.resolve();
+      });
+      expect(btn).toHaveTextContent('active');
+
+      // Unmount releases active sentinel
+      view.unmount();
+      expect(sentinels[2]!.release).toHaveBeenCalledTimes(1);
+    } finally {
+      Reflect.deleteProperty(navigator, 'wakeLock');
+    }
   });
 });

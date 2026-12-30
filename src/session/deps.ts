@@ -1,5 +1,6 @@
 import { randomId } from '../engine/reducer';
 import type { ClientRpc, HostSnapshot } from '../engine/types';
+import { getAppBaseUrl } from '../protocol/qrLink';
 import {
   browserStorageAdapter,
   type StorageAdapter,
@@ -39,6 +40,7 @@ export interface SessionDeps {
   peers: PeerFactory;
   clock: SessionClock;
   ids: IdGenerator;
+  getBaseUrl: () => string | null;
 }
 
 export interface Banner {
@@ -70,4 +72,5 @@ export const defaultSessionDeps: SessionDeps = {
   peers: defaultPeerFactory,
   clock: systemClock,
   ids: cryptoIdGenerator,
+  getBaseUrl: () => getAppBaseUrl(),
 };

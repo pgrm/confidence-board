@@ -100,11 +100,13 @@ export function isValidRoomState(v: unknown): v is RoomState {
   if (typeof v['roomId'] !== 'string' || !v['roomId']) return false;
   if (typeof v['rev'] !== 'number' || !Number.isSafeInteger(v['rev']) || v['rev'] < 1) return false;
   if (!isSafeId(v['hostDeviceId'])) return false;
+  if (v['displayOnly'] !== undefined && typeof v['displayOnly'] !== 'boolean') return false;
   if (typeof v['round'] !== 'number' || !Number.isSafeInteger(v['round']) || v['round'] < 0) return false;
   if (typeof v['phase'] !== 'string' || !PHASE_SET.has(v['phase'])) return false;
   if (!isValidConfig(v['config'])) return false;
 
   if (!isPlainObject(v['devices'])) return false;
+  if (!Object.prototype.hasOwnProperty.call(v['devices'], v['hostDeviceId'])) return false;
   for (const [id, dev] of Object.entries(v['devices'])) {
     if (!isSafeId(id) || !isPlainObject(dev) || typeof dev['isHost'] !== 'boolean') return false;
   }
@@ -116,7 +118,9 @@ export function isValidRoomState(v: unknown): v is RoomState {
     }
   }
 
-  if (!Array.isArray(v['players']) || v['players'].length === 0) return false;
+  if (!Array.isArray(v['players'])) return false;
+  const allowEmptyLobby = v['displayOnly'] === true && v['phase'] === 'lobby';
+  if (v['players'].length === 0 && !allowEmptyLobby) return false;
   for (const p of v['players']) {
     if (
       !isPlainObject(p) ||
@@ -124,6 +128,7 @@ export function isValidRoomState(v: unknown): v is RoomState {
       typeof p['name'] !== 'string' ||
       typeof p['color'] !== 'string' ||
       !isSafeId(p['deviceId']) ||
+      (v['displayOnly'] === true && p['deviceId'] === v['hostDeviceId']) ||
       !Array.isArray(p['usedTokens']) ||
       !Array.isArray(p['keptTokens']) ||
       !Array.isArray(p['discardedTokens']) ||
@@ -220,6 +225,7 @@ export function loadHostStateResult(adapter: StorageAdapter = browserStorageAdap
       // Backfill fields added after initial MVP schema
       const normalized: RoomState = {
         ...parsed,
+        displayOnly: Boolean(parsed.displayOnly),
         readerCursor:
           typeof parsed.readerCursor === 'number' &&
           Number.isSafeInteger(parsed.readerCursor) &&

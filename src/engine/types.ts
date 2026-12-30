@@ -174,6 +174,8 @@ export interface RoomState {
   roomId: string;
   rev: number;
   hostDeviceId: string;
+  /** When true, Host is a dedicated Table Display centerpiece (no local seats, no Take Over). */
+  displayOnly?: boolean;
   config: RoomConfig;
   round: number;
   /** Monotonic index tracking next reader rotation independently of later player additions. */

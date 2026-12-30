@@ -1,4 +1,5 @@
 import { base64UrlToBytes, bytesToBase64Url, decodeUtf8Fatal, encodeUtf8 } from './base64url';
+import { isOversizedQrLink, parseQrLinkOrToken } from './qrLink';
 
 export const SDP_QR_PREFIX = 'W1:';
 const MAX_SDP_QR_LENGTH = 4096;
@@ -217,7 +218,14 @@ export function decompressSdp(encoded: string): RTCSessionDescriptionInit {
   if (typeof encoded !== 'string') {
     throw new Error('Not a WebRTC pairing QR code.');
   }
-  const trimmed = encoded.trim();
+  if (isOversizedQrLink(encoded)) {
+    throw new Error('Pairing QR code exceeds maximum size.');
+  }
+  const parsedLink = parseQrLinkOrToken(encoded);
+  if (parsedLink?.kind === 'rpc') {
+    throw new Error('That is a Table Sync/RPC QR, not a WebRTC pairing QR.');
+  }
+  const trimmed = parsedLink?.kind === 'offer' ? parsedLink.token : encoded.trim();
   if (!trimmed.startsWith(SDP_QR_PREFIX)) {
     throw new Error('Not a WebRTC pairing QR code (expected W1: prefix).');
   }
