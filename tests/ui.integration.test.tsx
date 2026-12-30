@@ -9,8 +9,11 @@ import {
   buildHostSnapshot,
   createDisplayOnlyRoom,
   createInitialRoom,
+  selectRoundMode,
+  setDeviceConnected,
   startGame,
 } from '../src/engine/reducer';
+import * as appUpdate from '../src/protocol/appUpdate';
 import { encodeRpcQr } from '../src/protocol/qrCodec';
 import { buildOfferQrLink, buildSyncQrLink } from '../src/protocol/qrLink';
 import { compressSdp } from '../src/protocol/sdpCodec';
@@ -1166,6 +1169,155 @@ describe('UI integration flows', () => {
     } finally {
       if (origSwDesc) Object.defineProperty(navigator, 'serviceWorker', origSwDesc);
       else Reflect.deleteProperty(navigator, 'serviceWorker');
+    }
+  });
+
+  it('shows masked locked choices, edits owned profile, and switches to Offline QR from reconnect banner in PlayerView', async () => {
+    const user = userEvent.setup();
+    let host = createInitialRoom('Alice');
+    const sess = createDefaultPlayerSession();
+    sess.roomId = host.roomId;
+    sess.joined = true;
+    sess.transport = 'webrtc';
+    sess.seats = [{ id: 'p_bob', name: 'Bob', color: '#f59e0b' }];
+    host = applyClientRpc(host, {
+      v: 1,
+      roomId: host.roomId,
+      deviceId: sess.deviceId,
+      seq: 1,
+      authToken: sess.authToken,
+      type: 'JOIN_DEVICE',
+      transport: 'webrtc',
+      label: 'Bob Phone',
+      players: [{ id: 'p_bob', name: 'Bob', color: '#f59e0b' }],
+    }).state;
+    host = startGame(host);
+    host = selectRoundMode(host, 'true_false');
+    host = applyClientRpc(host, {
+      v: 1,
+      roomId: host.roomId,
+      deviceId: host.hostDeviceId,
+      round: 1,
+      seq: 1,
+      type: 'SUBMIT_BETS',
+      entries: [{ playerId: host.players[0]!.id, choice: 'TRUE', token: 10 }],
+    }).state;
+    sess.snapshot = buildHostSnapshot(host);
+
+    const ctrl = new PlayerController(sess);
+    const updateSpy = vi.spyOn(ctrl, 'updateOwnedProfiles').mockReturnValue({ error: null });
+    const switchSpy = vi.spyOn(ctrl, 'switchTransport').mockImplementation(() => {});
+    const hookSpy = vi.spyOn(sessionHooks, 'usePlayerController').mockReturnValue({
+      controller: ctrl,
+      view: {
+        ...ctrl.getViewSnapshot(),
+        rtcStatus: 'disconnected',
+        isRtcOpen: false,
+        needsReconnect: true,
+      },
+    });
+
+    try {
+      render(<PlayerView initialSession={sess} onExit={() => {}} />);
+
+      const lockedStrip = screen.getByText('Table picks (token values hidden)').closest<HTMLElement>('.card-subtle')!;
+      expect(lockedStrip).toHaveTextContent('Alice: True · 🔒');
+      expect(lockedStrip).not.toHaveTextContent('10');
+
+      // Reconnect banner shows Reconnect Wi-Fi and suppresses duplicate Connect Wi-Fi button
+      expect(screen.getByRole('button', { name: 'Reconnect Wi-Fi' })).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: /Connect Wi-Fi/ })).not.toBeInTheDocument();
+
+      // Inline profile edit invokes updateOwnedProfiles
+      await user.click(screen.getByRole('button', { name: 'Edit name and color' }));
+      const nameInput = screen.getByLabelText('Player name');
+      await user.clear(nameInput);
+      await user.type(nameInput, 'Bobby');
+      await user.click(screen.getByRole('button', { name: 'Save' }));
+      expect(updateSpy).toHaveBeenCalledWith([{ id: 'p_bob', name: 'Bobby', color: '#f59e0b' }]);
+      expect(screen.queryByLabelText('Player name')).not.toBeInTheDocument();
+
+      await user.click(screen.getByRole('button', { name: 'Use Offline QR' }));
+      expect(switchSpy).toHaveBeenCalledWith('qr');
+    } finally {
+      hookSpy.mockRestore();
+      updateSpy.mockRestore();
+      switchSpy.mockRestore();
+      ctrl.dispose();
+    }
+  });
+
+  it('shows HostDisconnectBanner, edits lobby player inline, opens Seats drawer, and switches disconnected device to QR', async () => {
+    const user = userEvent.setup();
+    let room = createInitialRoom('Alice');
+    room = applyClientRpc(room, {
+      v: 1,
+      roomId: room.roomId,
+      deviceId: 'd_bob',
+      seq: 1,
+      authToken: 'secret_bob_1234',
+      type: 'JOIN_DEVICE',
+      transport: 'webrtc',
+      label: 'Bob Phone',
+      players: [{ id: 'p_bob', name: 'Bob', color: '#f59e0b' }],
+    }).state;
+    room = setDeviceConnected(room, 'd_bob', false);
+
+    render(<HostView initialState={room} onExit={() => {}} />);
+
+    expect(screen.getByText('1 Phone Disconnected')).toBeInTheDocument();
+
+    // Inline lobby profile edit
+    await user.click(screen.getByRole('button', { name: 'Edit Bob name and color' }));
+    const input = screen.getByLabelText('Player name');
+    await user.clear(input);
+    await user.type(input, 'Robert');
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+    expect(screen.getAllByText('Robert').length).toBeGreaterThan(0);
+
+    // Open & close Seats drawer
+    await user.click(screen.getByRole('button', { name: /Seats & Sync/ }));
+    expect(screen.getByText('Seats, Failover & Sync')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Close' }));
+    expect(screen.queryByText('Seats, Failover & Sync')).not.toBeInTheDocument();
+
+    // Switch disconnected device to Offline QR -> banner disappears
+    await user.click(screen.getByRole('button', { name: 'Switch to Offline QR' }));
+    expect(screen.queryByText('1 Phone Disconnected')).not.toBeInTheDocument();
+  });
+
+  it('confirms Force Refresh App and Reset Saved Defaults in DiagnosticsModal, and renders SW update banner in App', async () => {
+    const user = userEvent.setup();
+    const onDefaultsReset = vi.fn();
+
+    const diag = render(
+      <DiagnosticsModal open onDefaultsReset={onDefaultsReset} onClose={() => {}} />,
+    );
+    await user.click(screen.getByRole('button', { name: '↻ Force Refresh App' }));
+    expect(screen.getByRole('button', { name: 'Confirm Refresh' })).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(screen.getByRole('button', { name: '↻ Force Refresh App' })).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Reset Saved Defaults' }));
+    await user.click(screen.getByRole('button', { name: 'Confirm Reset' }));
+    expect(onDefaultsReset).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('button', { name: 'Defaults Cleared ✓' })).toBeInTheDocument();
+    diag.unmount();
+
+    const swSpy = vi
+      .spyOn(appUpdate, 'watchServiceWorkerUpdates')
+      .mockImplementation((onUpdateReady) => {
+        onUpdateReady();
+        return () => {};
+      });
+    try {
+      render(<App />);
+      expect(
+        screen.getByText('A newer version of Confidence Board is ready.'),
+      ).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: '↻ Refresh Now' })).toBeInTheDocument();
+    } finally {
+      swSpy.mockRestore();
     }
   });
 });

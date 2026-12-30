@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createInitialRoom, buildHostSnapshot } from '../src/engine/reducer';
 import { compressSdp } from '../src/protocol/qrCodec';
+import { extractAnswerOfferTag } from '../src/protocol/sdpCodec';
 import { LocalWebRtcPeer, isWebRtcSupported } from '../src/protocol/webrtc';
 
 const SAMPLE_FP = 'AA:'.repeat(31) + 'AA';
@@ -408,6 +409,77 @@ describe('LocalWebRtcPeer direct lifecycle tests', () => {
       peer.close();
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it('stores getOfferUfrag on offerer and echoes ou tag in acceptOfferAndCreateAnswer', async () => {
+    installMockRtc();
+    const offerPeer = new LocalWebRtcPeer();
+    const answerPeer = new LocalWebRtcPeer();
+    try {
+      const offerPc = MockRTCPeerConnection.instances[0]!;
+      const answerPc = MockRTCPeerConnection.instances[1]!;
+
+      const offerPromise = offerPeer.createOfferToken();
+      await Promise.resolve();
+      await Promise.resolve();
+      offerPc.dispatch('icecandidate', { candidate: null });
+      const offerToken = await offerPromise;
+      expect(offerPeer.getOfferUfrag()).toBe('AbCd');
+
+      const answerPromise = answerPeer.acceptOfferAndCreateAnswer(offerToken);
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      answerPc.dispatch('icecandidate', { candidate: null });
+      const answerToken = await answerPromise;
+      expect(extractAnswerOfferTag(answerToken)).toBe('AbCd');
+    } finally {
+      offerPeer.close();
+      answerPeer.close();
+    }
+  });
+
+  it('handles visibilitychange send throw, failed ICE, and disconnected ICE with closed channel', () => {
+    installMockRtc();
+    const origVisDesc = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+    const statuses: string[] = [];
+    const peer = new LocalWebRtcPeer({
+      onStatus: (s) => statuses.push(s),
+    });
+    try {
+      const pc = MockRTCPeerConnection.instances[0]!;
+      const ch = new MockDataChannel('confidence-rpc');
+      ch.readyState = 'open';
+      pc.ondatachannel?.({ channel: ch });
+      ch.onopen?.();
+      expect(statuses).toEqual(['open']);
+
+      Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
+
+      // Sending PING throws on unlock -> transitions immediately to disconnected
+      ch.throwOnSend = true;
+      document.dispatchEvent(new Event('visibilitychange'));
+
+      // ICE failed on unlock -> transitions immediately to failed
+      ch.throwOnSend = false;
+      ch.readyState = 'closed';
+      pc.iceConnectionState = 'failed';
+      document.dispatchEvent(new Event('visibilitychange'));
+
+      // ICE disconnected with non-open channel -> transitions immediately to disconnected
+      pc.iceConnectionState = 'disconnected';
+      document.dispatchEvent(new Event('visibilitychange'));
+
+      expect(statuses).toEqual(['open', 'disconnected', 'failed', 'disconnected']);
+    } finally {
+      peer.close();
+      if (origVisDesc) {
+        Object.defineProperty(document, 'visibilityState', origVisDesc);
+      } else {
+        Reflect.deleteProperty(document, 'visibilityState');
+      }
     }
   });
 });
