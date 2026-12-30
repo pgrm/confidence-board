@@ -70,6 +70,8 @@ export interface PlayerSession {
   pendingBetTokens?: { round: number; byPlayerId: Record<string, number> };
   /** Explicit offline manual override when skipping Host->Player sync QRs */
   manualOverrideActive?: boolean;
+  /** Tracks whether the Host has ever registered a seat for this device in this room */
+  wasRegisteredOnHost?: boolean;
   manualRound: number;
   manualMode: RoundMode;
   manualPhase: 'estimate' | 'bet';
@@ -244,6 +246,12 @@ export function isValidPlayerSession(v: unknown): v is PlayerSession {
         return false;
       }
     }
+  }
+  if (v['manualOverrideActive'] !== undefined && typeof v['manualOverrideActive'] !== 'boolean') {
+    return false;
+  }
+  if (v['wasRegisteredOnHost'] !== undefined && typeof v['wasRegisteredOnHost'] !== 'boolean') {
+    return false;
   }
   if (typeof v['manualRound'] !== 'number' || !Number.isSafeInteger(v['manualRound']) || v['manualRound'] < 1) {
     return false;

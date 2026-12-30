@@ -219,7 +219,7 @@ export interface RoomState {
   history: RoundRecord[];
   /** Completed games played at this persistent Table. */
   completedGames: CompletedGameRecord[];
-  /** Keyed by `${deviceId}:${gameNumber}:${round}:${type}` for idempotent replay protection. */
+  /** Keyed by `${deviceId}:${round}:${type}` for idempotent replay protection. */
   processedSeqs: Record<string, number>;
 }
 

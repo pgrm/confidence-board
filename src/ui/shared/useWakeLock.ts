@@ -72,6 +72,7 @@ export function useWakeLock(allowed = true): WakeLockState {
       inFlightRef.current = true;
       retryWantedRef.current = false;
       let sentinel: WakeLockSentinelLike | null = null;
+      let shouldRetry = false;
       try {
         sentinel = await (navigator as NavigatorWithWakeLock).wakeLock!.request('screen');
       } catch {
@@ -79,12 +80,17 @@ export function useWakeLock(allowed = true): WakeLockState {
           setActive(false);
         } else if (retryWantedRef.current && wantedRef.current && generationRef.current > gen) {
           retryWantedRef.current = false;
-          inFlightRef.current = false;
+          shouldRetry = true;
+        }
+      } finally {
+        inFlightRef.current = false;
+      }
+
+      if (!sentinel) {
+        if (shouldRetry && wantedRef.current && generationRef.current > gen) {
           void acquire(generationRef.current);
         }
         return;
-      } finally {
-        inFlightRef.current = false;
       }
 
       if (generationRef.current !== gen || sentinel.released) {

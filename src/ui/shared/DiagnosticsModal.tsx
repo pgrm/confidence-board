@@ -30,6 +30,7 @@ export function DiagnosticsModal({
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [, setTick] = useState(0);
   const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle');
+  const [logOpen, setLogOpen] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
   const [prefsReset, setPrefsReset] = useState(false);
 
@@ -38,6 +39,7 @@ export function DiagnosticsModal({
     if (!dialog) return;
     if (open && !dialog.open) {
       setCopyState('idle');
+      setLogOpen(false);
       setConfirmReset(false);
       setPrefsReset(false);
       dialog.showModal();
@@ -64,14 +66,18 @@ export function DiagnosticsModal({
   const issueUrl = open ? buildGitHubBugReportUrl(diag, { role, roomId }) : '#';
 
   const handleCopy = async () => {
+    if (copyTimerRef.current) {
+      clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
     try {
       await navigator.clipboard.writeText(reportText);
       setCopyState('copied');
+      copyTimerRef.current = setTimeout(() => setCopyState('idle'), 2200);
     } catch {
       setCopyState('failed');
+      setLogOpen(true);
     }
-    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
-    copyTimerRef.current = setTimeout(() => setCopyState('idle'), 2200);
   };
 
   return (
@@ -159,7 +165,10 @@ export function DiagnosticsModal({
             </a>
           </div>
 
-          <details open={copyState === 'failed'}>
+          <details
+            open={logOpen}
+            onToggle={(e) => setLogOpen((e.currentTarget as HTMLDetailsElement).open)}
+          >
             <summary>View Event Log ({events.length})</summary>
             <div className="diag-log" style={{ marginTop: 8 }}>
               {events.length === 0 ? (

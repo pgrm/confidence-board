@@ -125,6 +125,7 @@ export class PlayerController {
   private connectTimerId: ReturnType<typeof setTimeout> | null = null;
   private hasSentJoinOnPeer = false;
   private wasRegisteredOnHost = false;
+  private joinAttemptGen = 0;
   private rtcStatus: PeerConnectionStatus = 'idle';
   private answerQrToken: string | null = null;
   private pendingOffer: { token: string; roomId?: string } | null = null;
@@ -147,6 +148,13 @@ export class PlayerController {
         ? initialSession.authToken
         : generateAuthToken(),
     };
+    const snapHasDevice = Boolean(
+      this.session.snapshot?.players.some((p) => p.deviceId === this.session.deviceId),
+    );
+    this.wasRegisteredOnHost = Boolean(this.session.wasRegisteredOnHost) || snapHasDevice;
+    if (this.wasRegisteredOnHost && !this.session.wasRegisteredOnHost) {
+      this.session = { ...this.session, wasRegisteredOnHost: true };
+    }
     this.prevRoundKey = this.computeRoundKey(this.session);
     this.cachedSnapshot = this.buildViewSnapshot();
     savePlayerSession(this.session, this.deps.storage);
@@ -545,8 +553,12 @@ export class PlayerController {
 
     // Only clear lastJoinQr once Host has actually registered at least one of this device's seats
     const registeredOnHost = incoming.players.some((p) => p.deviceId === prev.deviceId);
+    const sameRoom = !prev.roomId || prev.roomId.toUpperCase() === incomingRoom;
+    const nextWasRegistered =
+      (sameRoom ? Boolean(prev.wasRegisteredOnHost || this.wasRegisteredOnHost) : false) ||
+      registeredOnHost;
+    this.wasRegisteredOnHost = nextWasRegistered;
     if (registeredOnHost) {
-      this.wasRegisteredOnHost = true;
       this.lastJoinQr = null;
     }
 
@@ -562,6 +574,7 @@ export class PlayerController {
       localUsedTokens: nextUsed,
       pendingBetTokens: shouldClearPending ? undefined : prev.pendingBetTokens,
       manualOverrideActive: false,
+      wasRegisteredOnHost: nextWasRegistered || undefined,
       manualRound: isNewGame ? Math.max(1, incoming.round) : incoming.round > 0 ? incoming.round : prev.manualRound,
       manualMode: incoming.mode ?? prev.manualMode,
       manualPhase: incoming.phase === 'estimate' ? 'estimate' : 'bet',
@@ -727,17 +740,21 @@ export class PlayerController {
         },
         onError: (err) => {
           if (this.disposed || this.peer !== peer) return;
-          const stats = peer.getDiagnostics?.().candidateStats ?? null;
-          recordDiagnosis(
-            classifyConnectionFailure({
-              webrtcSupported: true,
-              stage: 'sdp_or_api',
-              candidateStats: stats,
-              errorMessage: err.message,
-              now: this.deps.clock.now(),
-            }),
-          );
-          this.flash('warn', 'Live Wi-Fi error — continuing in Offline QR mode.', true);
+          if (this.connectTimerId || this.session.transport !== 'webrtc') {
+            const stats = peer.getDiagnostics?.().candidateStats ?? null;
+            recordDiagnosis(
+              classifyConnectionFailure({
+                webrtcSupported: true,
+                stage: 'sdp_or_api',
+                candidateStats: stats,
+                errorMessage: err.message,
+                now: this.deps.clock.now(),
+              }),
+            );
+            this.flash('warn', 'Live Wi-Fi error — continuing in Offline QR mode.', true);
+          } else {
+            this.flash('warn', 'Live Wi-Fi hiccup — you can still send any pick via Offline QR.');
+          }
         },
       });
     } catch (err) {
@@ -760,25 +777,29 @@ export class PlayerController {
     }
 
     const previousPeer = this.peer;
+    const attemptGen = ++this.joinAttemptGen;
     this.peer = peer;
     this.hasSentJoinOnPeer = true; // Host registers from the C1: combined Return QR itself
 
     let answerToken: string;
     try {
       answerToken = await peer.acceptOfferAndCreateAnswer(offerToken);
-      if (this.disposed || this.peer !== peer) {
+      if (this.disposed || this.joinAttemptGen !== attemptGen || this.peer !== peer) {
         peer.close();
         return null;
       }
       previousPeer?.close();
     } catch (err) {
-      if (this.peer === peer) {
-        this.peer = previousPeer;
-        if (!previousPeer) this.rtcStatus = 'idle';
+      const superseded =
+        this.disposed || this.joinAttemptGen !== attemptGen || this.peer !== peer;
+      peer.close();
+      if (superseded) {
+        return null;
       }
+      this.peer = previousPeer;
+      if (!previousPeer) this.rtcStatus = 'idle';
       const msg = err instanceof Error ? err.message : 'Failed to prepare WebRTC answer.';
       const stats = peer.getDiagnostics?.().candidateStats ?? null;
-      peer.close();
       recordDiagnosis(
         classifyConnectionFailure({
           webrtcSupported: true,
@@ -867,6 +888,14 @@ export class PlayerController {
       seats: cleanSeats,
       ...(clearPreJoinSnap ? { snapshot: null } : {}),
     };
+    this.joinAttemptGen++;
+    if (this.peer && !this.peer.isOpen) {
+      this.clearConnectTimer();
+      const pendingPeer = this.peer;
+      this.peer = null;
+      this.rtcStatus = 'idle';
+      pendingPeer.close();
+    }
     this.pendingOffer = null;
     this.pendingSync = null;
     this.session = nextSession;
@@ -1228,6 +1257,7 @@ export class PlayerController {
   /** React unmount cleanup: closes live socket while keeping subscribers intact for StrictMode remount. */
   deactivate(): void {
     this.disposed = true;
+    this.joinAttemptGen++;
     this.clearConnectTimer();
     this.peer?.close();
     this.peer = null;

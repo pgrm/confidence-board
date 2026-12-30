@@ -139,4 +139,39 @@ describe('diagnostics & root-cause classifier', () => {
     expect(url).toContain('LAN_BLOCKED_OR_ISOLATED');
     expect(url.length).toBeLessThanOrEqual(2000);
   });
+
+  it('anonymizes IPv6-literal origins and keeps newest events when truncating GitHub issue URL', () => {
+    const origLocation = window.location;
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: { origin: 'https://[2001:db8::1234]:8443', href: 'https://[2001:db8::1234]:8443/' },
+    });
+    try {
+      for (let i = 0; i < 40; i++) {
+        logDiag('info', 'session', `evt_${String(i).padStart(2, '0')}`, { idx: i });
+      }
+      const diag = classifyConnectionFailure({
+        webrtcSupported: true,
+        stage: 'ice_timeout',
+        candidateStats: inspectSdpCandidates('a=candidate:1 1 udp 1 192.168.1.42 5000 typ host'),
+      });
+      recordDiagnosis(diag);
+
+      const report = formatDiagnosticReport({ role: 'host', roomId: 'K7M2P9' });
+      expect(report).not.toContain('2001:db8::1234');
+      expect(report).toContain('https://[ipv6-global]');
+
+      const url = buildGitHubBugReportUrl(diag, { role: 'host', roomId: 'K7M2P9' });
+      expect(url.length).toBeLessThanOrEqual(2000);
+      expect(url).not.toContain('2001%3Adb8');
+      expect(url).not.toContain('2001:db8::1234');
+      expect(url).toContain('evt_39');
+      expect(url).not.toContain('evt_00');
+    } finally {
+      Object.defineProperty(window, 'location', {
+        configurable: true,
+        value: origLocation,
+      });
+    }
+  });
 });

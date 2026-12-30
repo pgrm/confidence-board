@@ -847,8 +847,7 @@ export function applyClientRpc(
     return { state, accepted: false, error: 'Invalid round number.' };
   }
 
-  const gameNum = state.gameNumber || 1;
-  const dedupeKey = `${rpc.deviceId}:${gameNum}:${rpcRound}:${rpc.type}`;
+  const dedupeKey = `${rpc.deviceId}:${rpcRound}:${rpc.type}`;
   const lastSeq = hasOwn(state.processedSeqs, dedupeKey)
     ? state.processedSeqs[dedupeKey]
     : undefined;

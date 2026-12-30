@@ -718,11 +718,16 @@ describe('PlayerController deep module', () => {
     const bobDevId = host.getViewSnapshot().state.players.find((p) => p.name === 'Bob')!.deviceId;
     expect(host.getViewSnapshot().state.devices[bobDevId]?.transport).toBe('qr');
 
-    // Double-scanning Bob's duplicate C1: QR must NOT steal or destroy the regenerated Offer QR!
+    // Double-scanning Bob's duplicate C1: QR must NOT steal or destroy the regenerated Offer QR or pending slot!
     const offerBeforeDup = host.getViewSnapshot().lobbyJoinQr.value;
+    const slotBeforeDup = host.getViewSnapshot().pendingPairing?.slotId;
+    const peerCountBeforeDup = peers.length;
     expect(offerBeforeDup).toContain('#r=');
+    expect(slotBeforeDup).toBeTruthy();
     await host.ingestReturnOrClientQr(returnQr!.value);
     expect(host.getViewSnapshot().lobbyJoinQr.value).toBe(offerBeforeDup);
+    expect(host.getViewSnapshot().pendingPairing?.slotId).toBe(slotBeforeDup);
+    expect(peers.length).toBe(peerCountBeforeDup);
 
     // When Host's pending peer opens -> upgrades Bob automatically to Live Wi-Fi!
     peers[0]!.simulateOpen();
@@ -743,5 +748,193 @@ describe('PlayerController deep module', () => {
     host.dispose();
     player.dispose();
     player2.dispose();
+  });
+
+  it('cancels pending C1 upgrade slot when Host switches device to Offline QR', async () => {
+    const storage = createMemoryStorage();
+    const { factory, peers } = createFakePeerFactory();
+    const { compressSdp } = await import('../src/protocol/sdpCodec');
+    const answerSdp =
+      [
+        'v=0',
+        'o=- 1 2 IN IP4 127.0.0.1',
+        's=-',
+        't=0 0',
+        'a=group:BUNDLE 0',
+        'm=application 9 UDP/DTLS/SCTP webrtc-datachannel',
+        'c=IN IP4 0.0.0.0',
+        'a=ice-ufrag:AbCd1234',
+        'a=ice-pwd:EfGh5678IjKl9012MnOp3456',
+        'a=fingerprint:sha-256 00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF',
+        'a=setup:active',
+        'a=mid:0',
+        'a=sctp-port:5000',
+        'a=candidate:1 1 udp 2122260223 192.168.1.42 54321 typ host',
+        'a=end-of-candidates',
+      ].join('\r\n') + '\r\n';
+    const realAnswer = compressSdp({ type: 'answer', sdp: answerSdp });
+    const realOffer = compressSdp({ type: 'offer', sdp: answerSdp.replace('active', 'actpass') });
+
+    const host = new HostController(createInitialRoom('Alice'), {
+      storage,
+      peers: factory,
+      getBaseUrl: () => 'https://pgrm.github.io/confidence-board/',
+    });
+    const roomId = host.getViewSnapshot().state.roomId;
+    await host.prepareLobbyJoinQr();
+    const upgradingPeer = peers[0]!;
+
+    const origCreate = factory.create;
+    factory.create = (cb) => {
+      const p = origCreate(cb) as FakePeer;
+      p.answerToken = realAnswer;
+      return p;
+    };
+    const player = new PlayerController(createDefaultPlayerSession(), { storage, peers: factory });
+    player.setPendingOffer({ token: realOffer, roomId });
+    player.updateSeatDraft(0, { name: 'Bob' });
+    const returnQr = await player.joinUnified();
+
+    expect(await host.ingestReturnOrClientQr(returnQr!.value)).toBeNull();
+    const bobDevId = host.getViewSnapshot().state.players.find((p) => p.name === 'Bob')!.deviceId;
+    expect(host.getViewSnapshot().state.devices[bobDevId]?.transport).toBe('qr');
+
+    // Host explicitly switches Bob to Offline QR while Wi-Fi upgrade is still pending
+    host.setDeviceTransport(bobDevId, 'webrtc');
+    host.setDeviceTransport(bobDevId, 'qr');
+    expect(upgradingPeer.closed).toBe(true);
+
+    // Stale open callback must NOT override Host's Offline QR choice
+    upgradingPeer.simulateOpen();
+    expect(host.getViewSnapshot().state.devices[bobDevId]?.transport).toBe('qr');
+
+    host.dispose();
+    player.dispose();
+  });
+
+  it('persists wasRegisteredOnHost across reload so between-game seat removal marks takenOverAll', () => {
+    const storage = createMemoryStorage();
+    let hostState = createInitialRoom('Alice');
+    const pSess = createDefaultPlayerSession();
+    pSess.roomId = hostState.roomId;
+    pSess.joined = true;
+    pSess.seats = [{ id: 'p_bob', name: 'Bob', color: '#f97316' }];
+    hostState = applyClientRpc(hostState, {
+      v: 1,
+      roomId: hostState.roomId,
+      deviceId: pSess.deviceId,
+      seq: 1,
+      authToken: pSess.authToken,
+      type: 'JOIN_DEVICE',
+      transport: 'qr',
+      label: 'Bob Phone',
+      players: [{ id: 'p_bob', name: 'Bob', color: '#f97316' }],
+    }).state;
+    hostState = startGame(hostState);
+
+    const player1 = new PlayerController(pSess, { storage });
+    player1.ingestHostSyncQr(encodeRpcQr(buildHostSnapshot(hostState)));
+    player1.dispose();
+
+    // Reload from persisted storage
+    const reloaded = loadPlayerSessionResult(storage).value!;
+    expect(reloaded.wasRegisteredOnHost).toBe(true);
+    const player2 = new PlayerController(reloaded, { storage });
+
+    // Host removes Bob's seat and sends a newer snapshot without Bob's device
+    const removedHost: typeof hostState = {
+      ...hostState,
+      rev: hostState.rev + 1,
+      players: hostState.players.filter((p) => p.id !== 'p_bob'),
+    };
+    player2.ingestHostSyncQr(encodeRpcQr(buildHostSnapshot(removedHost)));
+    expect(player2.getViewSnapshot().takenOverAll).toBe(true);
+    expect(player2.getViewSnapshot().ownedSeats).toHaveLength(0);
+    player2.dispose();
+  });
+
+  it('does not resurrect saved session when leaving during pending joinUnified()', async () => {
+    const storage = createMemoryStorage();
+    let rejectAnswer!: (err: Error) => void;
+    const factory: PeerFactory = {
+      isSupported: () => true,
+      create: (callbacks) => {
+        const p = new FakePeer(callbacks);
+        p.acceptOfferAndCreateAnswer = () =>
+          new Promise<string>((_, reject) => {
+            rejectAnswer = reject;
+          });
+        return p;
+      },
+    };
+
+    const player = new PlayerController(createDefaultPlayerSession(), { storage, peers: factory });
+    player.setPendingOffer({ token: 'W1:OFFER', roomId: 'ROOM99' });
+    player.updateSeatDraft(0, { name: 'Dana' });
+    const pendingJoin = player.joinUnified();
+
+    player.leaveAndClear();
+    expect(loadPlayerSessionResult(storage).value).toBeNull();
+
+    rejectAnswer(new Error('Peer closed.'));
+    const result = await pendingJoin;
+    expect(result).toBeNull();
+    expect(loadPlayerSessionResult(storage).value).toBeNull();
+  });
+
+  it('does not let late joinUnified() overwrite seats after Skip Wi-Fi (joinViaQr)', async () => {
+    const storage = createMemoryStorage();
+    let resolveAnswer!: (tok: string) => void;
+    const factory: PeerFactory = {
+      isSupported: () => true,
+      create: (callbacks) => {
+        const p = new FakePeer(callbacks);
+        p.acceptOfferAndCreateAnswer = () =>
+          new Promise<string>((resolve) => {
+            resolveAnswer = resolve;
+          });
+        return p;
+      },
+    };
+
+    const player = new PlayerController(createDefaultPlayerSession(), { storage, peers: factory });
+    player.setPendingOffer({ token: 'W1:OFFER', roomId: 'ROOM99' });
+    player.updateSeatDraft(0, { name: 'Dana' });
+    const pendingJoin = player.joinUnified();
+
+    // User adds a second seat and chooses Offline QR (Skip Wi-Fi)
+    player.addSeatDraft();
+    player.updateSeatDraft(1, { name: 'Eli' });
+    const offlineQr = player.joinViaQr();
+    expect(offlineQr?.value.startsWith('E1:')).toBe(true);
+    expect(player.getViewSnapshot().session.seats).toHaveLength(2);
+
+    // Earlier unified attempt completes late -> must be ignored
+    resolveAnswer('W1:LATE_ANSWER');
+    const lateResult = await pendingJoin;
+    expect(lateResult).toBeNull();
+    expect(player.getViewSnapshot().session.seats).toHaveLength(2);
+    expect(player.getViewSnapshot().lastBatchQr?.value).toBe(offlineQr?.value);
+    player.dispose();
+  });
+
+  it('does not record HANDSHAKE_OR_APP_BUG diagnosis for post-connect DataChannel error', async () => {
+    const { clearDiagnostics, getLatestDiagnosis } = await import('../src/protocol/diagnostics');
+    clearDiagnostics();
+    const storage = createMemoryStorage();
+    const { factory, peers } = createFakePeerFactory();
+    const player = new PlayerController(createDefaultPlayerSession(), { storage, peers: factory });
+    player.setPendingOffer({ token: 'W1:OFFER', roomId: 'ROOM99' });
+    player.updateSeatDraft(0, { name: 'Dana' });
+    await player.joinUnified();
+
+    const activePeer = peers[0]!;
+    activePeer.simulateOpen();
+    expect(player.getViewSnapshot().isRtcOpen).toBe(true);
+
+    activePeer.callbacks.onError?.(new Error('WebRTC DataChannel error.'));
+    expect(getLatestDiagnosis()).toBeNull();
+    expect(player.getViewSnapshot().banner?.text).toContain('hiccup');
+    player.dispose();
   });
 });

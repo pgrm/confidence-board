@@ -1,7 +1,7 @@
 import { StrictMode } from 'react';
-import { act, render, screen, within } from '@testing-library/react';
+import { act, render, renderHook, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { App } from '../src/App';
 import {
   addHostLocalPlayer,
@@ -17,6 +17,8 @@ import { compressSdp } from '../src/protocol/sdpCodec';
 import { saveHostState, savePlayerSession } from '../src/protocol/storage';
 import { createDefaultPlayerSession } from '../src/session/playerController';
 import { QrScanModal } from '../src/ui/QrModal';
+import { DiagnosticsModal } from '../src/ui/shared/DiagnosticsModal';
+import { useWakeLock } from '../src/ui/shared/useWakeLock';
 
 const SAMPLE_OFFER_SDP = [
   'v=0',
@@ -419,5 +421,189 @@ describe('UI integration flows', () => {
 
     render(<App />);
     expect(screen.getByPlaceholderText('e.g. Alex')).toHaveValue('SavedAlex');
+  });
+
+  it('passes live edited player Table Code to DiagnosticsModal', async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    await user.click(screen.getByRole('button', { name: 'Join Existing Room' }));
+    await user.type(screen.getByPlaceholderText('e.g. K7M2P9'), 'LIVE42');
+    await user.click(screen.getByRole('button', { name: 'Open Diagnostics' }));
+
+    const hadClipboard = Object.prototype.hasOwnProperty.call(navigator, 'clipboard');
+    const origClipboardDesc = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+    try {
+      await user.click(screen.getByRole('button', { name: 'Copy Report' }));
+      expect(writeText).toHaveBeenCalledWith(expect.stringContaining('Table: LIVE42'));
+    } finally {
+      if (hadClipboard && origClipboardDesc) {
+        Object.defineProperty(navigator, 'clipboard', origClipboardDesc);
+      } else {
+        delete (navigator as { clipboard?: unknown }).clipboard;
+      }
+    }
+  });
+
+  it('shows Back in Table Lobby card for joined players with lobby snapshot and hides bet tray', async () => {
+    const user = userEvent.setup();
+    let host = createInitialRoom('Alice');
+    const sess = createDefaultPlayerSession();
+    sess.roomId = host.roomId;
+    sess.joined = true;
+    sess.seats = [{ id: 'p_bob', name: 'Bob', color: '#f97316' }];
+    host = applyClientRpc(host, {
+      v: 1,
+      roomId: host.roomId,
+      deviceId: sess.deviceId,
+      seq: 1,
+      authToken: sess.authToken,
+      type: 'JOIN_DEVICE',
+      transport: 'qr',
+      label: 'Bob Phone',
+      players: [{ id: 'p_bob', name: 'Bob', color: '#f97316' }],
+    }).state;
+    sess.snapshot = buildHostSnapshot(host);
+    sess.manualOverrideActive = false;
+    sess.manualPhase = 'bet';
+    savePlayerSession(sess);
+
+    render(<App />);
+    await user.click(screen.getByRole('button', { name: 'Resume' }));
+    expect(screen.getByText('Back in Table Lobby')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Lock In Bet/ })).not.toBeInTheDocument();
+
+    // Using manual controls restores the bet tray for Offline QR players
+    await user.click(screen.getByRole('button', { name: /Advance Local Round Counter/ }));
+    expect(screen.queryByText('Back in Table Lobby')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Lock In Bet/ })).toBeInTheDocument();
+  });
+
+  it('keeps DiagnosticsModal event log open after clipboard failure timeout', async () => {
+    vi.useFakeTimers();
+    const hadClipboard = Object.prototype.hasOwnProperty.call(navigator, 'clipboard');
+    const origClipboardDesc = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    try {
+      const writeText = vi.fn().mockRejectedValue(new Error('denied'));
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: { writeText },
+      });
+      const { container } = render(<DiagnosticsModal open onClose={() => {}} />);
+      const details = container.querySelector('details')!;
+      expect(details.open).toBe(false);
+
+      await act(async () => {
+        screen.getByRole('button', { name: 'Copy Report' }).click();
+        await Promise.resolve();
+      });
+      expect(details.open).toBe(true);
+      expect(screen.getByRole('button', { name: /Copy failed/ })).toBeInTheDocument();
+
+      await act(async () => {
+        vi.advanceTimersByTime(3000);
+      });
+      expect(details.open).toBe(true);
+    } finally {
+      if (hadClipboard && origClipboardDesc) {
+        Object.defineProperty(navigator, 'clipboard', origClipboardDesc);
+      } else {
+        delete (navigator as { clipboard?: unknown }).clipboard;
+      }
+      vi.useRealTimers();
+    }
+  });
+
+  it('serializes useWakeLock retry after finally clears inFlightRef', async () => {
+    type Deferred = {
+      promise: Promise<{
+        released: boolean;
+        release: () => Promise<void>;
+        addEventListener: () => void;
+        removeEventListener: () => void;
+      }>;
+      resolve: (s: {
+        released: boolean;
+        release: () => Promise<void>;
+        addEventListener: () => void;
+        removeEventListener: () => void;
+      }) => void;
+      reject: (e: Error) => void;
+    };
+    const makeDeferred = (): Deferred => {
+      let resolve!: Deferred['resolve'];
+      let reject!: Deferred['reject'];
+      const promise = new Promise<Awaited<Deferred['promise']>>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      return { promise, resolve, reject };
+    };
+    const makeSentinel = () => {
+      const s = {
+        released: false,
+        release: vi.fn(async () => {
+          s.released = true;
+        }),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      };
+      return s;
+    };
+
+    const hadWakeLock = Object.prototype.hasOwnProperty.call(navigator, 'wakeLock');
+    const origWakeLockDesc = Object.getOwnPropertyDescriptor(navigator, 'wakeLock');
+    const requests: Deferred[] = [];
+    Object.defineProperty(navigator, 'wakeLock', {
+      configurable: true,
+      value: {
+        request: vi.fn(() => {
+          const d = makeDeferred();
+          requests.push(d);
+          return d.promise;
+        }),
+      },
+    });
+    try {
+      const { result } = renderHook(() => useWakeLock(true));
+      // Enable -> disable -> re-enable while first request is pending
+      act(() => result.current.toggle());
+      act(() => result.current.toggle());
+      act(() => result.current.toggle());
+      expect(requests).toHaveLength(1);
+
+      // Reject first request; retry must hold inFlightRef so visibilitychange cannot spawn a 3rd call
+      await act(async () => {
+        requests[0]!.reject(new Error('transient'));
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(requests).toHaveLength(2);
+
+      act(() => {
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      expect(requests).toHaveLength(2);
+
+      const s2 = makeSentinel();
+      await act(async () => {
+        requests[1]!.resolve(s2);
+        await Promise.resolve();
+      });
+      act(() => result.current.toggle());
+      expect(s2.release).toHaveBeenCalledTimes(1);
+    } finally {
+      if (hadWakeLock && origWakeLockDesc) {
+        Object.defineProperty(navigator, 'wakeLock', origWakeLockDesc);
+      } else {
+        delete (navigator as { wakeLock?: unknown }).wakeLock;
+      }
+    }
   });
 });

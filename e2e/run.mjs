@@ -549,6 +549,10 @@ async function run() {
       await p5.getByRole('button', { name: 'False' }).click();
       await p5.getByRole('button', { name: 'Token 5' }).click();
       await p5.getByRole('button', { name: 'Lock In Bet (5)' }).click();
+      await h5
+        .getByRole('complementary', { name: 'Live Scoreboard' })
+        .getByText('Locked ✓')
+        .waitFor({ timeout: 5000 });
       const h5Reveal2 = h5.getByText('Ready to reveal? Enter card answer:').locator('..');
       await h5Reveal2.getByRole('button', { name: 'False' }).click();
       await h5Reveal2.getByRole('button', { name: 'Reveal Answers & Score' }).click();

@@ -302,11 +302,16 @@ export class HostController {
 
   setDeviceTransport(deviceId: string, transport: RemoteTransportKind): void {
     if (transport === 'qr') {
-      // Close active WebRTC peer so stale socket doesn't keep receiving snapshots or flip status
+      // Close active WebRTC peer and cancel any pending bound upgrade slot so stale sockets can't flip transport back
       const existing = this.activePeers.get(deviceId);
       if (existing) {
         this.activePeers.delete(deviceId);
         existing.close();
+      }
+      for (const slot of Array.from(this.pendingSlots.values())) {
+        if (slot.boundDeviceId === deviceId) {
+          this.cleanupPendingSlot(slot.slotId);
+        }
       }
     }
     const connectedOverride =
@@ -568,11 +573,16 @@ export class HostController {
     // Do not steal/destroy the next player's pending Lobby Offer on duplicate scan!
     if (reg.duplicate) return null;
 
-    // Close any stale open live peer when a higher-seq C1: resets transport to Offline QR
+    // Close any stale open live peer or older bound upgrade slot when a higher-seq C1: resets transport to Offline QR
     const existingPeer = this.activePeers.get(joinRpc.deviceId);
     if (existingPeer) {
       this.activePeers.delete(joinRpc.deviceId);
       existingPeer.close();
+    }
+    for (const pending of Array.from(this.pendingSlots.values())) {
+      if (pending.slotId !== this.activePairingSlotId && pending.boundDeviceId === joinRpc.deviceId) {
+        this.cleanupPendingSlot(pending.slotId);
+      }
     }
 
     const names = joinRpc.players.map((p) => p.name).join(', ');

@@ -208,6 +208,7 @@ export function App() {
   const [hostColor, setHostColor] = useState<string>(initialPrefs.hostColor);
   const [guideOpen, setGuideOpen] = useState(false);
   const [diagOpen, setDiagOpen] = useState(false);
+  const [livePlayerRoomId, setLivePlayerRoomId] = useState<string | null>(null);
   const [theme, setTheme] = useState<ThemePreference>(() => loadThemePreference());
   const [swReady, setSwReady] = useState<boolean>(() =>
     typeof navigator !== 'undefined' ? Boolean(navigator.serviceWorker?.controller) : false,
@@ -281,6 +282,7 @@ export function App() {
 
     const baseDraft = savedPlayer && !savedPlayer.joined ? savedPlayer : createDefaultPlayerSession();
     setIncomingInvite(invite);
+    setLivePlayerRoomId(inviteRoom || null);
     setView({
       kind: 'player',
       session: { ...baseDraft, roomId: inviteRoom },
@@ -314,6 +316,7 @@ export function App() {
 
   const returnHome = () => {
     setIncomingInvite(null);
+    setLivePlayerRoomId(null);
     setSaved(readSavedSessions());
     setView({ kind: 'home' });
   };
@@ -338,6 +341,7 @@ export function App() {
         ? savedRef.current.player
         : createDefaultPlayerSession();
     setIncomingInvite(invite);
+    setLivePlayerRoomId(invite.roomId?.toUpperCase() || null);
     setView({
       kind: 'player',
       session: { ...baseDraft, roomId: invite.roomId?.toUpperCase() ?? '' },
@@ -351,6 +355,7 @@ export function App() {
 
   const handleHostStart = (e: React.FormEvent) => {
     e.preventDefault();
+    setLivePlayerRoomId(null);
     const prefs = loadUserPreferences();
     const cleanName = hostName.trim();
     saveUserPreferences({ hostName: cleanName, hostColor, lastHostMode: 'play' });
@@ -362,6 +367,7 @@ export function App() {
   };
 
   const handleDisplayOnlyStart = () => {
+    setLivePlayerRoomId(null);
     const prefs = loadUserPreferences();
     saveUserPreferences({ lastHostMode: 'display' });
     const room = createDisplayOnlyRoom({
@@ -373,6 +379,7 @@ export function App() {
 
   const handleJoinStart = () => {
     setIncomingInvite(null);
+    setLivePlayerRoomId(null);
     setView({
       kind: 'player',
       session: createDefaultPlayerSession(),
@@ -647,6 +654,7 @@ export function App() {
           initialSession={view.session}
           incomingInvite={incomingInvite}
           onInviteConsumed={handleInviteConsumed}
+          onRoomIdChange={setLivePlayerRoomId}
           onOpenDiagnostics={() => setDiagOpen(true)}
           onExit={returnHome}
         />
@@ -668,7 +676,7 @@ export function App() {
           view.kind === 'host'
             ? view.state.roomId
             : view.kind === 'player'
-              ? view.session.roomId
+              ? livePlayerRoomId ?? view.session.roomId
               : undefined
         }
         onDefaultsReset={() => {

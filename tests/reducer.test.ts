@@ -431,14 +431,29 @@ describe('room reducer & RPC engine', () => {
     expect(snap2.gameNumber).toBe(2);
     expect(snap2.tableWins).toEqual({ p_bob: 1 });
 
-    // Game 2 Round 1: even reusing seq=1 for SUBMIT_BETS is NOT wrongly deduped against Game 1!
+    // Game 2 Round 1: replaying Game 1's Round 1 bet QR (seq=2) is rejected as a duplicate!
     state = selectRoundMode(state, 'true_false');
-    const g2Bet = applyClientRpc(state, {
+    const staleReplay = applyClientRpc(state, {
       v: 1,
       roomId: state.roomId,
       deviceId: 'd_bob',
       round: 1,
-      seq: 1,
+      seq: 2,
+      authToken: 'secret_bob_1234',
+      type: 'SUBMIT_BETS',
+      entries: [{ playerId: 'p_bob', choice: 'FALSE', token: 5 }],
+    });
+    expect(staleReplay.accepted).toBe(true);
+    expect(staleReplay.duplicate).toBe(true);
+    expect(staleReplay.state.activeRound.bets['p_bob']).toBeUndefined();
+
+    // Game 2 Round 1: a new increasing seq=3 submission is accepted.
+    const g2Bet = applyClientRpc(staleReplay.state, {
+      v: 1,
+      roomId: state.roomId,
+      deviceId: 'd_bob',
+      round: 1,
+      seq: 3,
       authToken: 'secret_bob_1234',
       type: 'SUBMIT_BETS',
       entries: [{ playerId: 'p_bob', choice: 'FALSE', token: 5 }],

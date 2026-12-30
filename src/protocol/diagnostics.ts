@@ -129,6 +129,12 @@ function summarizeOriginForReport(origin: string): string {
     if (url.hostname === 'localhost' || url.hostname === '127.0.0.1' || url.hostname === '[::1]') {
       return `${url.protocol}//loopback`;
     }
+    if (url.hostname.startsWith('[') && url.hostname.endsWith(']')) {
+      return `${url.protocol}//[${anonymizeHostAddress(url.hostname.slice(1, -1))}]`;
+    }
+    if (url.hostname.includes(':')) {
+      return `${url.protocol}//[${anonymizeHostAddress(url.hostname)}]`;
+    }
     if (IPV4_RE.test(url.hostname)) {
       return `${url.protocol}//${anonymizeHostAddress(url.hostname)}`;
     }
@@ -567,18 +573,40 @@ export function buildGitHubBugReportUrl(
   const title = safeCode ? `Connection issue: ${safeCode}` : 'Bug report: Confidence Board';
   const reportLines = formatDiagnosticReport(extra).replace(/```/g, "'''").split('\n');
 
-  // Keep total encoded URL <= MAX_GITHUB_URL_LENGTH by trimming from the end of event lines
-  let keptLines = reportLines;
-  let url = '';
-  while (keptLines.length >= 1) {
-    const body = ['### What happened?', '', '### Diagnostics', '```markdown', ...keptLines, '```'].join(
+  // Keep total encoded URL <= MAX_GITHUB_URL_LENGTH by dropping oldest event lines first
+  const buildUrl = (lines: string[]): string => {
+    const body = ['### What happened?', '', '### Diagnostics', '```markdown', ...lines, '```'].join(
       '\n',
     );
     const params = new URLSearchParams({ title, body });
-    url = `${GITHUB_ISSUES_NEW_URL}?${params.toString()}`;
-    if (url.length <= MAX_GITHUB_URL_LENGTH) return url;
-    if (keptLines.length === 1) break;
+    return `${GITHUB_ISSUES_NEW_URL}?${params.toString()}`;
+  };
+
+  const fullUrl = buildUrl(reportLines);
+  if (fullUrl.length <= MAX_GITHUB_URL_LENGTH) return fullUrl;
+
+  const eventsHeaderIdx = reportLines.findIndex((line) => line.startsWith('## Recent Events ('));
+  if (eventsHeaderIdx !== -1) {
+    const prefixLines = reportLines.slice(0, eventsHeaderIdx + 1);
+    const eventLines = reportLines.slice(eventsHeaderIdx + 1);
+    let dropped = 0;
+    while (dropped < eventLines.length) {
+      dropped += 1;
+      const omittedNotice = `- ... (${dropped} older event${dropped === 1 ? '' : 's'} omitted)`;
+      const candidateLines = [...prefixLines, omittedNotice, ...eventLines.slice(dropped)];
+      const candidateUrl = buildUrl(candidateLines);
+      if (candidateUrl.length <= MAX_GITHUB_URL_LENGTH) return candidateUrl;
+    }
+    // Try prefix without events/notice if header alone barely fits
+    const prefixUrl = buildUrl(prefixLines);
+    if (prefixUrl.length <= MAX_GITHUB_URL_LENGTH) return prefixUrl;
+  }
+
+  let keptLines = reportLines;
+  while (keptLines.length > 1) {
     keptLines = keptLines.slice(0, Math.max(1, keptLines.length - 4));
+    const url = buildUrl(keptLines);
+    if (url.length <= MAX_GITHUB_URL_LENGTH) return url;
   }
   return `${GITHUB_ISSUES_NEW_URL}?${new URLSearchParams({ title, body: '### What happened?\n' }).toString()}`;
 }

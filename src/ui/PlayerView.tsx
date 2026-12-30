@@ -25,6 +25,7 @@ interface PlayerViewProps {
   initialSession: PlayerSession;
   incomingInvite?: IncomingPlayerInvite | null;
   onInviteConsumed?: () => void;
+  onRoomIdChange?: (roomId: string) => void;
   onOpenDiagnostics?: () => void;
   onExit: () => void;
 }
@@ -33,6 +34,7 @@ export function PlayerView({
   initialSession,
   incomingInvite = null,
   onInviteConsumed,
+  onRoomIdChange,
   onOpenDiagnostics,
   onExit,
 }: PlayerViewProps) {
@@ -58,6 +60,10 @@ export function PlayerView({
   const [joining, setJoining] = useState(false);
   const [rpcQrModal, setRpcQrModal] = useState<QrPayload | null>(null);
   const lastHandledInviteIdRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    onRoomIdChange?.(session.roomId);
+  }, [session.roomId, onRoomIdChange]);
 
   // Auto-close Return QR modal as soon as Live Wi-Fi upgrades successfully
   useEffect(() => {
@@ -99,6 +105,8 @@ export function PlayerView({
   };
 
   const snap = session.snapshot;
+  const showWaitingCard =
+    session.joined && snap?.phase === 'lobby' && !session.manualOverrideActive;
   const showManualControls =
     !isRtcOpen &&
     !takenOverAll &&
@@ -275,7 +283,7 @@ export function PlayerView({
                 />
               )}
 
-              {activePhase === 'estimate' && (
+              {activePhase === 'estimate' && !showWaitingCard && (
                 <SeatInputSection
                   handoffKey={currentRoundKey}
                   seats={ownedSeats.map((s) => ({
@@ -326,7 +334,7 @@ export function PlayerView({
                 </div>
               )}
 
-              {activePhase === 'bet' && (
+              {activePhase === 'bet' && !showWaitingCard && (
                 <SeatInputSection
                   handoffKey={currentRoundKey}
                   seats={ownedSeats.map((s) => ({
@@ -397,7 +405,7 @@ export function PlayerView({
                 <PlayerRevealCard snapshot={snap} ownedSeats={ownedSeats} />
               )}
 
-              {activePhase === 'lobby' && (
+              {showWaitingCard && (
                 <div className="card">
                   <h2>Back in Table Lobby</h2>
                   <p className="muted">
