@@ -174,4 +174,66 @@ describe('diagnostics & root-cause classifier', () => {
       });
     }
   });
+
+  it('summarizes all origin types, notifies subscribers, recovers corrupt storage, and caps extreme reports', async () => {
+    const {
+      collectCapabilities,
+      redactSensitiveText,
+      subscribeDiagnostics,
+    } = await import('../src/protocol/diagnostics');
+
+    let calls = 0;
+    const unsub = subscribeDiagnostics(() => {
+      calls += 1;
+    });
+    logDiag('info', 'session', 'sub_test');
+    expect(calls).toBe(1);
+    unsub();
+    logDiag('info', 'session', 'sub_test_2');
+    expect(calls).toBe(1);
+
+    expect(anonymizeHostAddress('203.0.113.9')).toBe('ipv4-other');
+    expect(anonymizeHostAddress('not-an-ip')).toBe('unknown');
+    expect(anonymizeHostAddress('')).toBe('empty');
+    expect(redactSensitiveText('bad ``` block and fe80::1234', 18)).toHaveLength(18);
+    expect(redactSensitiveText('bad ``` block and fe80::1234', 80)).not.toContain('```');
+
+    const origLocation = window.location;
+    const checkOrigin = (origin: string, expected: string) => {
+      Object.defineProperty(window, 'location', {
+        configurable: true,
+        value: { origin, href: `${origin}/` },
+      });
+      expect(collectCapabilities().origin).toBe(expected);
+    };
+    try {
+      checkOrigin('http://localhost:5173', 'http://loopback');
+      checkOrigin('https://192.168.1.5:8443', 'https://192.168.x.x');
+      checkOrigin('https://phone.local', 'https://mdns:.local');
+      checkOrigin('https://box.little-micro.ts.net', 'https://[tailnet]');
+      checkOrigin('https://pgrm.github.io', 'https://pgrm.github.io');
+      checkOrigin('not-a-valid-url', 'none');
+    } finally {
+      Object.defineProperty(window, 'location', {
+        configurable: true,
+        value: origLocation,
+      });
+    }
+
+    // Corrupt localStorage recovery
+    localStorage.setItem('cb_diag_log_v1', '{broken');
+    localStorage.setItem('cb_diag_latest_v1', JSON.stringify({ code: 'NOT_REAL' }));
+    clearDiagnostics();
+    expect(getDiagnosticEvents()).toEqual([]);
+    expect(getLatestDiagnosis()).toBeNull();
+
+    // Very long rawError still keeps GitHub Issue URL <= 2000 chars
+    const longDiag = classifyConnectionFailure({
+      webrtcSupported: true,
+      stage: 'sdp_or_api',
+      errorMessage: 'E'.repeat(1800),
+    });
+    const url = buildGitHubBugReportUrl(longDiag, { role: 'host', roomId: 'ABCDEF' });
+    expect(url.length).toBeLessThanOrEqual(2000);
+  });
 });

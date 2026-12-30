@@ -17,8 +17,15 @@ import { compressSdp } from '../src/protocol/sdpCodec';
 import { saveHostState, savePlayerSession } from '../src/protocol/storage';
 import { createDefaultPlayerSession } from '../src/session/playerController';
 import { QrScanModal } from '../src/ui/QrModal';
+import { AlertBanner } from '../src/ui/shared/AlertBanner';
 import { DiagnosticsModal } from '../src/ui/shared/DiagnosticsModal';
 import { useWakeLock } from '../src/ui/shared/useWakeLock';
+import {
+  clearDiagnostics,
+  classifyConnectionFailure,
+  logDiag,
+  recordDiagnosis,
+} from '../src/protocol/diagnostics';
 
 const SAMPLE_OFFER_SDP = [
   'v=0',
@@ -605,5 +612,217 @@ describe('UI integration flows', () => {
         delete (navigator as { wakeLock?: unknown }).wakeLock;
       }
     }
+  });
+
+  it('plays 2 games on Host, renders TableLeaderboardCard, exercises Back to Table Lobby, and 2-step End Table', async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    await user.type(screen.getByPlaceholderText('e.g. Alex'), 'Alice');
+    await user.click(screen.getByRole('button', { name: 'Create Table (Host)' }));
+
+    // Add a second local player and configure 1-round token set
+    await user.type(screen.getByPlaceholderText('Add local player on Host phone...'), 'Bob');
+    await user.click(screen.getByRole('button', { name: '+ Add' }));
+    await user.click(screen.getByText('Token values & round settings'));
+    const tokenInput = screen.getByLabelText(/Token values/);
+    await user.clear(tokenInput);
+    await user.type(tokenInput, '5');
+    await user.click(screen.getByRole('button', { name: 'Apply' }));
+
+    // Remove and re-add Bob in lobby
+    await user.click(screen.getByRole('button', { name: 'Remove Bob' }));
+    expect(screen.queryByText('Bob')).not.toBeInTheDocument();
+    await user.type(screen.getByPlaceholderText('Add local player on Host phone...'), 'Bob');
+    await user.click(screen.getByRole('button', { name: '+ Add' }));
+
+    // Play Game 1 (Alice wins 5 vs 0)
+    await user.click(screen.getByRole('button', { name: /Start Game 1 \(2 Players\)/ }));
+    await user.click(screen.getByRole('button', { name: 'True / False' }));
+    await user.click(screen.getByRole('button', { name: /Alice/ }));
+    await user.click(screen.getByRole('button', { name: /I am Alice/ }));
+    const g1a = screen.getByRole('button', { name: 'Lock In Bet' }).closest<HTMLElement>('.card')!;
+    await user.click(within(g1a).getByRole('button', { name: 'True' }));
+    await user.click(within(g1a).getByRole('button', { name: 'Token 5' }));
+    await user.click(within(g1a).getByRole('button', { name: 'Lock In Bet (5)' }));
+    await user.click(screen.getByRole('button', { name: /Bob/ }));
+    await user.click(screen.getByRole('button', { name: /I am Bob/ }));
+    const g1b = screen.getByRole('button', { name: 'Lock In Bet' }).closest<HTMLElement>('.card')!;
+    await user.click(within(g1b).getByRole('button', { name: 'False' }));
+    await user.click(within(g1b).getByRole('button', { name: 'Token 5' }));
+    await user.click(within(g1b).getByRole('button', { name: 'Lock In Bet (5)' }));
+
+    const revealSection = screen.getByText('Ready to reveal? Enter card answer:').closest<HTMLElement>('.card')!;
+    await user.click(within(revealSection).getByRole('button', { name: 'True' }));
+    await user.click(within(revealSection).getByRole('button', { name: 'Reveal Answers & Score' }));
+    await user.click(screen.getByRole('button', { name: 'Final Standings' }));
+
+    // Round history + Table Leaderboard visible
+    await user.click(screen.getByText('Round history (1 rounds)'));
+    expect(screen.getByText(/R1 · True \/ False/)).toBeInTheDocument();
+    expect(screen.getByText('Table Leaderboard')).toBeInTheDocument();
+    expect(screen.getByText('1 game')).toBeInTheDocument();
+    await user.click(screen.getByText('Past games at this table (1)'));
+    expect(screen.getByText(/Winner: Alice/)).toBeInTheDocument();
+
+    // Play Game 2 (Keep Players) -> Bob wins 5 vs 0 -> 2-game leaderboard
+    await user.click(screen.getByRole('button', { name: 'Play Game 2 (Keep Players)' }));
+    await user.click(screen.getByRole('button', { name: 'True / False' }));
+    await user.click(screen.getByRole('button', { name: /Alice/ }));
+    await user.click(screen.getByRole('button', { name: /I am Alice/ }));
+    const g2a = screen.getByRole('button', { name: 'Lock In Bet' }).closest<HTMLElement>('.card')!;
+    await user.click(within(g2a).getByRole('button', { name: 'False' }));
+    await user.click(within(g2a).getByRole('button', { name: 'Token 5' }));
+    await user.click(within(g2a).getByRole('button', { name: 'Lock In Bet (5)' }));
+    await user.click(screen.getByRole('button', { name: /Bob/ }));
+    await user.click(screen.getByRole('button', { name: /I am Bob/ }));
+    const g2b = screen.getByRole('button', { name: 'Lock In Bet' }).closest<HTMLElement>('.card')!;
+    await user.click(within(g2b).getByRole('button', { name: 'True' }));
+    await user.click(within(g2b).getByRole('button', { name: 'Token 5' }));
+    await user.click(within(g2b).getByRole('button', { name: 'Lock In Bet (5)' }));
+
+    const revealSection2 = screen.getByText('Ready to reveal? Enter card answer:').closest<HTMLElement>('.card')!;
+    await user.click(within(revealSection2).getByRole('button', { name: 'True' }));
+    await user.click(within(revealSection2).getByRole('button', { name: 'Reveal Answers & Score' }));
+    await user.click(screen.getByRole('button', { name: 'Final Standings' }));
+    expect(screen.getByText('2 games')).toBeInTheDocument();
+
+    // 2-step End Table: Cancel stays on standings, Confirm End returns Home
+    await user.click(screen.getByRole('button', { name: 'End Table' }));
+    await user.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(screen.getByText('Table Leaderboard')).toBeInTheDocument();
+
+    // Back to Table Lobby shows Game 3 + Table Leaderboard in lobby
+    await user.click(screen.getByRole('button', { name: 'Back to Table Lobby' }));
+    expect(screen.getByRole('button', { name: /Start Game 3/ })).toBeInTheDocument();
+    expect(screen.getByText('Table Leaderboard')).toBeInTheDocument();
+
+    // Play Game 3 (1 round) and verify 2-step End Table -> Confirm End returns Home
+    await user.click(screen.getByRole('button', { name: /Start Game 3/ }));
+    await user.click(screen.getByRole('button', { name: 'True / False' }));
+    await user.click(screen.getByRole('button', { name: /Alice/ }));
+    await user.click(screen.getByRole('button', { name: /I am Alice/ }));
+    const g3a = screen.getByRole('button', { name: 'Lock In Bet' }).closest<HTMLElement>('.card')!;
+    await user.click(within(g3a).getByRole('button', { name: 'True' }));
+    await user.click(within(g3a).getByRole('button', { name: 'Token 5' }));
+    await user.click(within(g3a).getByRole('button', { name: 'Lock In Bet (5)' }));
+    await user.click(screen.getByRole('button', { name: /Bob/ }));
+    await user.click(screen.getByRole('button', { name: /I am Bob/ }));
+    const g3b = screen.getByRole('button', { name: 'Lock In Bet' }).closest<HTMLElement>('.card')!;
+    await user.click(within(g3b).getByRole('button', { name: 'False' }));
+    await user.click(within(g3b).getByRole('button', { name: 'Token 5' }));
+    await user.click(within(g3b).getByRole('button', { name: 'Lock In Bet (5)' }));
+    const revealSection3 = screen.getByText('Ready to reveal? Enter card answer:').closest<HTMLElement>('.card')!;
+    await user.click(within(revealSection3).getByRole('button', { name: 'True' }));
+    await user.click(within(revealSection3).getByRole('button', { name: 'Reveal Answers & Score' }));
+    await user.click(screen.getByRole('button', { name: 'Final Standings' }));
+    await user.click(screen.getByRole('button', { name: 'End Table' }));
+    await user.click(screen.getByRole('button', { name: 'Confirm End' }));
+    expect(screen.getByRole('button', { name: 'Create Table (Host)' })).toBeInTheDocument();
+  });
+
+  it('renders DiagnosticsModal diagnosis badges, clears logs, and resets defaults with confirmation', async () => {
+    const user = userEvent.setup();
+    const onDefaultsReset = vi.fn();
+    clearDiagnostics();
+    logDiag('info', 'session', 'sample_event');
+
+    // Network diagnosis
+    recordDiagnosis(
+      classifyConnectionFailure({
+        webrtcSupported: true,
+        stage: 'ice_timeout',
+        candidateStats: {
+          totalRaw: 1,
+          keptUdpHost: 1,
+          ipv4Lan: 1,
+          mdnsLocal: 0,
+          ipv4Other: 0,
+          ipv6Global: 0,
+          ipv6LinkLocal: 0,
+          loopbackFiltered: 0,
+          tcpFiltered: 0,
+          srflxOrRelay: 0,
+        },
+      }),
+    );
+    const { rerender } = render(
+      <DiagnosticsModal open onDefaultsReset={onDefaultsReset} onClose={() => {}} />,
+    );
+    expect(screen.getByText('Wi-Fi / Network')).toBeInTheDocument();
+
+    // Bug diagnosis
+    act(() => {
+      recordDiagnosis(classifyConnectionFailure({ webrtcSupported: true, stage: 'sdp_or_api' }));
+    });
+    rerender(<DiagnosticsModal open onDefaultsReset={onDefaultsReset} onClose={() => {}} />);
+    expect(screen.getByText('Possible App Bug')).toBeInTheDocument();
+
+    // Unsupported diagnosis
+    act(() => {
+      recordDiagnosis(classifyConnectionFailure({ webrtcSupported: false, stage: 'support' }));
+    });
+    rerender(<DiagnosticsModal open onDefaultsReset={onDefaultsReset} onClose={() => {}} />);
+    expect(screen.getByText('Browser Unsupported')).toBeInTheDocument();
+
+    // 2-step Reset Saved Defaults (Cancel then Confirm Reset)
+    await user.click(screen.getByRole('button', { name: 'Reset Saved Defaults' }));
+    await user.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(onDefaultsReset).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole('button', { name: 'Reset Saved Defaults' }));
+    await user.click(screen.getByRole('button', { name: 'Confirm Reset' }));
+    expect(onDefaultsReset).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('button', { name: 'Defaults Cleared ✓' })).toBeInTheDocument();
+
+    // Clear Logs
+    await user.click(screen.getByRole('button', { name: 'Clear Logs' }));
+    expect(screen.getByText(/No connection failures recorded yet/)).toBeInTheDocument();
+  });
+
+  it('triggers onOpenDiagnostics from AlertBanner Why? button and shows PlayerView finished standings', async () => {
+    const user = userEvent.setup();
+    const onDiag = vi.fn();
+    const onDismiss = vi.fn();
+    const first = render(
+      <AlertBanner
+        banner={{ kind: 'warn', text: 'Wi-Fi failed', showDiagnostics: true }}
+        onDismiss={onDismiss}
+        onOpenDiagnostics={onDiag}
+      />,
+    );
+    await user.click(screen.getByRole('button', { name: 'Open connection diagnostics' }));
+    expect(onDiag).toHaveBeenCalledTimes(1);
+    await user.click(screen.getByRole('button', { name: 'Dismiss message' }));
+    expect(onDismiss).toHaveBeenCalledTimes(1);
+    first.unmount();
+
+    // PlayerView finished standings + Leave Table
+    let host = createInitialRoom('Alice');
+    const sess = createDefaultPlayerSession();
+    sess.roomId = host.roomId;
+    sess.joined = true;
+    sess.seats = [{ id: 'p_bob', name: 'Bob', color: '#f97316' }];
+    host = applyClientRpc(host, {
+      v: 1,
+      roomId: host.roomId,
+      deviceId: sess.deviceId,
+      seq: 1,
+      authToken: sess.authToken,
+      type: 'JOIN_DEVICE',
+      transport: 'qr',
+      label: 'Bob Phone',
+      players: [{ id: 'p_bob', name: 'Bob', color: '#f97316' }],
+    }).state;
+    host = { ...startGame(host), phase: 'finished' };
+    sess.snapshot = buildHostSnapshot(host);
+    sess.manualOverrideActive = false;
+    savePlayerSession(sess);
+
+    render(<App />);
+    await user.click(screen.getByRole('button', { name: 'Resume' }));
+    expect(screen.getByText(/Final Standings/)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Leave Table' }));
+    expect(screen.getByRole('button', { name: 'Create Table (Host)' })).toBeInTheDocument();
   });
 });

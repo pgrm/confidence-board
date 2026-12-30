@@ -234,5 +234,55 @@ describe('qrCodec W1 minimal SDP compression', () => {
     expect(() => decodeCombinedReturnQr(encodeCombinedReturnQr(joinRpc, offerToken))).toThrow(
       /Answer/i,
     );
+
+    // Missing separator / non-JOIN_DEVICE / corrupt E1: / corrupt W1:
+    expect(() => decodeCombinedReturnQr('C1:E1:ONLY_ONE_PART')).toThrow();
+    expect(() => decodeCombinedReturnQr('C1:E1:AAAA.W1:BBBB')).toThrow();
+    const betRpc = {
+      v: 1 as const,
+      roomId: 'K7M2P9',
+      deviceId: 'd_bob1',
+      round: 1,
+      seq: 2,
+      type: 'SUBMIT_BETS' as const,
+      entries: [{ playerId: 'p_bob1', choice: 'TRUE', token: 5 }],
+    };
+    expect(() => decodeCombinedReturnQr(encodeCombinedReturnQr(betRpc as never, answerToken))).toThrow();
+    expect(() => decodeCombinedReturnQr(`C1:${encodeRpcQr(joinRpc)}.W1:BAD`)).toThrow();
+  });
+
+  it('round-trips snapshots with gameNumber & tableWins and rejects malformed RPC/snapshot shapes', () => {
+    let state = createInitialRoom('Alice');
+    state = addHostLocalPlayer(state, 'Bob');
+    state = startGame(state);
+    state = selectRoundMode(state, 'true_false');
+    state = {
+      ...state,
+      gameNumber: 3,
+      completedGames: [
+        {
+          gameNumber: 1,
+          finishedAt: 1000,
+          totalRounds: 1,
+          standings: [
+            { playerId: state.players[0]!.id, name: 'Alice', color: '#3b82f6', score: 5, rank: 1, won: true },
+          ],
+          history: [],
+        },
+      ],
+    };
+    const snap = buildHostSnapshot(state);
+    expect(snap.gameNumber).toBe(3);
+    expect(snap.tableWins).toEqual({ [state.players[0]!.id]: 1 });
+    const decoded = decodeRpcQr(encodeRpcQr(snap));
+    expect(decoded).toEqual(snap);
+
+    expect(isClientRpc(null)).toBe(false);
+    expect(isClientRpc({ v: 2 })).toBe(false);
+    expect(isClientRpc({ v: 1, roomId: 'ABC', deviceId: '__proto__', seq: 1, type: 'JOIN_DEVICE' })).toBe(false);
+    expect(isClientRpc({ v: 1, roomId: 'ABC', deviceId: 'd_1', seq: 1, type: 'UNKNOWN' })).toBe(false);
+    expect(isClientRpc({ v: 1, roomId: 'ABC', deviceId: 'd_1', seq: 1, round: 0, type: 'SUBMIT_BETS', entries: [] })).toBe(false);
+    expect(isClientRpc({ v: 1, roomId: 'ABC', deviceId: 'd_1', seq: 1, round: 1, type: 'SUBMIT_ESTIMATES', entries: [] })).toBe(false);
+    expect(isHostSnapshot({ ...snap, reveal: { correctAnswer: 'TRUE', outcomes: { bad: { choice: 'TRUE', token: -1, correct: true, overridden: false } } } })).toBe(false);
   });
 });
