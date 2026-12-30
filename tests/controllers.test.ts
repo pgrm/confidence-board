@@ -1675,6 +1675,7 @@ describe('PlayerController deep module', () => {
     // Host edits Bob's name & color in Lobby -> Bob's Lobby ownedSeats & session.seats update immediately
     expect(host.updatePlayerProfile(hostBob.id, { name: 'Bobby', color: '#84cc16' })).toBeNull();
     flushSnapshots(hostPeer2, p2ClientPeer);
+    flushSnapshots(hostPeer1, p1ClientPeer);
     expect(p2.getViewSnapshot().ownedSeats[0]!.name).toBe('Bobby');
     expect(p2.getViewSnapshot().ownedSeats[0]!.color).toBe('#84cc16');
     expect(p2.getViewSnapshot().session.seats[0]!.name).toBe('Bobby');
