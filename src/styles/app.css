@@ -248,6 +248,7 @@ h3 {
 button,
 .btn {
   appearance: none;
+  text-decoration: none;
   border: 1px solid var(--border);
   background: var(--bg-elevated);
   color: var(--text);
@@ -265,15 +266,18 @@ button,
   transition: transform 0.08s ease, background 0.12s ease, border-color 0.12s ease;
 }
 
-button:hover:not(:disabled) {
+button:hover:not(:disabled),
+.btn:hover {
   border-color: var(--primary);
 }
 
-button:active:not(:disabled) {
+button:active:not(:disabled),
+.btn:active {
   transform: scale(0.98);
 }
 
 button:focus-visible,
+.btn:focus-visible,
 input:focus-visible,
 select:focus-visible,
 textarea:focus-visible {
@@ -403,9 +407,9 @@ label.field {
 }
 
 .swatch {
-  width: 38px;
-  height: 38px;
-  min-height: 38px;
+  width: 44px;
+  height: 44px;
+  min-height: 44px;
   padding: 0;
   border-radius: 999px;
   border: 2px solid transparent;
@@ -651,6 +655,9 @@ details > summary {
   font-size: 0.85rem;
   font-weight: 600;
   color: var(--text-muted);
+  min-height: 44px;
+  display: flex;
+  align-items: center;
   padding: 4px 0;
 }
 

@@ -61,7 +61,7 @@ export function PlayerView({
 
   // Auto-close Return QR modal as soon as Live Wi-Fi upgrades successfully
   useEffect(() => {
-    if (isRtcOpen && rpcQrModal?.title === 'Show Return QR to Host') {
+    if (isRtcOpen && rpcQrModal?.kind === 'join_return') {
       setRpcQrModal(null);
     }
   }, [isRtcOpen, rpcQrModal]);
@@ -396,12 +396,32 @@ export function PlayerView({
                 <PlayerRevealCard snapshot={snap} ownedSeats={ownedSeats} />
               )}
 
+              {activePhase === 'lobby' && (
+                <div className="card">
+                  <h2>Back in Table Lobby</h2>
+                  <p className="muted">
+                    Waiting for the Host to start Game {snap?.gameNumber ?? 1}... Your Live Wi-Fi
+                    connection stays active.
+                  </p>
+                </div>
+              )}
+
               {activePhase === 'finished' && snap && (
-                <StandingsCard
-                  standings={[...snap.players].sort((a, b) => b.score - a.score)}
-                  actionLabel="Back to Home"
-                  onAction={handleLeave}
-                />
+                <div className="stack">
+                  <StandingsCard
+                    standings={[...snap.players].sort((a, b) => b.score - a.score)}
+                    actionLabel="Scan Next Game Sync QR"
+                    onAction={() => setScanSyncOpen(true)}
+                  >
+                    <p className="muted" style={{ textAlign: 'center' }}>
+                      Stay connected — waiting for the Host to start the next game or return to the
+                      Table Lobby.
+                    </p>
+                  </StandingsCard>
+                  <button type="button" className="btn-sm btn-danger btn-block" onClick={handleLeave}>
+                    Leave Table
+                  </button>
+                </div>
               )}
             </>
           )}

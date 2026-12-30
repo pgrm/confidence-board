@@ -22,6 +22,17 @@ export type DiagnosisCode =
   | 'OFFER_EXPIRED_OR_USED'
   | 'HANDSHAKE_OR_APP_BUG';
 
+const VALID_DIAGNOSIS_CODES = new Set<string>([
+  'UNSUPPORTED_BROWSER',
+  'NO_LOCAL_CANDIDATES',
+  'MDNS_ONLY_BLOCKED',
+  'LAN_BLOCKED_OR_ISOLATED',
+  'OFFER_EXPIRED_OR_USED',
+  'HANDSHAKE_OR_APP_BUG',
+]);
+const VALID_LEVELS = new Set<string>(['info', 'warn', 'error']);
+const VALID_AREAS = new Set<string>(['webrtc', 'qr', 'session', 'app']);
+
 export interface ConnectionDiagnosis {
   code: DiagnosisCode;
   category: 'unsupported' | 'network' | 'bug';
@@ -60,9 +71,15 @@ export interface DeviceCapabilities {
 const DIAG_LOG_KEY = 'cb_diag_log_v1';
 const DIAG_LATEST_KEY = 'cb_diag_latest_v1';
 const MAX_DIAG_EVENTS = 200;
+const MAX_GITHUB_URL_LENGTH = 2000;
+const MAX_VALID_TS = 8.64e15;
 const GITHUB_ISSUES_NEW_URL = 'https://github.com/pgrm/confidence-board/issues/new';
 
 const IPV4_RE = /^(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
+const IPV4_INLINE_RE = /\b(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}\b/g;
+const MDNS_INLINE_RE = /\b[a-z0-9-]+\.local\b/gi;
+const IPV6_INLINE_RE = /\b(?:[0-9a-f]{1,4}:){2,7}[0-9a-f]{0,4}\b/gi;
+const TOKEN_INLINE_RE = /\b(?:C1|E1|W1):[A-Za-z0-9_.-]+/g;
 
 let eventsCache: DiagnosticEvent[] | null = null;
 let latestDiagnosisCache: ConnectionDiagnosis | null | undefined;
@@ -90,6 +107,40 @@ export function anonymizeHostAddress(addr: string): string {
     return 'ipv6-global';
   }
   return 'unknown';
+}
+
+/**
+ * Scrubs raw IP addresses, .local mDNS names, and C1:/E1:/W1: payloads from free-form text.
+ */
+export function redactSensitiveText(input: string, maxLen = 240): string {
+  const scrubbed = input
+    .replace(TOKEN_INLINE_RE, '[token]')
+    .replace(MDNS_INLINE_RE, 'mdns:.local')
+    .replace(IPV4_INLINE_RE, (m) => anonymizeHostAddress(m))
+    .replace(IPV6_INLINE_RE, (m) => anonymizeHostAddress(m))
+    .replace(/```/g, "'''");
+  return scrubbed.length > maxLen ? scrubbed.slice(0, maxLen) : scrubbed;
+}
+
+function summarizeOriginForReport(origin: string): string {
+  try {
+    const url = new URL(origin);
+    if (url.hostname === 'localhost' || url.hostname === '127.0.0.1' || url.hostname === '[::1]') {
+      return `${url.protocol}//loopback`;
+    }
+    if (IPV4_RE.test(url.hostname)) {
+      return `${url.protocol}//${anonymizeHostAddress(url.hostname)}`;
+    }
+    if (url.hostname.endsWith('.local')) {
+      return `${url.protocol}//mdns:.local`;
+    }
+    if (url.hostname.endsWith('.ts.net')) {
+      return `${url.protocol}//[tailnet]`;
+    }
+    return `${url.protocol}//${url.hostname}`;
+  } catch {
+    return 'none';
+  }
 }
 
 function isTestMode(): boolean {
@@ -128,6 +179,27 @@ function removeStorage(key: string): void {
   }
 }
 
+function safeFormatTime(ts: number): string {
+  if (!Number.isFinite(ts) || Math.abs(ts) > MAX_VALID_TS) return '--:--:--';
+  return new Date(ts).toISOString().slice(11, 23);
+}
+
+function isValidDiagEvent(raw: unknown): raw is DiagnosticEvent {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+  const e = raw as Record<string, unknown>;
+  return (
+    typeof e['ts'] === 'number' &&
+    Number.isFinite(e['ts']) &&
+    Math.abs(e['ts']) <= MAX_VALID_TS &&
+    typeof e['level'] === 'string' &&
+    VALID_LEVELS.has(e['level']) &&
+    typeof e['area'] === 'string' &&
+    VALID_AREAS.has(e['area']) &&
+    typeof e['event'] === 'string' &&
+    e['event'].length <= 120
+  );
+}
+
 function loadEvents(): DiagnosticEvent[] {
   if (eventsCache !== null) return eventsCache;
   const raw = readStorage(DIAG_LOG_KEY);
@@ -135,20 +207,17 @@ function loadEvents(): DiagnosticEvent[] {
     try {
       const parsed: unknown = JSON.parse(raw);
       if (Array.isArray(parsed)) {
-        eventsCache = parsed
-          .filter(
-            (e): e is DiagnosticEvent =>
-              Boolean(e) &&
-              typeof e === 'object' &&
-              typeof (e as DiagnosticEvent).ts === 'number' &&
-              typeof (e as DiagnosticEvent).event === 'string',
-          )
-          .slice(-MAX_DIAG_EVENTS);
+        const clean = parsed.filter(isValidDiagEvent).slice(-MAX_DIAG_EVENTS);
+        eventsCache = clean;
+        if (clean.length !== parsed.length) {
+          writeStorage(DIAG_LOG_KEY, JSON.stringify(clean));
+        }
         return eventsCache;
       }
     } catch {
-      removeStorage(DIAG_LOG_KEY);
+      // fall through to clear corrupt storage
     }
+    removeStorage(DIAG_LOG_KEY);
   }
   eventsCache = [];
   return eventsCache;
@@ -164,22 +233,25 @@ function notifySubscribers(): void {
   }
 }
 
+const REDACT_KEY_PARTS = ['token', 'secret', 'sdp', 'pwd', 'auth', 'password', 'credential', 'ufrag', 'fingerprint', 'key'];
+const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 function sanitizeDetail(
   detail?: Record<string, unknown>,
 ): Record<string, string | number | boolean | null> | undefined {
   if (!detail) return undefined;
   const out: Record<string, string | number | boolean | null> = {};
   for (const [k, v] of Object.entries(detail)) {
+    if (UNSAFE_KEYS.has(k)) continue;
     const lk = k.toLowerCase();
-    // Never persist secrets, SDP blobs, or raw tokens
-    if (lk.includes('token') || lk.includes('secret') || lk.includes('sdp') || lk.includes('pwd')) {
+    if (REDACT_KEY_PARTS.some((part) => lk.includes(part))) {
       out[k] = '[redacted]';
       continue;
     }
     if (v === null || typeof v === 'boolean' || typeof v === 'number') {
-      out[k] = Number.isNaN(v as number) ? null : (v as number | boolean | null);
+      out[k] = typeof v === 'number' && !Number.isFinite(v) ? null : (v as number | boolean | null);
     } else if (typeof v === 'string') {
-      out[k] = v.slice(0, 180);
+      out[k] = redactSensitiveText(v, 180);
     }
   }
   return Object.keys(out).length > 0 ? out : undefined;
@@ -195,7 +267,7 @@ export function logDiag(
     ts: Date.now(),
     level,
     area,
-    event,
+    event: event.slice(0, 120),
     ...(detail ? { detail: sanitizeDetail(detail) } : {}),
   };
   const list = loadEvents();
@@ -206,7 +278,7 @@ export function logDiag(
   writeStorage(DIAG_LOG_KEY, JSON.stringify(list));
 
   if (!isTestMode() && typeof console !== 'undefined') {
-    const prefix = `[ConfidenceBoard:${area}] ${event}`;
+    const prefix = `[ConfidenceBoard:${area}] ${entry.event}`;
     const fn = level === 'error' ? console.error : level === 'warn' ? console.warn : console.info;
     if (entry.detail) fn(prefix, entry.detail);
     else fn(prefix);
@@ -222,18 +294,18 @@ export function classifyConnectionFailure(input: {
   now?: number;
 }): ConnectionDiagnosis {
   const ts = input.now ?? Date.now();
-  const rawError = input.errorMessage?.slice(0, 240);
+  const rawError = input.errorMessage ? redactSensitiveText(input.errorMessage, 240) : undefined;
   const stats = input.candidateStats ?? undefined;
 
   if (!input.webrtcSupported || input.stage === 'support') {
     return {
       code: 'UNSUPPORTED_BROWSER',
       category: 'unsupported',
-      title: 'Browser does not support local WebRTC',
+      title: 'Browser does not support direct Wi-Fi',
       explanation:
         'This browser or in-app webview disables RTCPeerConnection, so direct phone-to-phone Wi-Fi cannot start.',
       actionHint:
-        'Open the link in Safari or Chrome instead, or just keep playing in Offline QR mode (everything works identically).',
+        'Open the link in Safari or Chrome instead, or keep playing in Offline QR mode (everything works identically).',
       ts,
       candidateStats: stats,
       rawError,
@@ -259,11 +331,11 @@ export function classifyConnectionFailure(input: {
     return {
       code: 'HANDSHAKE_OR_APP_BUG',
       category: 'bug',
-      title: 'Unexpected WebRTC error (possible app bug)',
+      title: 'Unexpected connection error (possible app bug)',
       explanation:
         'Creating or reading the pairing handshake threw a browser/API error instead of a normal network timeout.',
       actionHint:
-        'Continue in Offline QR mode and consider copying the diagnostic report below to help fix this bug.',
+        'Continue in Offline QR mode and copy the diagnostic report below to help fix this bug.',
       ts,
       candidateStats: stats,
       rawError,
@@ -293,20 +365,20 @@ export function classifyConnectionFailure(input: {
       explanation:
         'Your browser hid its LAN IP behind a `.local` mDNS name, which many hotel/guest Wi-Fi routers and mixed iOS/Android networks block.',
       actionHint:
-        'Try connecting both phones to a personal Phone Hotspot (best fix), or keep playing in Offline QR mode.',
+        'Connect both phones to a personal Phone Hotspot (best fix), or keep playing in Offline QR mode.',
       ts,
       candidateStats: stats,
       rawError,
     };
   }
 
-  if (stats && stats.ipv4Lan > 0) {
+  if (stats && stats.keptUdpHost > 0) {
     return {
       code: 'LAN_BLOCKED_OR_ISOLATED',
       category: 'network',
       title: 'Wi-Fi network blocked direct peer connection',
       explanation:
-        'Both devices found local LAN addresses, but the router or firewall prevented them from talking directly (common on guest/hotel/train Wi-Fi with AP client isolation).',
+        'This device found local network addresses, but the router or firewall prevented direct peer-to-peer traffic (common on guest/hotel/train Wi-Fi with AP client isolation or IPv6-only routes).',
       actionHint:
         'Switch to a Phone Hotspot (no internet needed!), or keep playing seamlessly in Offline QR mode.',
       ts,
@@ -318,9 +390,9 @@ export function classifyConnectionFailure(input: {
   return {
     code: 'HANDSHAKE_OR_APP_BUG',
     category: 'bug',
-    title: 'WebRTC connection failed unexpectedly',
+    title: 'Direct Wi-Fi connection failed unexpectedly',
     explanation:
-      'Direct Wi-Fi pairing failed before the DataChannel opened, and no clear network-isolation signature was captured.',
+      'Direct Wi-Fi pairing failed before connecting, and no clear network-isolation signature was captured on this device.',
     actionHint:
       'Continue in Offline QR mode and share the diagnostic report below if this keeps happening on a hotspot.',
     ts,
@@ -330,15 +402,19 @@ export function classifyConnectionFailure(input: {
 }
 
 export function recordDiagnosis(diag: ConnectionDiagnosis): void {
-  latestDiagnosisCache = diag;
-  writeStorage(DIAG_LATEST_KEY, JSON.stringify(diag));
-  logDiag(diag.category === 'bug' ? 'error' : 'warn', 'webrtc', `diagnosis:${diag.code}`, {
-    category: diag.category,
-    keptUdpHost: diag.candidateStats?.keptUdpHost ?? null,
-    ipv4Lan: diag.candidateStats?.ipv4Lan ?? null,
-    mdnsLocal: diag.candidateStats?.mdnsLocal ?? null,
-    loopbackFiltered: diag.candidateStats?.loopbackFiltered ?? null,
-    rawError: diag.rawError ?? null,
+  const safeDiag: ConnectionDiagnosis = {
+    ...diag,
+    rawError: diag.rawError ? redactSensitiveText(diag.rawError, 240) : undefined,
+  };
+  latestDiagnosisCache = safeDiag;
+  writeStorage(DIAG_LATEST_KEY, JSON.stringify(safeDiag));
+  logDiag(safeDiag.category === 'bug' ? 'error' : 'warn', 'webrtc', `diagnosis:${safeDiag.code}`, {
+    category: safeDiag.category,
+    keptUdpHost: safeDiag.candidateStats?.keptUdpHost ?? null,
+    ipv4Lan: safeDiag.candidateStats?.ipv4Lan ?? null,
+    mdnsLocal: safeDiag.candidateStats?.mdnsLocal ?? null,
+    loopbackFiltered: safeDiag.candidateStats?.loopbackFiltered ?? null,
+    rawError: safeDiag.rawError ?? null,
   });
 }
 
@@ -350,14 +426,26 @@ export function getLatestDiagnosis(): ConnectionDiagnosis | null {
     return null;
   }
   try {
-    const parsed = JSON.parse(raw) as ConnectionDiagnosis;
-    if (parsed && typeof parsed.code === 'string' && typeof parsed.title === 'string') {
-      latestDiagnosisCache = parsed;
-      return parsed;
+    const parsed = JSON.parse(raw) as Partial<ConnectionDiagnosis>;
+    if (
+      parsed &&
+      typeof parsed.code === 'string' &&
+      VALID_DIAGNOSIS_CODES.has(parsed.code) &&
+      typeof parsed.title === 'string' &&
+      typeof parsed.explanation === 'string' &&
+      typeof parsed.actionHint === 'string' &&
+      (parsed.category === 'unsupported' || parsed.category === 'network' || parsed.category === 'bug')
+    ) {
+      latestDiagnosisCache = {
+        ...parsed,
+        rawError: typeof parsed.rawError === 'string' ? redactSensitiveText(parsed.rawError, 240) : undefined,
+      } as ConnectionDiagnosis;
+      return latestDiagnosisCache;
     }
   } catch {
-    removeStorage(DIAG_LATEST_KEY);
+    // fall through to clear
   }
+  removeStorage(DIAG_LATEST_KEY);
   latestDiagnosisCache = null;
   return null;
 }
@@ -408,9 +496,9 @@ export function collectCapabilities(): DeviceCapabilities {
     swControlled: hasNav && Boolean(navigator.serviceWorker?.controller),
     secureContext: hasWindow ? Boolean(window.isSecureContext) : false,
     online: hasNav ? Boolean(navigator.onLine) : false,
-    userAgent: hasNav ? navigator.userAgent.slice(0, 160) : 'node',
+    userAgent: hasNav ? redactSensitiveText(navigator.userAgent, 160) : 'node',
     viewport: hasWindow ? `${window.innerWidth}x${window.innerHeight}` : '0x0',
-    origin: hasWindow ? window.location.origin : 'none',
+    origin: hasWindow ? summarizeOriginForReport(window.location.origin) : 'none',
     appVersion: getAppVersion(),
   };
 }
@@ -424,8 +512,11 @@ export function formatDiagnosticReport(extra?: { role?: string; roomId?: string 
     '# Confidence Board Diagnostic Report',
     `Generated: ${new Date().toISOString()}`,
     `Version: ${caps.appVersion}`,
-    extra?.role ? `Role: ${extra.role}` : '',
-    extra?.roomId ? `Room: ${extra.roomId}` : '',
+  ];
+  if (extra?.role) lines.push(`Role: ${extra.role}`);
+  if (extra?.roomId) lines.push(`Table: ${extra.roomId}`);
+
+  lines.push(
     '',
     '## Capabilities',
     `- WebRTC: ${caps.webrtc ? 'yes' : 'no'} (DataChannel: ${caps.dataChannel ? 'yes' : 'no'})`,
@@ -435,7 +526,7 @@ export function formatDiagnosticReport(extra?: { role?: string; roomId?: string 
     `- Secure Context: ${caps.secureContext ? 'yes' : 'no'} | Online: ${caps.online ? 'yes' : 'no'}`,
     `- Viewport: ${caps.viewport} | Origin: ${caps.origin}`,
     `- UA: ${caps.userAgent}`,
-  ].filter((l) => l !== '');
+  );
 
   if (diag) {
     lines.push(
@@ -449,7 +540,7 @@ export function formatDiagnosticReport(extra?: { role?: string; roomId?: string 
       lines.push(`- Candidates: ${JSON.stringify(diag.candidateStats)}`);
     }
     if (diag.rawError) {
-      lines.push(`- Error: ${diag.rawError}`);
+      lines.push(`- Error: ${redactSensitiveText(diag.rawError, 240)}`);
     }
   }
 
@@ -458,8 +549,8 @@ export function formatDiagnosticReport(extra?: { role?: string; roomId?: string 
     lines.push('- (none recorded yet)');
   } else {
     for (const ev of events) {
-      const time = new Date(ev.ts).toISOString().slice(11, 23);
-      const detail = ev.detail ? ` ${JSON.stringify(ev.detail)}` : '';
+      const time = safeFormatTime(ev.ts);
+      const detail = ev.detail ? ` ${redactSensitiveText(JSON.stringify(ev.detail), 180)}` : '';
       lines.push(`- [${time}] ${ev.level.toUpperCase()} ${ev.area}:${ev.event}${detail}`);
     }
   }
@@ -470,19 +561,22 @@ export function buildGitHubBugReportUrl(
   diagnosis: ConnectionDiagnosis | null = getLatestDiagnosis(),
   extra?: { role?: string; roomId?: string },
 ): string {
-  const title = diagnosis
-    ? `WebRTC / Join issue: ${diagnosis.code}`
-    : 'Bug report: Confidence Board';
-  const rawBody = [
-    '### What happened?',
-    '_(Describe briefly what you did and what you expected)_',
-    '',
-    '### Diagnostics',
-    '```markdown',
-    formatDiagnosticReport(extra).slice(0, 1400),
-    '```',
-  ].join('\n');
-  const body = rawBody.slice(0, 1800);
-  const params = new URLSearchParams({ title, body });
-  return `${GITHUB_ISSUES_NEW_URL}?${params.toString()}`;
+  const safeCode =
+    diagnosis && VALID_DIAGNOSIS_CODES.has(diagnosis.code) ? diagnosis.code : null;
+  const title = safeCode ? `Connection issue: ${safeCode}` : 'Bug report: Confidence Board';
+  const reportLines = formatDiagnosticReport(extra).replace(/```/g, "'''").split('\n');
+
+  // Keep total encoded URL <= MAX_GITHUB_URL_LENGTH by trimming from the end of event lines
+  let keptLines = reportLines;
+  let url = '';
+  while (keptLines.length >= 6) {
+    const body = ['### What happened?', '', '### Diagnostics', '```markdown', ...keptLines, '```'].join(
+      '\n',
+    );
+    const params = new URLSearchParams({ title, body });
+    url = `${GITHUB_ISSUES_NEW_URL}?${params.toString()}`;
+    if (url.length <= MAX_GITHUB_URL_LENGTH) break;
+    keptLines = keptLines.slice(0, Math.max(5, keptLines.length - 4));
+  }
+  return url;
 }

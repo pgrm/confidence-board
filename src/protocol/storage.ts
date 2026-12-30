@@ -107,7 +107,42 @@ export function isValidRoomState(v: unknown): v is RoomState {
   ) {
     return false;
   }
-  if (v['completedGames'] !== undefined && !Array.isArray(v['completedGames'])) return false;
+  if (v['completedGames'] !== undefined) {
+    if (!Array.isArray(v['completedGames'])) return false;
+    for (const g of v['completedGames']) {
+      if (
+        !isPlainObject(g) ||
+        typeof g['gameNumber'] !== 'number' ||
+        !Number.isSafeInteger(g['gameNumber']) ||
+        g['gameNumber'] < 1 ||
+        typeof g['finishedAt'] !== 'number' ||
+        !Number.isFinite(g['finishedAt']) ||
+        typeof g['totalRounds'] !== 'number' ||
+        !Number.isSafeInteger(g['totalRounds']) ||
+        g['totalRounds'] < 1 ||
+        !Array.isArray(g['standings']) ||
+        !Array.isArray(g['history'])
+      ) {
+        return false;
+      }
+      for (const s of g['standings']) {
+        if (
+          !isPlainObject(s) ||
+          !isSafeId(s['playerId']) ||
+          typeof s['name'] !== 'string' ||
+          typeof s['color'] !== 'string' ||
+          typeof s['score'] !== 'number' ||
+          !Number.isFinite(s['score']) ||
+          typeof s['rank'] !== 'number' ||
+          !Number.isSafeInteger(s['rank']) ||
+          s['rank'] < 1 ||
+          typeof s['won'] !== 'boolean'
+        ) {
+          return false;
+        }
+      }
+    }
+  }
   if (typeof v['round'] !== 'number' || !Number.isSafeInteger(v['round']) || v['round'] < 0) return false;
   if (typeof v['phase'] !== 'string' || !PHASE_SET.has(v['phase'])) return false;
   if (!isValidConfig(v['config'])) return false;

@@ -77,6 +77,10 @@ export function useWakeLock(allowed = true): WakeLockState {
       } catch {
         if (generationRef.current === gen) {
           setActive(false);
+        } else if (retryWantedRef.current && wantedRef.current && generationRef.current > gen) {
+          retryWantedRef.current = false;
+          inFlightRef.current = false;
+          void acquire(generationRef.current);
         }
         return;
       } finally {

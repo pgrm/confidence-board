@@ -37,7 +37,8 @@ export function HostLobby({
   onOpenDiagnostics,
 }: HostLobbyProps) {
   const [customTokensText, setCustomTokensText] = useState(state.config.tokenValues.join(','));
-  const [copiedLink, setCopiedLink] = useState(false);
+  const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle');
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const displayOnly = Boolean(state.displayOnly);
   const deviceCount = displayOnly
@@ -49,25 +50,38 @@ export function HostLobby({
   }, [state.config.tokenValues]);
 
   useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
     if (!canvasRef.current || !joinQr.value) return;
+    let cancelled = false;
     const dpr = typeof window !== 'undefined' ? Math.max(2, Math.ceil(window.devicePixelRatio || 1)) : 2;
     QRCode.toCanvas(canvasRef.current, joinQr.value, {
       errorCorrectionLevel: joinQr.value.length > 320 ? 'L' : 'M',
       margin: 2,
       scale: dpr * 2,
       color: { dark: '#000000', light: '#ffffff' },
-    }).catch(() => {});
+    }).catch(() => {
+      if (cancelled) return;
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [joinQr.value]);
 
   const handleCopyLink = async () => {
     if (!joinQr.value) return;
     try {
       await navigator.clipboard.writeText(joinQr.value);
-      setCopiedLink(true);
-      setTimeout(() => setCopiedLink(false), 1800);
+      setCopyState('copied');
     } catch {
-      // ignore
+      setCopyState('failed');
     }
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = setTimeout(() => setCopyState('idle'), 1800);
   };
 
   return (
@@ -83,26 +97,27 @@ export function HostLobby({
             <strong>1.</strong> Friend scans this QR with phone camera
           </li>
           <li>
-            <strong>2.</strong> Tap <em>Scan Return QR</em> below
+            <strong>2.</strong> Tap <em>Scan Player&apos;s Return QR</em> below
           </li>
           <li>
             <strong>3.</strong> Start Game {state.gameNumber || 1}
           </li>
         </ol>
 
-        {joinQr.value ? (
-          <div
+        {joinQr.value && joinQr.ready ? (
+          <button
+            type="button"
             className="qr-frame"
-            role="img"
-            aria-label="Table Join QR code"
-            style={{ cursor: 'pointer' }}
+            aria-label="Enlarge Table Join QR code"
             onClick={onEnlargeJoinQr}
           >
             <canvas ref={canvasRef} aria-hidden="true" />
-          </div>
+          </button>
         ) : (
           <div className="card-subtle" style={{ minHeight: 160, justifyContent: 'center' }}>
-            <span className="muted">Preparing Join QR...</span>
+            <span className="muted">
+              {joinQr.ready ? 'Preparing Join QR...' : 'Preparing Live Wi-Fi Join QR...'}
+            </span>
           </div>
         )}
 
@@ -133,7 +148,11 @@ export function HostLobby({
             Refresh QR
           </button>
           <button type="button" className="btn-sm" onClick={handleCopyLink} disabled={!joinQr.value}>
-            {copiedLink ? 'Copied Link ✓' : 'Copy Link'}
+            {copyState === 'copied'
+              ? 'Copied Link ✓'
+              : copyState === 'failed'
+                ? 'Copy Failed'
+                : 'Copy Link'}
           </button>
           <button type="button" className="btn-sm" onClick={onShowSyncQr}>
             Sync QR

@@ -462,5 +462,9 @@ describe('room reducer & RPC engine', () => {
     state = removePlayerInLobby(state, 'p_bob');
     expect(state.players).toHaveLength(1);
     expect(state.devices['d_bob']).toBeUndefined();
+
+    // Corrupt completedGames entries are rejected by storage validator
+    expect(isValidRoomState({ ...state, completedGames: [null] })).toBe(false);
+    expect(isValidRoomState({ ...state, completedGames: [{ gameNumber: 1, standings: null }] })).toBe(false);
   });
 });

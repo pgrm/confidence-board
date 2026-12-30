@@ -80,7 +80,7 @@ function parseIncomingHash(hash: string): ParsedHashResult | null {
   try {
     const decoded = decodeRpcQr(parsed.token);
     if (!isHostSnapshot(decoded)) {
-      return { error: 'That link contains a Player RPC QR, not a Host Sync/Room QR.' };
+      return { error: 'That link contains a Player Return or Pick QR, not a Host Sync/Table QR.' };
     }
     const cleanRoom = decoded.roomId.toUpperCase();
     if (!ROOM_CODE_RE.test(cleanRoom)) {
@@ -397,7 +397,7 @@ export function App() {
           <span className="brand-mark">10</span>
           <span>Confidence Board</span>
         </div>
-        <div className="row" style={{ gap: 6 }}>
+        <div className="row" style={{ gap: 6, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
           <span className={`pill ${offline ? 'pill-warn' : swReady ? 'pill-success' : ''}`}>
             {offline ? 'Offline' : swReady ? 'Offline Ready' : 'Online'}
           </span>
@@ -671,6 +671,11 @@ export function App() {
               ? view.session.roomId
               : undefined
         }
+        onDefaultsReset={() => {
+          const fresh = loadUserPreferences();
+          setHostName(fresh.hostName);
+          setHostColor(fresh.hostColor);
+        }}
         onClose={() => setDiagOpen(false)}
       />
     </div>

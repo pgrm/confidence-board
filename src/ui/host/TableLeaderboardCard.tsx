@@ -30,11 +30,13 @@ export function TableLeaderboardCard({ players, completedGames }: TableLeaderboa
                 <strong>{entry.name}</strong>
                 {!entry.active && <span className="tiny"> (left)</span>}
                 <div className="tiny">
-                  {entry.gamesWon} win{entry.gamesWon === 1 ? '' : 's'} · {entry.gamesPlayed} played
+                  {entry.gamesPlayed} played · {entry.totalPoints} total pts
                 </div>
               </div>
             </div>
-            <strong>{entry.totalPoints} total pts</strong>
+            <strong>
+              {entry.gamesWon} win{entry.gamesWon === 1 ? '' : 's'}
+            </strong>
           </div>
         ))}
       </div>

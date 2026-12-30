@@ -59,6 +59,7 @@ export interface QrPayload {
   title: string;
   subtitle: string;
   value: string;
+  kind?: 'join_return' | 'rpc';
 }
 
 export const defaultPeerFactory: PeerFactory = {
