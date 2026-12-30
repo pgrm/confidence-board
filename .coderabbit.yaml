@@ -30,7 +30,7 @@ reviews:
     - path: "src/ui/**"
       instructions: "Check accessibility (ARIA labels, dialog focus, role=alert/status), offline/QR-RPC fallback usability, camera stream cleanup, and dark/light theme contrast (especially QR pure-white quiet zones)."
     - path: ".github/workflows/**"
-      instructions: "Verify least-privilege permissions, concurrency groups, Node 20 compatibility, and reliable headless Chromium E2E execution."
+      instructions: "Verify least-privilege permissions, concurrency groups, Node 24 compatibility, and reliable headless Chromium E2E execution."
 
 chat:
   auto_reply: true

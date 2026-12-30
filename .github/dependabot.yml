@@ -9,7 +9,7 @@ updates:
       react:
         patterns: ["react", "react-dom", "@types/react", "@types/react-dom"]
       testing:
-        patterns: ["vitest", "fast-check", "jsdom", "playwright-core", "@testing-library/*"]
+        patterns: ["vitest", "@vitest/*", "fast-check", "jsdom", "playwright-core", "@testing-library/*"]
       build-tools:
         patterns: ["vite", "@vitejs/plugin-react", "vite-plugin-pwa", "typescript"]
   - package-ecosystem: "github-actions"
