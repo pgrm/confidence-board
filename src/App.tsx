@@ -1,6 +1,9 @@
-import { useEffect, useState } from 'react';
-import { createInitialRoom } from './engine/reducer';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { createDisplayOnlyRoom, createInitialRoom } from './engine/reducer';
 import { PLAYER_COLORS, type RoomState } from './engine/types';
+import { decodeRpcQr, isHostSnapshot } from './protocol/qrCodec';
+import { parseQrLinkOrToken } from './protocol/qrLink';
+import { decompressSdp } from './protocol/sdpCodec';
 import {
   clearHostState,
   clearPlayerSession,
@@ -13,19 +16,24 @@ import {
 } from './protocol/storage';
 import { createDefaultPlayerSession } from './session/playerController';
 import { HostView } from './ui/HostView';
-import { PlayerView } from './ui/PlayerView';
+import { PlayerView, type IncomingPlayerInvite } from './ui/PlayerView';
 import { AlertBanner } from './ui/shared/AlertBanner';
 import { ColorSwatchPicker } from './ui/shared/ColorSwatchPicker';
 
 type ViewMode =
   | { kind: 'home' }
   | { kind: 'host'; state: RoomState }
-  | { kind: 'player'; session: PlayerSession };
+  | { kind: 'player'; session: PlayerSession; instanceKey: number };
 
 interface SavedSessions {
   host: RoomState | null;
   player: PlayerSession | null;
   corruptCleared: boolean;
+}
+
+interface ParsedHashResult {
+  invite?: Omit<IncomingPlayerInvite, 'id'>;
+  error?: string;
 }
 
 function readSavedSessions(): SavedSessions {
@@ -38,9 +46,155 @@ function readSavedSessions(): SavedSessions {
   };
 }
 
+function parseIncomingHash(hash: string): ParsedHashResult | null {
+  if (!hash || hash === '#') return null;
+  const trimmed = hash.startsWith('#') ? hash : `#${hash}`;
+  const looksLikeInvite = /(?:^#|[&])(?:r|w|e)=/.test(trimmed);
+  const parsed = parseQrLinkOrToken(trimmed);
+  if (!parsed) {
+    return looksLikeInvite ? { error: 'Invite link is invalid or incomplete.' } : null;
+  }
+
+  if (parsed.kind === 'offer') {
+    if (!parsed.roomId) {
+      return { error: 'Wi-Fi Offer link is missing a valid Room Code.' };
+    }
+    try {
+      const desc = decompressSdp(parsed.token);
+      if (desc.type !== 'offer') {
+        return { error: 'That pairing link is an Answer QR, not a Host Offer QR.' };
+      }
+      return {
+        invite: { kind: 'offer', token: parsed.token, roomId: parsed.roomId.toUpperCase() },
+      };
+    } catch (err) {
+      return {
+        error: err instanceof Error ? err.message : 'Wi-Fi Offer link could not be decoded.',
+      };
+    }
+  }
+
+  try {
+    const decoded = decodeRpcQr(parsed.token);
+    if (!isHostSnapshot(decoded)) {
+      return { error: 'That link contains a Player RPC QR, not a Host Sync/Room QR.' };
+    }
+    return {
+      invite: { kind: 'rpc', token: parsed.token, roomId: decoded.roomId.toUpperCase() },
+    };
+  } catch (err) {
+    return {
+      error: err instanceof Error ? err.message : 'Table Sync link could not be decoded.',
+    };
+  }
+}
+
+interface InitialAppState {
+  view: ViewMode;
+  saved: SavedSessions;
+  incomingInvite: IncomingPlayerInvite | null;
+  confirmSwitchInvite: IncomingPlayerInvite | null;
+  inviteError: string | null;
+  nextInviteId: number;
+  nextInstanceKey: number;
+}
+
+function computeInitialAppState(): InitialAppState {
+  const saved = readSavedSessions();
+  const hashResult =
+    typeof window !== 'undefined' ? parseIncomingHash(window.location.hash) : null;
+
+  if (!hashResult) {
+    return {
+      view: { kind: 'home' },
+      saved,
+      incomingInvite: null,
+      confirmSwitchInvite: null,
+      inviteError: null,
+      nextInviteId: 1,
+      nextInstanceKey: 1,
+    };
+  }
+
+  if (hashResult.error || !hashResult.invite) {
+    return {
+      view: { kind: 'home' },
+      saved,
+      incomingInvite: null,
+      confirmSwitchInvite: null,
+      inviteError: hashResult.error ?? 'Invite link could not be opened.',
+      nextInviteId: 1,
+      nextInstanceKey: 1,
+    };
+  }
+
+  const invite: IncomingPlayerInvite = { id: 1, ...hashResult.invite };
+  const savedPlayer = saved.player?.joined ? saved.player : null;
+  const inviteRoom = invite.roomId?.toUpperCase() ?? '';
+
+  // Case B: Returning player for the SAME room -> resume and auto-apply
+  if (savedPlayer && savedPlayer.roomId.toUpperCase() === inviteRoom) {
+    return {
+      view: { kind: 'player', session: savedPlayer, instanceKey: 1 },
+      saved,
+      incomingInvite: invite,
+      confirmSwitchInvite: null,
+      inviteError: null,
+      nextInviteId: 2,
+      nextInstanceKey: 2,
+    };
+  }
+
+  // Case C: Saved joined player session is for a DIFFERENT room -> ask before switching
+  if (savedPlayer && savedPlayer.roomId.toUpperCase() !== inviteRoom) {
+    return {
+      view: { kind: 'home' },
+      saved,
+      incomingInvite: null,
+      confirmSwitchInvite: invite,
+      inviteError: null,
+      nextInviteId: 2,
+      nextInstanceKey: 1,
+    };
+  }
+
+  // Case A: Fresh player -> open Join Lobby with room pre-filled
+  const fresh = createDefaultPlayerSession();
+  fresh.roomId = inviteRoom;
+  return {
+    view: { kind: 'player', session: fresh, instanceKey: 1 },
+    saved,
+    incomingInvite: invite,
+    confirmSwitchInvite: null,
+    inviteError: null,
+    nextInviteId: 2,
+    nextInstanceKey: 2,
+  };
+}
+
+function clearWindowHash(): void {
+  if (typeof window === 'undefined' || !window.location.hash) return;
+  window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}`);
+}
+
 export function App() {
-  const [view, setView] = useState<ViewMode>({ kind: 'home' });
-  const [saved, setSaved] = useState<SavedSessions>(() => readSavedSessions());
+  const [init] = useState<InitialAppState>(() => computeInitialAppState());
+  const [view, setView] = useState<ViewMode>(init.view);
+  const [saved, setSaved] = useState<SavedSessions>(init.saved);
+  const [incomingInvite, setIncomingInvite] = useState<IncomingPlayerInvite | null>(
+    init.incomingInvite,
+  );
+  const [confirmSwitchInvite, setConfirmSwitchInvite] = useState<IncomingPlayerInvite | null>(
+    init.confirmSwitchInvite,
+  );
+  const [inviteError, setInviteError] = useState<string | null>(init.inviteError);
+  const inviteIdRef = useRef(init.nextInviteId);
+  const instanceKeyRef = useRef(init.nextInstanceKey);
+  const viewRef = useRef(view);
+  viewRef.current = view;
+  const savedRef = useRef(saved);
+  savedRef.current = saved;
+
   const [hostName, setHostName] = useState('');
   const [hostColor, setHostColor] = useState<string>(PLAYER_COLORS[0]);
   const [theme, setTheme] = useState<ThemePreference>(() => loadThemePreference());
@@ -61,6 +215,73 @@ export function App() {
     }
   }, [theme]);
 
+  const handleHashInvite = useCallback((rawHash: string) => {
+    const parsed = parseIncomingHash(rawHash);
+    if (!parsed) return;
+    clearWindowHash();
+
+    if (parsed.error || !parsed.invite) {
+      setInviteError(parsed.error ?? 'Invite link could not be opened.');
+      return;
+    }
+
+    const invite: IncomingPlayerInvite = {
+      id: inviteIdRef.current++,
+      ...parsed.invite,
+    };
+    setInviteError(null);
+
+    const curView = viewRef.current;
+    const curSaved = savedRef.current;
+    const inviteRoom = invite.roomId?.toUpperCase() ?? '';
+
+    if (curView.kind === 'host') {
+      setConfirmSwitchInvite(invite);
+      return;
+    }
+
+    if (curView.kind === 'player') {
+      if (!curView.session.joined || curView.session.roomId.toUpperCase() === inviteRoom) {
+        setIncomingInvite(invite);
+      } else {
+        setConfirmSwitchInvite(invite);
+      }
+      return;
+    }
+
+    const savedPlayer = curSaved.player?.joined ? curSaved.player : null;
+    if (savedPlayer && savedPlayer.roomId.toUpperCase() === inviteRoom) {
+      setIncomingInvite(invite);
+      setView({
+        kind: 'player',
+        session: savedPlayer,
+        instanceKey: instanceKeyRef.current++,
+      });
+      return;
+    }
+
+    if (savedPlayer && savedPlayer.roomId.toUpperCase() !== inviteRoom) {
+      setConfirmSwitchInvite(invite);
+      return;
+    }
+
+    const fresh = createDefaultPlayerSession();
+    fresh.roomId = inviteRoom;
+    setIncomingInvite(invite);
+    setView({
+      kind: 'player',
+      session: fresh,
+      instanceKey: instanceKeyRef.current++,
+    });
+  }, []);
+
+  useEffect(() => {
+    clearWindowHash();
+    const onHashChange = () => handleHashInvite(window.location.hash);
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, [handleHashInvite]);
+
   useEffect(() => {
     const onOnline = () => setOffline(false);
     const onOffline = () => setOffline(true);
@@ -76,8 +297,30 @@ export function App() {
   }, []);
 
   const returnHome = () => {
+    setIncomingInvite(null);
     setSaved(readSavedSessions());
     setView({ kind: 'home' });
+  };
+
+  const handleInviteConsumed = useCallback(() => {
+    setIncomingInvite(null);
+  }, []);
+
+  const handleConfirmSwitch = () => {
+    if (!confirmSwitchInvite) return;
+    const invite = confirmSwitchInvite;
+    setConfirmSwitchInvite(null);
+    setInviteError(null);
+    clearPlayerSession();
+    setSaved((prev) => ({ ...prev, player: null }));
+    const fresh = createDefaultPlayerSession();
+    fresh.roomId = invite.roomId?.toUpperCase() ?? '';
+    setIncomingInvite(invite);
+    setView({
+      kind: 'player',
+      session: fresh,
+      instanceKey: instanceKeyRef.current++,
+    });
   };
 
   const cycleTheme = () => {
@@ -90,12 +333,32 @@ export function App() {
     setView({ kind: 'host', state: room });
   };
 
-  const handleJoinStart = () => {
-    setView({ kind: 'player', session: createDefaultPlayerSession() });
+  const handleDisplayOnlyStart = () => {
+    const room = createDisplayOnlyRoom();
+    setView({ kind: 'host', state: room });
   };
 
+  const handleJoinStart = () => {
+    setIncomingInvite(null);
+    setView({
+      kind: 'player',
+      session: createDefaultPlayerSession(),
+      instanceKey: instanceKeyRef.current++,
+    });
+  };
+
+  const isTableDisplay = view.kind === 'host' && Boolean(view.state.displayOnly);
+  const conflictLabel =
+    view.kind === 'host'
+      ? `active ${view.state.displayOnly ? 'Table Display' : 'Host'} Room ${view.state.roomId}`
+      : view.kind === 'player'
+        ? `active Player Room ${view.session.roomId}`
+        : saved.player?.joined
+          ? `saved Player Room ${saved.player.roomId}`
+          : 'current session';
+
   return (
-    <div className="app-shell">
+    <div className={`app-shell ${isTableDisplay ? 'app-shell-table' : ''}`}>
       <header className="top-bar">
         <div className="brand">
           <span className="brand-mark">10</span>
@@ -116,6 +379,35 @@ export function App() {
           </button>
         </div>
       </header>
+
+      {inviteError && (
+        <AlertBanner
+          banner={{ kind: 'error', text: inviteError }}
+          onDismiss={() => setInviteError(null)}
+        />
+      )}
+
+      {confirmSwitchInvite && (
+        <div className="card" role="region" aria-label="Switch Room Confirmation">
+          <h3>Invite link detected for Room {confirmSwitchInvite.roomId}</h3>
+          <p className="muted">
+            You have a {conflictLabel}. Switch to join Room{' '}
+            <strong>{confirmSwitchInvite.roomId}</strong> instead? (This replaces your saved Player
+            session; any saved Host room stays intact.)
+          </p>
+          <div className="grid-2">
+            <button
+              type="button"
+              onClick={() => setConfirmSwitchInvite(null)}
+            >
+              Keep Current Session
+            </button>
+            <button type="button" className="btn-primary" onClick={handleConfirmSwitch}>
+              Switch to Room {confirmSwitchInvite.roomId}
+            </button>
+          </div>
+        </div>
+      )}
 
       {view.kind === 'home' && (
         <main className="stack">
@@ -145,7 +437,10 @@ export function App() {
                 {saved.host && (
                   <div className="row-between">
                     <div>
-                      <strong>Host Room {saved.host.roomId}</strong>
+                      <strong>
+                        {saved.host.displayOnly ? 'Table Display Room' : 'Host Room'}{' '}
+                        {saved.host.roomId}
+                      </strong>
                       <div className="tiny">
                         {saved.host.players.length} players · Round {saved.host.round || 'Lobby'}
                       </div>
@@ -189,7 +484,14 @@ export function App() {
                       <button
                         type="button"
                         className="btn-sm btn-primary"
-                        onClick={() => setView({ kind: 'player', session: saved.player! })}
+                        onClick={() => {
+                          setIncomingInvite(null);
+                          setView({
+                            kind: 'player',
+                            session: saved.player!,
+                            instanceKey: instanceKeyRef.current++,
+                          });
+                        }}
                       >
                         Resume
                       </button>
@@ -212,7 +514,7 @@ export function App() {
           )}
 
           <div className="card">
-            <h2>Host a Table</h2>
+            <h2>Host &amp; Play</h2>
             <p className="muted">
               One phone keeps authoritative state and acts as the shared table display. Host plays
               too!
@@ -240,6 +542,17 @@ export function App() {
           </div>
 
           <div className="card">
+            <h2>Table Display Only</h2>
+            <p className="muted">
+              Lay an iPad or tablet in the center of the table as a dedicated board. Everyone joins
+              from their own phones — local seats and Take Over are permanently disabled.
+            </p>
+            <button type="button" className="btn-block" onClick={handleDisplayOnlyStart}>
+              Launch Table Display
+            </button>
+          </div>
+
+          <div className="card">
             <h2>Join a Table</h2>
             <p className="muted">
               Connect via local Wi-Fi WebRTC or offline QR-RPC. You can even share this phone with
@@ -262,7 +575,13 @@ export function App() {
       )}
 
       {view.kind === 'player' && (
-        <PlayerView initialSession={view.session} onExit={returnHome} />
+        <PlayerView
+          key={view.instanceKey}
+          initialSession={view.session}
+          incomingInvite={incomingInvite}
+          onInviteConsumed={handleInviteConsumed}
+          onExit={returnHome}
+        />
       )}
     </div>
   );

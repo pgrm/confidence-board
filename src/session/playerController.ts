@@ -17,6 +17,7 @@ import {
   type SnapshotPlayer,
 } from '../engine/types';
 import { decodeRpcQr, encodeRpcQr, isHostSnapshot } from '../protocol/qrCodec';
+import { extractOfferPayload } from '../protocol/qrLink';
 import {
   clearPlayerSession,
   savePlayerSession,
@@ -50,6 +51,7 @@ export interface PlayerViewSnapshot {
   needsReconnect: boolean;
   showDroppedBanner: boolean;
   answerQrToken: string | null;
+  pendingOffer: { token: string; roomId?: string } | null;
   lastBatchQr: QrPayload | null;
   draftEstimates: Record<string, EstimateEntry>;
   draftBets: Record<string, BetEntry>;
@@ -112,6 +114,7 @@ export class PlayerController {
   private hasSentJoinOnPeer = false;
   private rtcStatus: PeerConnectionStatus = 'idle';
   private answerQrToken: string | null = null;
+  private pendingOffer: { token: string; roomId?: string } | null = null;
   private lastBatchQr: QrPayload | null = null;
   private lastJoinQr: QrPayload | null = null;
   private hasSubmittedRoundRpc = false;
@@ -257,6 +260,7 @@ export class PlayerController {
       needsReconnect,
       showDroppedBanner,
       answerQrToken: this.answerQrToken,
+      pendingOffer: this.pendingOffer,
       lastBatchQr: effectiveLastQr,
       draftEstimates: this.draftEstimates,
       draftBets: this.draftBets,
@@ -564,6 +568,7 @@ export class PlayerController {
       joined: true,
       seats: cleanSeats,
     };
+    this.pendingOffer = null;
     this.session = nextSession;
     const rpc = this.buildJoinRpc('qr');
     const qrPayload: QrPayload = {
@@ -576,13 +581,67 @@ export class PlayerController {
     return qrPayload;
   }
 
-  async acceptOfferQr(raw: string): Promise<string | null> {
+  setPendingOffer(offer: { token: string; roomId?: string } | null): void {
+    this.pendingOffer = offer
+      ? offer.roomId
+        ? { token: offer.token.trim(), roomId: offer.roomId.trim().toUpperCase() }
+        : { token: offer.token.trim() }
+      : null;
+    if (offer && this.banner?.kind === 'error') {
+      this.banner = null;
+    }
+    if (!this.session.joined && offer?.roomId) {
+      const cleanRoom = offer.roomId.trim().toUpperCase();
+      if (this.session.roomId !== cleanRoom) {
+        this.session = { ...this.session, roomId: cleanRoom };
+        savePlayerSession(this.session, this.deps.storage);
+      }
+    }
+    this.emit();
+  }
+
+  async acceptPendingOffer(): Promise<string | null> {
+    if (!this.pendingOffer) return 'No pending Wi-Fi offer to accept.';
+    const { token, roomId } = this.pendingOffer;
+    if (!this.session.joined && roomId && !this.session.roomId.trim()) {
+      this.session = { ...this.session, roomId };
+      savePlayerSession(this.session, this.deps.storage);
+    }
+    const err = await this.acceptOfferQr(token, roomId);
+    if (err) {
+      this.flash('error', err);
+    }
+    return err;
+  }
+
+  async acceptOfferQr(raw: string, explicitRoomId?: string): Promise<string | null> {
     if (!this.deps.peers.isSupported()) {
       return 'WebRTC is unavailable in this browser. Use QR-RPC instead.';
     }
-    const cleanRoom = this.session.roomId.trim().toUpperCase();
+    const extracted = extractOfferPayload(raw);
+    const offerToken = extracted ? extracted.token : raw.trim();
+    const offerRoomId = (extracted?.roomId ?? explicitRoomId)?.trim().toUpperCase() || undefined;
+
+    if (
+      this.session.joined &&
+      this.session.roomId &&
+      offerRoomId &&
+      offerRoomId !== this.session.roomId.toUpperCase()
+    ) {
+      return `Offer QR is for room ${offerRoomId}, not your current room ${this.session.roomId}.`;
+    }
+
+    const cleanRoom = (
+      this.session.joined ? this.session.roomId : offerRoomId || this.session.roomId
+    )
+      .trim()
+      .toUpperCase();
     if (!cleanRoom) {
       return 'Enter the 6-character Room Code before pairing.';
+    }
+    if (!this.session.joined && offerRoomId && this.session.roomId !== offerRoomId) {
+      this.session = { ...this.session, roomId: offerRoomId };
+      savePlayerSession(this.session, this.deps.storage);
     }
 
     const cleanSeats = this.session.seats.map((s, i) => ({
@@ -652,11 +711,12 @@ export class PlayerController {
     this.peer = peer;
 
     try {
-      const answerToken = await peer.acceptOfferAndCreateAnswer(raw.trim());
+      const answerToken = await peer.acceptOfferAndCreateAnswer(offerToken);
       if (this.disposed || this.peer !== peer) {
         peer.close();
         return null;
       }
+      this.pendingOffer = null;
       this.answerQrToken = answerToken;
       this.emit();
       return null;

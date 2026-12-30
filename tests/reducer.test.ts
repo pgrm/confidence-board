@@ -4,7 +4,9 @@ import {
   applyClientRpc,
   buildHostSnapshot,
   commitRoundAndAdvance,
+  createDisplayOnlyRoom,
   createInitialRoom,
+  removeHostLocalPlayer,
   revealRound,
   selectRoundMode,
   setDeviceTransport,
@@ -14,6 +16,7 @@ import {
   toggleFriendshipOverride,
 } from '../src/engine/reducer';
 import { DEFAULT_TOKEN_VALUES } from '../src/engine/types';
+import { isValidRoomState } from '../src/protocol/storage';
 
 describe('room reducer & RPC engine', () => {
   it('supports shared multi-seat Player Device join in lobby and locks seats after Round 1', () => {
@@ -306,5 +309,45 @@ describe('room reducer & RPC engine', () => {
     state = commitRoundAndAdvance(state);
     expect(state.phase).toBe('finished');
     expect(state.players[0]!.score).toBe(5);
+  });
+
+  it('enforces Table Display Only invariants and storage validation rules', () => {
+    let display = createDisplayOnlyRoom();
+    expect(display.displayOnly).toBe(true);
+    expect(display.players).toEqual([]);
+    expect(display.devices[display.hostDeviceId]?.label).toBe('Table Display');
+    expect(isValidRoomState(display)).toBe(true);
+
+    // Cannot start game with 0 players
+    expect(startGame(display)).toBe(display);
+    // Cannot add local seats in displayOnly
+    expect(addHostLocalPlayer(display, 'Local')).toBe(display);
+    // Cannot pass validation when players: [] outside lobby or when displayOnly is false
+    expect(isValidRoomState({ ...display, phase: 'mode_select' })).toBe(false);
+    expect(isValidRoomState({ ...display, displayOnly: false })).toBe(false);
+    expect(isValidRoomState({ ...display, displayOnly: 'yes' })).toBe(false);
+
+    // Remote player joins -> still cannot add local seats, remove seats, or take over!
+    display = applyClientRpc(display, {
+      v: 1,
+      roomId: display.roomId,
+      deviceId: 'd_dana',
+      seq: 1,
+      authToken: 'secret_dana_1234',
+      type: 'JOIN_DEVICE',
+      transport: 'webrtc',
+      label: 'Dana',
+      players: [{ id: 'p_dana', name: 'Dana', color: '#10b981' }],
+    }).state;
+    expect(display.players).toHaveLength(1);
+    expect(addHostLocalPlayer(display, 'Sneaky')).toBe(display);
+    expect(removeHostLocalPlayer(display, 'p_dana')).toBe(display);
+    expect(takeOverPlayerOnHost(display, 'p_dana')).toBe(display);
+
+    // Game starts once >= 1 remote player joins
+    display = startGame(display);
+    expect(display.phase).toBe('mode_select');
+    expect(display.activeRound.readerPlayerId).toBe('p_dana');
+    expect(takeOverPlayerOnHost(display, 'p_dana')).toBe(display);
   });
 });

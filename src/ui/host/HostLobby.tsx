@@ -24,6 +24,10 @@ export function HostLobby({
   onStartGame,
 }: HostLobbyProps) {
   const [customTokensText, setCustomTokensText] = useState(state.config.tokenValues.join(','));
+  const displayOnly = Boolean(state.displayOnly);
+  const deviceCount = displayOnly
+    ? Object.values(state.devices).filter((d) => !d.isHost).length
+    : Object.keys(state.devices).length;
 
   useEffect(() => {
     setCustomTokensText(state.config.tokenValues.join(','));
@@ -32,11 +36,14 @@ export function HostLobby({
   return (
     <>
       <div className="card" style={{ textAlign: 'center' }}>
-        <span className="tiny">SHARE THIS ROOM CODE</span>
+        <span className="tiny">
+          {displayOnly ? 'TABLE DISPLAY — SHARE THIS ROOM CODE' : 'SHARE THIS ROOM CODE'}
+        </span>
         <div className="room-code">{state.roomId}</div>
         <p className="muted">
-          Each phone chooses 1 or more seats before Round 1 starts. Player phones lock seats on
-          start; Host can add or take over anytime.
+          {displayOnly
+            ? 'Lay this screen in the center of the table. Players scan Pair Wi-Fi (QR) or Room Info QR with their phone camera to open the app and join directly.'
+            : 'Each phone chooses 1 or more seats before Round 1 starts. Player phones lock seats on start; Host can add or take over anytime.'}
         </p>
         <div className="grid-2">
           <button type="button" className="btn-primary" onClick={onPairWebRtc}>
@@ -54,9 +61,19 @@ export function HostLobby({
       <div className="card">
         <div className="row-between">
           <h2>Players ({state.players.length})</h2>
-          <span className="pill">{Object.keys(state.devices).length} phone(s)</span>
+          <span className="pill">
+            {deviceCount} {displayOnly ? 'remote ' : ''}phone(s)
+          </span>
         </div>
         <div className="stack">
+          {state.players.length === 0 && (
+            <div className="card-subtle" style={{ textAlign: 'center' }}>
+              <p className="muted">
+                No players joined yet. Show the <strong>Pair Wi-Fi (QR)</strong> or{' '}
+                <strong>Show Room Info QR</strong> so friends can scan with their camera and join.
+              </p>
+            </div>
+          )}
           {state.players.map((p) => {
             const dev = state.devices[p.deviceId];
             return (
@@ -72,7 +89,7 @@ export function HostLobby({
                     </div>
                   </div>
                 </div>
-                {p.deviceId === state.hostDeviceId && state.players.length > 1 && (
+                {!displayOnly && p.deviceId === state.hostDeviceId && state.players.length > 1 && (
                   <button
                     type="button"
                     className="btn-sm btn-danger"
@@ -87,11 +104,13 @@ export function HostLobby({
           })}
         </div>
 
-        <AddLocalSeatForm
-          placeholder="Add local player on Host phone..."
-          defaultColorIndex={state.players.length}
-          onAdd={onAddLocalPlayer}
-        />
+        {!displayOnly && (
+          <AddLocalSeatForm
+            placeholder="Add local player on Host phone..."
+            defaultColorIndex={state.players.length}
+            onAdd={onAddLocalPlayer}
+          />
+        )}
 
         <details>
           <summary>Token values & round settings</summary>

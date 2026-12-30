@@ -13,11 +13,13 @@ import { HostLobby } from './host/HostLobby';
 import { HostLockChecklist } from './host/HostLockChecklist';
 import { HostRevealBoard } from './host/HostRevealBoard';
 import { HostSeatsDrawer } from './host/HostSeatsDrawer';
+import { TableScoreboard } from './host/TableScoreboard';
 import { AlertBanner } from './shared/AlertBanner';
 import { ModeChoiceGrid } from './shared/ModeChoiceGrid';
 import { NumberLineBoard } from './shared/NumberLineBoard';
 import { SeatInputSection } from './shared/SeatInputSection';
 import { StandingsCard } from './shared/StandingsCard';
+import { useWakeLock } from './shared/useWakeLock';
 
 interface HostViewProps {
   initialState: RoomState;
@@ -28,6 +30,8 @@ export function HostView({ initialState, onExit }: HostViewProps) {
   const { controller, view } = useHostController(initialState);
   const { state, hostLocalPlayers, readerPlayer, lockedCount, allPlayersLocked, sortedStandings } =
     view;
+  const displayOnly = Boolean(state.displayOnly);
+  const wakeLock = useWakeLock(displayOnly);
 
   const [scanRpcOpen, setScanRpcOpen] = useState(false);
   const [syncQr, setSyncQr] = useState<{ title: string; value: string } | null>(null);
@@ -63,6 +67,23 @@ export function HostView({ initialState, onExit }: HostViewProps) {
       ? Boolean(parseSmartNumber(correctNumberRaw))
       : Boolean(correctAnswerInput);
 
+  const isActiveRoundPhase =
+    state.phase === 'mode_select' ||
+    state.phase === 'estimate' ||
+    state.phase === 'estimate_reveal' ||
+    state.phase === 'bet' ||
+    state.phase === 'reveal';
+
+  const wrapTableBoard = (content: React.ReactNode) => {
+    if (!displayOnly || !isActiveRoundPhase) return content;
+    return (
+      <div className="table-board-grid">
+        <div className="stack">{content}</div>
+        <TableScoreboard state={state} readerPlayerId={readerPlayer?.id ?? null} />
+      </div>
+    );
+  };
+
   return (
     <div className="stack">
       <HostHeader
@@ -71,6 +92,8 @@ export function HostView({ initialState, onExit }: HostViewProps) {
         totalRounds={state.config.totalRounds}
         phase={state.phase}
         readerPlayer={readerPlayer}
+        displayOnly={displayOnly}
+        wakeLock={wakeLock}
         onToggleDrawer={() => setSeatsDrawerOpen((v) => !v)}
       />
 
@@ -109,259 +132,275 @@ export function HostView({ initialState, onExit }: HostViewProps) {
         />
       )}
 
-      {state.phase === 'mode_select' && (
-        <div className="card">
-          <h2>Round {state.round}: Pick Question Mode</h2>
-          <p className="muted">
-            {readerPlayer?.name ?? 'Reader'} draws a card and keeps it in the box. Pick the mode
-            printed on the card:
-          </p>
-          <div className="grid-2">
-            {(['true_false', 'more_or_less', 'multiple_choice', 'number_line'] as RoundMode[]).map(
-              (mode) => (
-                <button
-                  key={mode}
-                  type="button"
-                  className="choice-btn"
-                  onClick={() => controller.selectMode(mode)}
-                >
-                  {ROUND_MODE_LABELS[mode]}
-                </button>
-              ),
-            )}
-          </div>
-          <button
-            type="button"
-            className="btn-sm"
-            onClick={() => openSyncQr(`Round ${state.round} Mode QR`)}
-          >
-            Optional: Show Sync QR
-          </button>
-        </div>
-      )}
-
-      {state.phase === 'estimate' && (
-        <>
+      {state.phase === 'mode_select' &&
+        wrapTableBoard(
           <div className="card">
-            <HostLockChecklist
-              title="Number Line — Estimates"
-              subtitle="Secret numeric estimates stay hidden until everyone locks in."
-              players={state.players}
-              lockedCount={lockedCount}
-              allPlayersLocked={allPlayersLocked}
-              isLocked={(pid) =>
-                Object.prototype.hasOwnProperty.call(state.activeRound.estimates, pid)
-              }
-            />
+            <h2>Round {state.round}: Pick Question Mode</h2>
+            <p className="muted">
+              {readerPlayer?.name ?? 'Reader'} draws a card and keeps it in the box. Pick the mode
+              printed on the card:
+            </p>
             <div className="grid-2">
-              <button type="button" onClick={() => setScanRpcOpen(true)}>
-                📷 Scan Player QR
+              {(['true_false', 'more_or_less', 'multiple_choice', 'number_line'] as RoundMode[]).map(
+                (mode) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    className="choice-btn"
+                    onClick={() => controller.selectMode(mode)}
+                  >
+                    {ROUND_MODE_LABELS[mode]}
+                  </button>
+                ),
+              )}
+            </div>
+            <button
+              type="button"
+              className="btn-sm"
+              onClick={() => openSyncQr(`Round ${state.round} Mode QR`)}
+            >
+              Optional: Show Sync QR
+            </button>
+          </div>,
+        )}
+
+      {state.phase === 'estimate' &&
+        wrapTableBoard(
+          <>
+            <div className="card">
+              <HostLockChecklist
+                title="Number Line — Estimates"
+                subtitle="Secret numeric estimates stay hidden until everyone locks in."
+                players={state.players}
+                lockedCount={lockedCount}
+                allPlayersLocked={allPlayersLocked}
+                isLocked={(pid) =>
+                  Object.prototype.hasOwnProperty.call(state.activeRound.estimates, pid)
+                }
+              />
+              <div className="grid-2">
+                <button type="button" onClick={() => setScanRpcOpen(true)}>
+                  📷 Scan Player QR
+                </button>
+                <button
+                  type="button"
+                  className="btn-primary"
+                  disabled={lockedCount === 0}
+                  onClick={() => controller.revealEstimates()}
+                >
+                  Reveal Number Line
+                </button>
+              </div>
+            </div>
+
+            {!displayOnly && (
+              <SeatInputSection
+                handoffKey={roundKey}
+                seats={hostLocalPlayers.map((p) => ({
+                  id: p.id,
+                  name: p.name,
+                  color: p.color,
+                  done: Object.prototype.hasOwnProperty.call(state.activeRound.estimates, p.id),
+                }))}
+                actionLabel="Local seats on Host phone:"
+                renderSingle={(seat) => (
+                  <PlayerEstimateTray
+                    playerName={seat.name}
+                    initialRaw={
+                      state.activeRound.estimates[seat.id]
+                        ? String(state.activeRound.estimates[seat.id]!.value)
+                        : ''
+                    }
+                    onSubmit={(value, display) =>
+                      controller.submitLocalEstimates([{ playerId: seat.id, value, display }])
+                    }
+                  />
+                )}
+                renderMulti={(seat, onDone) => (
+                  <PlayerEstimateTray
+                    playerName={seat.name}
+                    initialRaw={
+                      state.activeRound.estimates[seat.id]
+                        ? String(state.activeRound.estimates[seat.id]!.value)
+                        : ''
+                    }
+                    onSubmit={(value, display) => {
+                      controller.submitLocalEstimates([{ playerId: seat.id, value, display }]);
+                      onDone();
+                    }}
+                  />
+                )}
+              />
+            )}
+          </>,
+        )}
+
+      {state.phase === 'estimate_reveal' &&
+        state.activeRound.numberLine &&
+        wrapTableBoard(
+          <div className="card">
+            <h2>Sorted Number Line</h2>
+            <p className="muted">
+              Everyone picks an interval slot and risks one confidence token.
+            </p>
+            <NumberLineBoard numberLine={state.activeRound.numberLine} players={state.players} />
+            <div className="grid-2">
+              <button type="button" onClick={() => openSyncQr('Number Line Slots QR')}>
+                Show Sync QR
               </button>
               <button
                 type="button"
                 className="btn-primary"
-                disabled={lockedCount === 0}
-                onClick={() => controller.revealEstimates()}
+                onClick={() => controller.startNumberLineBetting()}
               >
-                Reveal Number Line
+                Open Betting
               </button>
             </div>
-          </div>
+          </div>,
+        )}
 
-          <SeatInputSection
-            handoffKey={roundKey}
-            seats={hostLocalPlayers.map((p) => ({
-              id: p.id,
-              name: p.name,
-              color: p.color,
-              done: Object.prototype.hasOwnProperty.call(state.activeRound.estimates, p.id),
-            }))}
-            actionLabel="Local seats on Host phone:"
-            renderSingle={(seat) => (
-              <PlayerEstimateTray
-                playerName={seat.name}
-                initialRaw={
-                  state.activeRound.estimates[seat.id]
-                    ? String(state.activeRound.estimates[seat.id]!.value)
-                    : ''
-                }
-                onSubmit={(value, display) =>
-                  controller.submitLocalEstimates([{ playerId: seat.id, value, display }])
-                }
+      {state.phase === 'bet' &&
+        state.activeRound.mode &&
+        wrapTableBoard(
+          <>
+            <div className="card">
+              <HostLockChecklist
+                title={`${ROUND_MODE_LABELS[state.activeRound.mode]} — Bets`}
+                subtitle="Choices and token values stay hidden until you reveal the answer."
+                players={state.players}
+                lockedCount={lockedCount}
+                allPlayersLocked={allPlayersLocked}
+                isLocked={(pid) => Object.prototype.hasOwnProperty.call(state.activeRound.bets, pid)}
               />
-            )}
-            renderMulti={(seat, onDone) => (
-              <PlayerEstimateTray
-                playerName={seat.name}
-                initialRaw={
-                  state.activeRound.estimates[seat.id]
-                    ? String(state.activeRound.estimates[seat.id]!.value)
-                    : ''
-                }
-                onSubmit={(value, display) => {
-                  controller.submitLocalEstimates([{ playerId: seat.id, value, display }]);
-                  onDone();
+              <button type="button" className="btn-block" onClick={() => setScanRpcOpen(true)}>
+                📷 Scan Player QR (Batched or Single)
+              </button>
+
+              <hr className="divider" />
+              <div className="stack">
+                <h3>Ready to reveal? Enter card answer:</h3>
+                {state.activeRound.mode === 'number_line' ? (
+                  <label className="field">
+                    Exact numeric answer (supports 1.5k, 3M, 1e9, 71%)
+                    <input
+                      type="text"
+                      placeholder="e.g. 384,400"
+                      value={correctNumberRaw}
+                      onChange={(e) => setCorrectNumberRaw(e.target.value)}
+                    />
+                  </label>
+                ) : (
+                  <ModeChoiceGrid
+                    mode={state.activeRound.mode}
+                    selected={correctAnswerInput}
+                    onSelect={setCorrectAnswerInput}
+                  />
+                )}
+
+                {betCount === 0 && confirmEmptyReveal ? (
+                  <div className="alert alert-warn stack">
+                    <span>No players have locked in a bet yet. Reveal anyway?</span>
+                    <div className="grid-2">
+                      <button
+                        type="button"
+                        className="btn-sm"
+                        onClick={() => setConfirmEmptyReveal(false)}
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-sm btn-danger"
+                        onClick={() => handleStartReveal(true)}
+                      >
+                        Reveal Empty Round
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn-primary btn-block"
+                    disabled={!answerReady}
+                    onClick={() => {
+                      if (betCount === 0) setConfirmEmptyReveal(true);
+                      else handleStartReveal(false);
+                    }}
+                  >
+                    Reveal Answers & Score
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {!displayOnly && (
+              <SeatInputSection
+                handoffKey={roundKey}
+                seats={hostLocalPlayers.map((p) => ({
+                  id: p.id,
+                  name: p.name,
+                  color: p.color,
+                  done: Object.prototype.hasOwnProperty.call(state.activeRound.bets, p.id),
+                }))}
+                actionLabel="Local seats on Host phone:"
+                renderSingle={(seat) => {
+                  const p = state.players.find((x) => x.id === seat.id)!;
+                  const existing = state.activeRound.bets[seat.id];
+                  return (
+                    <PlayerBetTray
+                      playerName={p.name}
+                      mode={state.activeRound.mode!}
+                      tokenValues={state.config.tokenValues}
+                      usedTokens={p.usedTokens}
+                      numberLine={state.activeRound.numberLine}
+                      playerCount={state.players.length}
+                      initialChoice={existing?.choice ?? ''}
+                      initialToken={existing?.token ?? null}
+                      onSubmit={(choice, token) =>
+                        controller.submitLocalBets([{ playerId: p.id, choice, token }])
+                      }
+                    />
+                  );
+                }}
+                renderMulti={(seat, onDone) => {
+                  const p = state.players.find((x) => x.id === seat.id)!;
+                  const existing = state.activeRound.bets[seat.id];
+                  return (
+                    <PlayerBetTray
+                      playerName={p.name}
+                      mode={state.activeRound.mode!}
+                      tokenValues={state.config.tokenValues}
+                      usedTokens={p.usedTokens}
+                      numberLine={state.activeRound.numberLine}
+                      playerCount={state.players.length}
+                      initialChoice={existing?.choice ?? ''}
+                      initialToken={existing?.token ?? null}
+                      onSubmit={(choice, token) => {
+                        controller.submitLocalBets([{ playerId: p.id, choice, token }]);
+                        onDone();
+                      }}
+                    />
+                  );
                 }}
               />
             )}
-          />
-        </>
-      )}
+          </>,
+        )}
 
-      {state.phase === 'estimate_reveal' && state.activeRound.numberLine && (
-        <div className="card">
-          <h2>Sorted Number Line</h2>
-          <p className="muted">
-            Everyone picks an interval slot and risks one confidence token.
-          </p>
-          <NumberLineBoard numberLine={state.activeRound.numberLine} players={state.players} />
-          <div className="grid-2">
-            <button type="button" onClick={() => openSyncQr('Number Line Slots QR')}>
-              Show Sync QR
-            </button>
-            <button
-              type="button"
-              className="btn-primary"
-              onClick={() => controller.startNumberLineBetting()}
-            >
-              Open Betting
-            </button>
-          </div>
-        </div>
-      )}
-
-      {state.phase === 'bet' && state.activeRound.mode && (
-        <>
-          <div className="card">
-            <HostLockChecklist
-              title={`${ROUND_MODE_LABELS[state.activeRound.mode]} — Bets`}
-              subtitle="Choices and token values stay hidden until you reveal the answer."
-              players={state.players}
-              lockedCount={lockedCount}
-              allPlayersLocked={allPlayersLocked}
-              isLocked={(pid) => Object.prototype.hasOwnProperty.call(state.activeRound.bets, pid)}
-            />
-            <button type="button" className="btn-block" onClick={() => setScanRpcOpen(true)}>
-              📷 Scan Player QR (Batched or Single)
-            </button>
-
-            <hr className="divider" />
-            <div className="stack">
-              <h3>Ready to reveal? Enter card answer:</h3>
-              {state.activeRound.mode === 'number_line' ? (
-                <label className="field">
-                  Exact numeric answer (supports 1.5k, 3M, 1e9, 71%)
-                  <input
-                    type="text"
-                    placeholder="e.g. 384,400"
-                    value={correctNumberRaw}
-                    onChange={(e) => setCorrectNumberRaw(e.target.value)}
-                  />
-                </label>
-              ) : (
-                <ModeChoiceGrid
-                  mode={state.activeRound.mode}
-                  selected={correctAnswerInput}
-                  onSelect={setCorrectAnswerInput}
-                />
-              )}
-
-              {betCount === 0 && confirmEmptyReveal ? (
-                <div className="alert alert-warn stack">
-                  <span>No players have locked in a bet yet. Reveal anyway?</span>
-                  <div className="grid-2">
-                    <button type="button" className="btn-sm" onClick={() => setConfirmEmptyReveal(false)}>
-                      Cancel
-                    </button>
-                    <button
-                      type="button"
-                      className="btn-sm btn-danger"
-                      onClick={() => handleStartReveal(true)}
-                    >
-                      Reveal Empty Round
-                    </button>
-                  </div>
-                </div>
-              ) : (
-                <button
-                  type="button"
-                  className="btn-primary btn-block"
-                  disabled={!answerReady}
-                  onClick={() => {
-                    if (betCount === 0) setConfirmEmptyReveal(true);
-                    else handleStartReveal(false);
-                  }}
-                >
-                  Reveal Answers & Score
-                </button>
-              )}
-            </div>
-          </div>
-
-          <SeatInputSection
-            handoffKey={roundKey}
-            seats={hostLocalPlayers.map((p) => ({
-              id: p.id,
-              name: p.name,
-              color: p.color,
-              done: Object.prototype.hasOwnProperty.call(state.activeRound.bets, p.id),
-            }))}
-            actionLabel="Local seats on Host phone:"
-            renderSingle={(seat) => {
-              const p = state.players.find((x) => x.id === seat.id)!;
-              const existing = state.activeRound.bets[seat.id];
-              return (
-                <PlayerBetTray
-                  playerName={p.name}
-                  mode={state.activeRound.mode!}
-                  tokenValues={state.config.tokenValues}
-                  usedTokens={p.usedTokens}
-                  numberLine={state.activeRound.numberLine}
-                  playerCount={state.players.length}
-                  initialChoice={existing?.choice ?? ''}
-                  initialToken={existing?.token ?? null}
-                  onSubmit={(choice, token) =>
-                    controller.submitLocalBets([{ playerId: p.id, choice, token }])
-                  }
-                />
-              );
-            }}
-            renderMulti={(seat, onDone) => {
-              const p = state.players.find((x) => x.id === seat.id)!;
-              const existing = state.activeRound.bets[seat.id];
-              return (
-                <PlayerBetTray
-                  playerName={p.name}
-                  mode={state.activeRound.mode!}
-                  tokenValues={state.config.tokenValues}
-                  usedTokens={p.usedTokens}
-                  numberLine={state.activeRound.numberLine}
-                  playerCount={state.players.length}
-                  initialChoice={existing?.choice ?? ''}
-                  initialToken={existing?.token ?? null}
-                  onSubmit={(choice, token) => {
-                    controller.submitLocalBets([{ playerId: p.id, choice, token }]);
-                    onDone();
-                  }}
-                />
-              );
-            }}
-          />
-        </>
-      )}
-
-      {state.phase === 'reveal' && state.activeRound.outcomes && (
-        <HostRevealBoard
-          round={state.round}
-          totalRounds={state.config.totalRounds}
-          correctAnswer={state.activeRound.correctAnswer ?? ''}
-          players={state.players}
-          outcomes={state.activeRound.outcomes}
-          onToggleOverride={(pid) => controller.toggleOverride(pid)}
-          onShowSyncQr={() => openSyncQr(`Round ${state.round} Reveal QR`)}
-          onCommit={() => controller.commitRound()}
-        />
-      )}
+      {state.phase === 'reveal' &&
+        state.activeRound.outcomes &&
+        wrapTableBoard(
+          <HostRevealBoard
+            round={state.round}
+            totalRounds={state.config.totalRounds}
+            correctAnswer={state.activeRound.correctAnswer ?? ''}
+            players={state.players}
+            outcomes={state.activeRound.outcomes}
+            onToggleOverride={(pid) => controller.toggleOverride(pid)}
+            onShowSyncQr={() => openSyncQr(`Round ${state.round} Reveal QR`)}
+            onCommit={() => controller.commitRound()}
+          />,
+        )}
 
       {state.phase === 'finished' && (
         <StandingsCard
@@ -402,8 +441,8 @@ export function HostView({ initialState, onExit }: HostViewProps) {
       <QrDisplayModal
         open={view.pairingStep === 'show_offer' && Boolean(view.pendingPairing)}
         title="Pair WebRTC Device (1/2)"
-        subtitle="Have the player scan this Offer QR on their phone, then tap Step 2 below."
-        value={view.pendingPairing?.offerToken ?? ''}
+        subtitle="Have the player scan this QR with their phone camera (or in-app) to open and join, then tap Step 2 below."
+        value={view.pendingPairing?.offerQrValue ?? ''}
         onClose={() => controller.cancelWebRtcPairing()}
         primaryActionLabel="Step 2: Scan Answer QR"
         onPrimaryAction={() => controller.openAnswerScanner()}
@@ -432,7 +471,7 @@ export function HostView({ initialState, onExit }: HostViewProps) {
       <QrDisplayModal
         open={Boolean(syncQr)}
         title={syncQr?.title ?? ''}
-        subtitle="Optional group-scannable snapshot — any player can scan to sync scores, tokens, and Number Line slots."
+        subtitle="Scan with a phone camera (opens the app + Room Code) or in-app to sync scores, tokens, and Number Line slots."
         value={syncQr?.value ?? ''}
         onClose={() => setSyncQr(null)}
       />

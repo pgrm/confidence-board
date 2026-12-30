@@ -18,6 +18,7 @@ import {
   type RoundMode,
 } from '../engine/types';
 import { base64UrlToBytes, bytesToBase64Url, decodeUtf8Fatal, encodeUtf8 } from './base64url';
+import { extractRpcToken } from './qrLink';
 
 export { SDP_QR_PREFIX, compressSdp, decompressSdp } from './sdpCodec';
 
@@ -577,7 +578,7 @@ export function decodeRpcQr(raw: string): ClientRpc | HostSnapshot {
   if (typeof raw !== 'string') {
     throw new Error('Not a Confidence Board RPC code.');
   }
-  const trimmed = raw.trim();
+  const trimmed = extractRpcToken(raw) ?? raw.trim();
   if (!trimmed.startsWith(RPC_QR_PREFIX)) {
     throw new Error('Not a Confidence Board RPC code (expected E1: prefix).');
   }

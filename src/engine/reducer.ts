@@ -103,17 +103,7 @@ function validateBetChoice(state: RoomState, choice: string): { valid: boolean; 
   return { valid: true, normalized: normChoice };
 }
 
-export function createInitialRoom(
-  hostName: string,
-  hostColor: string = PLAYER_COLORS[0],
-  config?: Partial<RoomConfig>,
-  now: number = Date.now(),
-  idGen: (prefix: string, len?: number) => string = randomId,
-): RoomState {
-  const roomId = idGen('', 6);
-  const hostDeviceId = idGen('d', 6);
-  const hostPlayerId = idGen('p', 6);
-
+function resolveRoomConfig(config?: Partial<RoomConfig>): RoomConfig {
   const tokenValues = config?.tokenValues?.length
     ? Array.from(
         new Set(
@@ -126,6 +116,20 @@ export function createInitialRoom(
     config?.totalRounds && config.totalRounds > 0
       ? Math.min(config.totalRounds, effectiveTokens.length)
       : Math.min(DEFAULT_TOTAL_ROUNDS, effectiveTokens.length);
+  return { totalRounds, tokenValues: effectiveTokens };
+}
+
+export function createInitialRoom(
+  hostName: string,
+  hostColor: string = PLAYER_COLORS[0],
+  config?: Partial<RoomConfig>,
+  now: number = Date.now(),
+  idGen: (prefix: string, len?: number) => string = randomId,
+): RoomState {
+  const roomId = idGen('', 6);
+  const hostDeviceId = idGen('d', 6);
+  const hostPlayerId = idGen('p', 6);
+  const resolvedConfig = resolveRoomConfig(config);
 
   const hostDevice: Device = {
     id: hostDeviceId,
@@ -153,13 +157,56 @@ export function createInitialRoom(
     roomId,
     rev: 1,
     hostDeviceId,
-    config: { totalRounds, tokenValues: effectiveTokens },
+    displayOnly: false,
+    config: resolvedConfig,
     round: 0,
     readerCursor: 0,
     phase: 'lobby',
     devices: { [hostDeviceId]: hostDevice },
     deviceSecrets: {},
     players: [hostPlayer],
+    activeRound: emptyActiveRound(null),
+    history: [],
+    processedSeqs: {},
+  };
+}
+
+/**
+ * Creates a dedicated Table Display Only room (e.g., iPad in center of table).
+ * Permanently disallows local Host seats and Take Over actions.
+ */
+export function createDisplayOnlyRoom(
+  config?: Partial<RoomConfig>,
+  now: number = Date.now(),
+  idGen: (prefix: string, len?: number) => string = randomId,
+): RoomState {
+  const roomId = idGen('', 6);
+  const hostDeviceId = idGen('d', 6);
+  const resolvedConfig = resolveRoomConfig(config);
+
+  const hostDevice: Device = {
+    id: hostDeviceId,
+    label: 'Table Display',
+    transport: 'host_local',
+    isHost: true,
+    lockedSeats: true,
+    connected: true,
+    lastSeenAt: now,
+  };
+
+  return {
+    v: 1,
+    roomId,
+    rev: 1,
+    hostDeviceId,
+    displayOnly: true,
+    config: resolvedConfig,
+    round: 0,
+    readerCursor: 0,
+    phase: 'lobby',
+    devices: { [hostDeviceId]: hostDevice },
+    deviceSecrets: {},
+    players: [],
     activeRound: emptyActiveRound(null),
     history: [],
     processedSeqs: {},
@@ -211,6 +258,7 @@ export function addHostLocalPlayer(
   color?: string,
   idGen: (prefix: string, len?: number) => string = randomId,
 ): RoomState {
+  if (state.displayOnly) return state;
   if (state.players.length >= MAX_PLAYERS_PER_ROOM) return state;
   const cleanName =
     typeof name === 'string' ? truncateCodePoints(name.trim(), MAX_NAME_LENGTH).trim() : '';
@@ -233,6 +281,7 @@ export function addHostLocalPlayer(
 }
 
 export function removeHostLocalPlayer(state: RoomState, playerId: string): RoomState {
+  if (state.displayOnly) return state;
   if (state.phase !== 'lobby') return state;
   if (state.players.length <= 1) return state;
   const target = state.players.find((p) => p.id === playerId);
@@ -248,6 +297,7 @@ export function removeHostLocalPlayer(state: RoomState, playerId: string): RoomS
  * (e.g., dead battery), preserving all tokens, score, and current round entries.
  */
 export function takeOverPlayerOnHost(state: RoomState, playerId: string): RoomState {
+  if (state.displayOnly) return state;
   const idx = state.players.findIndex((p) => p.id === playerId);
   if (idx === -1) return state;
   const player = state.players[idx]!;

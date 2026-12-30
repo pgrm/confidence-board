@@ -573,4 +573,79 @@ describe('PlayerController deep module', () => {
     expect(player.ingestHostSyncQr(encodeRpcQr(staleLower))).toMatch(/older/i);
     player.dispose();
   });
+
+  it('wraps Host Offer & Sync QRs as deep-link URLs when getBaseUrl is provided and enforces displayOnly invariants', async () => {
+    const storage = createMemoryStorage();
+    const { factory, peers } = createFakePeerFactory();
+    const base = 'https://pgrm.github.io/confidence-board/';
+    const { createDisplayOnlyRoom } = await import('../src/engine/reducer');
+    const host = new HostController(createDisplayOnlyRoom(), {
+      storage,
+      peers: factory,
+      getBaseUrl: () => base,
+    });
+    const roomId = host.getViewSnapshot().state.roomId;
+
+    // Display-only blocks local seat add/remove/takeover
+    expect(host.addLocalPlayer('Sneaky')).toBe(false);
+    expect(host.getViewSnapshot().state.players).toEqual([]);
+
+    const syncUrl = host.encodeSyncQr();
+    expect(syncUrl.startsWith(`${base}#e=E1:`)).toBe(true);
+
+    await host.startWebRtcPairing();
+    const pending = host.getViewSnapshot().pendingPairing!;
+    expect(pending.offerToken).toBe('W1:FAKEOFFER');
+    expect(pending.offerQrValue).toBe(`${base}#r=${roomId}&w=W1:FAKEOFFER`);
+
+    await host.acceptPairingAnswer('W1:ANS');
+    peers[0]!.simulateOpen();
+    peers[0]!.simulateMessage({
+      v: 1,
+      roomId,
+      deviceId: 'd_dana',
+      seq: 1,
+      authToken: 'secret_dana_1234',
+      type: 'JOIN_DEVICE',
+      transport: 'webrtc',
+      label: 'Dana',
+      players: [{ id: 'p_dana', name: 'Dana', color: '#10b981' }],
+    });
+    expect(host.getViewSnapshot().state.players).toHaveLength(1);
+    host.takeOverPlayer('p_dana');
+    expect(host.getViewSnapshot().state.players[0]!.deviceId).toBe('d_dana');
+    host.dispose();
+  });
+
+  it('PlayerController extracts roomId from deep-link Offer URL, rejects mismatched rooms, and handles pendingOffer', async () => {
+    const storage = createMemoryStorage();
+    const { factory } = createFakePeerFactory();
+    const player = new PlayerController(createDefaultPlayerSession(), { storage, peers: factory });
+
+    // Pending offer pre-fills roomId & acceptPendingOffer produces Answer QR
+    player.setPendingOffer({ token: 'W1:FAKEOFFER', roomId: 'k7m2p9' });
+    expect(player.getViewSnapshot().session.roomId).toBe('K7M2P9');
+    expect(player.getViewSnapshot().pendingOffer).toEqual({
+      token: 'W1:FAKEOFFER',
+      roomId: 'K7M2P9',
+    });
+
+    const err = await player.acceptPendingOffer();
+    expect(err).toBeNull();
+    expect(player.getViewSnapshot().pendingOffer).toBeNull();
+    expect(player.getViewSnapshot().answerQrToken).toBe('W1:FAKEANSWER');
+
+    // Direct acceptOfferQr with deep-link URL for a different room while joined -> rejected
+    const joinedPlayer = new PlayerController(
+      { ...createDefaultPlayerSession(), joined: true, roomId: 'AAA111' },
+      { storage, peers: factory },
+    );
+    const mismatch = await joinedPlayer.acceptOfferQr(
+      'https://pgrm.github.io/confidence-board/#r=ZZZ999&w=W1:FAKEOFFER',
+    );
+    expect(mismatch).toMatch(/ZZZ999/);
+    expect(mismatch).toMatch(/AAA111/);
+    player.dispose();
+    joinedPlayer.dispose();
+  });
 });

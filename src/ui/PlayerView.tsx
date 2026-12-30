@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { PlayerSession } from '../protocol/storage';
 import type { QrPayload } from '../session/deps';
 import { usePlayerController } from '../session/hooks';
@@ -13,12 +13,26 @@ import { NumberLineBoard } from './shared/NumberLineBoard';
 import { SeatInputSection } from './shared/SeatInputSection';
 import { StandingsCard } from './shared/StandingsCard';
 
+export interface IncomingPlayerInvite {
+  id: number;
+  kind: 'offer' | 'rpc';
+  token: string;
+  roomId?: string;
+}
+
 interface PlayerViewProps {
   initialSession: PlayerSession;
+  incomingInvite?: IncomingPlayerInvite | null;
+  onInviteConsumed?: () => void;
   onExit: () => void;
 }
 
-export function PlayerView({ initialSession, onExit }: PlayerViewProps) {
+export function PlayerView({
+  initialSession,
+  incomingInvite = null,
+  onInviteConsumed,
+  onExit,
+}: PlayerViewProps) {
   const { controller, view } = usePlayerController(initialSession);
   const {
     session,
@@ -39,6 +53,30 @@ export function PlayerView({ initialSession, onExit }: PlayerViewProps) {
   const [scanSyncOpen, setScanSyncOpen] = useState(false);
   const [scanOfferOpen, setScanOfferOpen] = useState(false);
   const [rpcQrModal, setRpcQrModal] = useState<QrPayload | null>(null);
+  const lastHandledInviteIdRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!incomingInvite) return;
+    if (lastHandledInviteIdRef.current === incomingInvite.id) return;
+    lastHandledInviteIdRef.current = incomingInvite.id;
+
+    const currentSession = controller.getViewSnapshot().session;
+    if (!currentSession.joined) {
+      if (incomingInvite.kind === 'offer') {
+        controller.setPendingOffer({
+          token: incomingInvite.token,
+          roomId: incomingInvite.roomId,
+        });
+      } else {
+        controller.ingestHostSyncQr(incomingInvite.token);
+      }
+    } else if (incomingInvite.kind === 'offer') {
+      void controller.acceptOfferQr(incomingInvite.token, incomingInvite.roomId);
+    } else {
+      controller.ingestHostSyncQr(incomingInvite.token);
+    }
+    onInviteConsumed?.();
+  }, [incomingInvite, controller, onInviteConsumed]);
 
   const handleLeave = () => {
     controller.leaveAndClear();
@@ -46,10 +84,6 @@ export function PlayerView({ initialSession, onExit }: PlayerViewProps) {
   };
 
   const openWebRtcScanner = () => {
-    if (!session.roomId.trim()) {
-      setScanSyncOpen(true);
-      return;
-    }
     setScanOfferOpen(true);
   };
 
@@ -67,6 +101,12 @@ export function PlayerView({ initialSession, onExit }: PlayerViewProps) {
         <PlayerLobby
           roomId={session.roomId}
           seats={session.seats}
+          pendingOfferRoomId={
+            view.pendingOffer ? view.pendingOffer.roomId ?? session.roomId : null
+          }
+          onAcceptPendingOffer={() => {
+            void controller.acceptPendingOffer();
+          }}
           bannerSlot={
             <AlertBanner banner={view.banner} onDismiss={() => controller.dismissBanner()} />
           }

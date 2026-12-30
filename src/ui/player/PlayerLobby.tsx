@@ -6,6 +6,8 @@ interface PlayerLobbyProps {
   roomId: string;
   seats: PlayerSeatDraft[];
   bannerSlot?: React.ReactNode;
+  pendingOfferRoomId?: string | null;
+  onAcceptPendingOffer?: () => void;
   onBack: () => void;
   onChangeRoomId: (roomId: string) => void;
   onScanRoomQr: () => void;
@@ -20,6 +22,8 @@ export function PlayerLobby({
   roomId,
   seats,
   bannerSlot,
+  pendingOfferRoomId = null,
+  onAcceptPendingOffer,
   onBack,
   onChangeRoomId,
   onScanRoomQr,
@@ -29,6 +33,7 @@ export function PlayerLobby({
   onJoinQr,
   onJoinWebRtc,
 }: PlayerLobbyProps) {
+  const hasPendingOffer = pendingOfferRoomId !== null;
   return (
     <div className="card">
       <div className="row-between">
@@ -105,15 +110,35 @@ export function PlayerLobby({
         ))}
       </div>
 
+      {hasPendingOffer && (
+        <div className="alert alert-success" role="status">
+          Wi-Fi Offer loaded for Room <strong>{pendingOfferRoomId || roomId || 'table'}</strong> —
+          enter your name(s) below and tap <strong>Generate Answer QR</strong>.
+        </div>
+      )}
+
       {bannerSlot}
 
       <div className="stack">
-        <button type="button" className="btn-primary btn-block" onClick={onJoinQr}>
-          Join via QR-RPC (Works Anywhere Offline)
-        </button>
-        <button type="button" className="btn-block" onClick={onJoinWebRtc}>
-          Join via Local Wi-Fi WebRTC (Scan Offer QR)
-        </button>
+        {hasPendingOffer && onAcceptPendingOffer ? (
+          <>
+            <button type="button" className="btn-primary btn-block" onClick={onAcceptPendingOffer}>
+              Generate Answer QR (Step 2/2)
+            </button>
+            <button type="button" className="btn-block" onClick={onJoinQr}>
+              Join via QR-RPC Instead
+            </button>
+          </>
+        ) : (
+          <>
+            <button type="button" className="btn-primary btn-block" onClick={onJoinQr}>
+              Join via QR-RPC (Works Anywhere Offline)
+            </button>
+            <button type="button" className="btn-block" onClick={onJoinWebRtc}>
+              Join via Local Wi-Fi WebRTC (Scan Offer QR)
+            </button>
+          </>
+        )}
       </div>
     </div>
   );

@@ -1,5 +1,5 @@
 import { StrictMode } from 'react';
-import { render, screen, within } from '@testing-library/react';
+import { act, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it } from 'vitest';
 import { App } from '../src/App';
@@ -7,12 +7,34 @@ import {
   addHostLocalPlayer,
   applyClientRpc,
   buildHostSnapshot,
+  createDisplayOnlyRoom,
   createInitialRoom,
   startGame,
 } from '../src/engine/reducer';
+import { encodeRpcQr } from '../src/protocol/qrCodec';
+import { buildOfferQrLink, buildSyncQrLink } from '../src/protocol/qrLink';
+import { compressSdp } from '../src/protocol/sdpCodec';
 import { saveHostState, savePlayerSession } from '../src/protocol/storage';
 import { createDefaultPlayerSession } from '../src/session/playerController';
 import { QrScanModal } from '../src/ui/QrModal';
+
+const SAMPLE_OFFER_SDP = [
+  'v=0',
+  'o=- 123456789 2 IN IP4 127.0.0.1',
+  's=-',
+  't=0 0',
+  'a=group:BUNDLE 0',
+  'm=application 9 UDP/DTLS/SCTP webrtc-datachannel',
+  'c=IN IP4 0.0.0.0',
+  'a=ice-ufrag:AbCd1234',
+  'a=ice-pwd:EfGh5678IjKl9012MnOp3456',
+  'a=fingerprint:sha-256 00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF',
+  'a=setup:actpass',
+  'a=mid:0',
+  'a=sctp-port:5000',
+  'a=candidate:1 1 udp 2122260223 192.168.1.42 54321 typ host',
+  'a=end-of-candidates',
+].join('\r\n') + '\r\n';
 
 describe('UI integration flows', () => {
   it('runs Host full True/False round with Friendship Override and commits score', async () => {
@@ -198,5 +220,141 @@ describe('UI integration flows', () => {
     await user.type(within(dialog).getByPlaceholderText(/Paste E1/), 'BAD');
     await user.click(within(dialog).getByRole('button', { name: 'Submit Code' }));
     expect(within(dialog).getByRole('alert')).toHaveTextContent('Rejected code');
+  });
+
+  it('launches Table Display Only mode with 0 players, no local seats/Take Over, and Wake Lock toggle', async () => {
+    const user = userEvent.setup();
+    const releaseMock = async () => {};
+    const requestMock = async () => ({
+      released: false,
+      release: releaseMock,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    });
+    Object.defineProperty(navigator, 'wakeLock', {
+      configurable: true,
+      value: { request: requestMock },
+    });
+
+    try {
+      render(<App />);
+      await user.click(screen.getByRole('button', { name: 'Launch Table Display' }));
+
+      expect(screen.getByText('Table Display')).toBeInTheDocument();
+      expect(screen.getByText('Players (0)')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /Start Game \(0 Players\)/ })).toBeDisabled();
+      expect(
+        screen.queryByPlaceholderText('Add local player on Host phone...'),
+      ).not.toBeInTheDocument();
+
+      const awakeBtn = screen.getByRole('button', { name: 'Keep Awake: Off' });
+      await user.click(awakeBtn);
+      expect(screen.getByRole('button', { name: 'Keep Awake: On' })).toHaveAttribute(
+        'aria-pressed',
+        'true',
+      );
+
+      // Register a remote player and check Seats drawer has NO Take Over & NO Add Local form
+      await user.click(screen.getByRole('button', { name: 'Seats & Sync' }));
+      expect(screen.queryByRole('button', { name: 'Take Over' })).not.toBeInTheDocument();
+      expect(screen.queryByPlaceholderText('Player name')).not.toBeInTheDocument();
+      await user.click(screen.getByRole('button', { name: 'End / Exit Table' }));
+
+      // Seed a displayOnly room with 1 remote player and confirm Take Over stays hidden
+      let displayRoom = createDisplayOnlyRoom();
+      displayRoom = applyClientRpc(displayRoom, {
+        v: 1,
+        roomId: displayRoom.roomId,
+        deviceId: 'd_dana',
+        seq: 1,
+        authToken: 'secret_dana_1234',
+        type: 'JOIN_DEVICE',
+        transport: 'qr',
+        label: 'Dana',
+        players: [{ id: 'p_dana', name: 'Dana', color: '#10b981' }],
+      }).state;
+      displayRoom = startGame(displayRoom);
+      saveHostState(displayRoom);
+
+      render(<App />);
+      expect(screen.getByText(`Table Display Room ${displayRoom.roomId}`)).toBeInTheDocument();
+      await user.click(screen.getByRole('button', { name: 'Resume' }));
+      expect(screen.getByRole('complementary', { name: 'Live Scoreboard' })).toBeInTheDocument();
+      await user.click(screen.getByRole('button', { name: 'Seats & Sync' }));
+      expect(screen.queryByRole('button', { name: 'Take Over' })).not.toBeInTheDocument();
+    } finally {
+      Reflect.deleteProperty(navigator, 'wakeLock');
+    }
+  });
+
+  it('routes native-camera deep-link QR hashes for fresh, same-room returning, and conflicting sessions', async () => {
+    const user = userEvent.setup();
+    const offerToken = compressSdp({ type: 'offer', sdp: SAMPLE_OFFER_SDP });
+    const base = `${window.location.origin}${window.location.pathname}`;
+
+    // 1. Fresh player opens Offer deep link -> Lobby with prefilled room, hash cleared, Generate Answer QR CTA
+    const offerLink = buildOfferQrLink('ROOM1A', offerToken, base);
+    window.history.replaceState(null, '', offerLink.slice(window.location.origin.length));
+    const first = render(<App />);
+    expect(window.location.hash).toBe('');
+    expect(screen.getByDisplayValue('ROOM1A')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Generate Answer QR (Step 2/2)' })).toBeInTheDocument();
+    first.unmount();
+    localStorage.clear();
+
+    // 2. Fresh player opens Sync deep link -> Lobby with prefilled room
+    let host = createInitialRoom('Alice');
+    const syncToken = encodeRpcQr(buildHostSnapshot(host));
+    const syncLink = buildSyncQrLink(syncToken, base);
+    window.history.replaceState(null, '', syncLink.slice(window.location.origin.length));
+    const second = render(<App />);
+    expect(screen.getByDisplayValue(host.roomId)).toBeInTheDocument();
+    expect(screen.getByText(/Synced! Round Lobby/i)).toBeInTheDocument();
+    second.unmount();
+    localStorage.clear();
+
+    // 3. Returning player for SAME room opens Sync deep link -> auto-syncs into active game
+    const returning = createDefaultPlayerSession();
+    returning.roomId = host.roomId;
+    returning.joined = true;
+    returning.seats[0]!.name = 'Bob';
+    host = applyClientRpc(host, {
+      v: 1,
+      roomId: host.roomId,
+      deviceId: returning.deviceId,
+      seq: 1,
+      authToken: returning.authToken,
+      type: 'JOIN_DEVICE',
+      transport: 'qr',
+      label: 'Bob',
+      players: [{ id: returning.seats[0]!.id, name: 'Bob', color: returning.seats[0]!.color }],
+    }).state;
+    host = startGame(host);
+    savePlayerSession(returning);
+    const activeSyncLink = buildSyncQrLink(encodeRpcQr(buildHostSnapshot(host)), base);
+    window.history.replaceState(null, '', activeSyncLink.slice(window.location.origin.length));
+    const third = render(<App />);
+    expect(screen.getByText(host.roomId)).toBeInTheDocument();
+    expect(screen.getByText(/Synced! Round 1/i)).toBeInTheDocument();
+    third.unmount();
+
+    // 4. Existing player for DIFFERENT room opens Offer link -> confirmation prompt
+    const otherOfferLink = buildOfferQrLink('OTHER9', offerToken, base);
+    window.history.replaceState(null, '', otherOfferLink.slice(window.location.origin.length));
+    render(<App />);
+    expect(screen.getByText('Invite link detected for Room OTHER9')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Keep Current Session' }));
+    expect(screen.queryByText('Invite link detected for Room OTHER9')).not.toBeInTheDocument();
+    expect(screen.getByText('Resume Saved Session')).toBeInTheDocument();
+
+    // Trigger again via hashchange and confirm switch
+    await act(async () => {
+      window.history.replaceState(null, '', otherOfferLink.slice(window.location.origin.length));
+      window.dispatchEvent(new HashChangeEvent('hashchange'));
+    });
+    expect(await screen.findByText('Invite link detected for Room OTHER9')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Switch to Room OTHER9' }));
+    expect(screen.getByDisplayValue('OTHER9')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Generate Answer QR (Step 2/2)' })).toBeInTheDocument();
   });
 });

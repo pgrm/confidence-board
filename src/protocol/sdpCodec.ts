@@ -1,4 +1,5 @@
 import { base64UrlToBytes, bytesToBase64Url, decodeUtf8Fatal, encodeUtf8 } from './base64url';
+import { extractOfferPayload } from './qrLink';
 
 export const SDP_QR_PREFIX = 'W1:';
 const MAX_SDP_QR_LENGTH = 4096;
@@ -217,7 +218,7 @@ export function decompressSdp(encoded: string): RTCSessionDescriptionInit {
   if (typeof encoded !== 'string') {
     throw new Error('Not a WebRTC pairing QR code.');
   }
-  const trimmed = encoded.trim();
+  const trimmed = extractOfferPayload(encoded)?.token ?? encoded.trim();
   if (!trimmed.startsWith(SDP_QR_PREFIX)) {
     throw new Error('Not a WebRTC pairing QR code (expected W1: prefix).');
   }

@@ -32,6 +32,7 @@ import {
   type RoundMode,
 } from '../engine/types';
 import { decodeRpcQr, encodeRpcQr, isClientRpc } from '../protocol/qrCodec';
+import { buildOfferQrLink, buildSyncQrLink } from '../protocol/qrLink';
 import { clearHostState, saveHostState } from '../protocol/storage';
 import {
   defaultSessionDeps,
@@ -43,7 +44,7 @@ import {
 export interface HostViewSnapshot {
   state: RoomState;
   banner: Banner | null;
-  pendingPairing: { offerToken: string; slotId: string } | null;
+  pendingPairing: { offerToken: string; offerQrValue: string; slotId: string } | null;
   pairingStep: 'idle' | 'show_offer' | 'scan_answer' | 'connecting';
   hostLocalPlayers: Player[];
   readerPlayer: Player | null;
@@ -129,7 +130,13 @@ export class HostController {
       state: s,
       banner: this.banner,
       pendingPairing: activePending
-        ? { offerToken: activePending.offerToken, slotId: activePending.slotId }
+        ? {
+            offerToken: activePending.offerToken,
+            offerQrValue: activePending.offerToken
+              ? buildOfferQrLink(s.roomId, activePending.offerToken, this.deps.getBaseUrl())
+              : '',
+            slotId: activePending.slotId,
+          }
         : null,
       pairingStep: activePending ? activePending.step : 'idle',
       hostLocalPlayers,
@@ -189,6 +196,7 @@ export class HostController {
   // ---------------------------------------------------------------------------
 
   addLocalPlayer(name: string, color?: string): boolean {
+    if (this.state.displayOnly) return false;
     const nextColor = color ?? PLAYER_COLORS[this.state.players.length % PLAYER_COLORS.length]!;
     const next = addHostLocalPlayer(this.state, name, nextColor, this.deps.ids.nextId);
     if (next === this.state) return false;
@@ -197,10 +205,12 @@ export class HostController {
   }
 
   removeLocalPlayer(playerId: string): void {
+    if (this.state.displayOnly) return;
     this.setState(removeHostLocalPlayer(this.state, playerId));
   }
 
   takeOverPlayer(playerId: string): void {
+    if (this.state.displayOnly) return;
     const player = this.state.players.find((p) => p.id === playerId);
     const next = takeOverPlayerOnHost(this.state, playerId);
     if (next === this.state) return;
@@ -429,7 +439,7 @@ export class HostController {
   }
 
   encodeSyncQr(): string {
-    return encodeRpcQr(buildHostSnapshot(this.state));
+    return buildSyncQrLink(encodeRpcQr(buildHostSnapshot(this.state)), this.deps.getBaseUrl());
   }
 
   // ---------------------------------------------------------------------------

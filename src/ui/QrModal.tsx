@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import QRCode from 'qrcode';
 import jsQR from 'jsqr';
+import { isDeepLinkUrl, parseQrLinkOrToken } from '../protocol/qrLink';
 
 interface QrDisplayModalProps {
   open: boolean;
@@ -80,11 +81,16 @@ export function QrDisplayModal({
     }
   };
 
-  const encodingLabel = value.startsWith('W1:')
-    ? 'Compressed WebRTC pairing SDP (not encrypted)'
-    : value.startsWith('E1:')
-      ? 'Obfuscated anti-peek encoding (not cryptographic encryption)'
-      : 'QR payload';
+  const parsedLink = isDeepLinkUrl(value) ? parseQrLinkOrToken(value) : null;
+  const encodingLabel = parsedLink
+    ? parsedLink.kind === 'offer'
+      ? 'Deep-link URL + compressed WebRTC pairing SDP (scan with phone camera or in-app)'
+      : 'Deep-link URL + table snapshot (scan with phone camera or in-app)'
+    : value.startsWith('W1:')
+      ? 'Compressed WebRTC pairing SDP (not encrypted)'
+      : value.startsWith('E1:')
+        ? 'Obfuscated anti-peek encoding (not cryptographic encryption)'
+        : 'QR payload';
 
   return (
     <dialog
@@ -394,7 +400,7 @@ export function QrScanModal({ open, title, subtitle, onScan, onClose }: QrScanMo
           <form id={manualFormId} onSubmit={handleManualSubmit} className="stack">
             <textarea
               rows={3}
-              placeholder="Paste E1:... or W1:... code"
+              placeholder="Paste E1:..., W1:..., or https://... invite link"
               value={manualText}
               onChange={(e) => setManualText(e.target.value)}
             />
