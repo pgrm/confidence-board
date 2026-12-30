@@ -12,9 +12,49 @@ import {
 } from '../engine/types';
 import { isHostSnapshot } from './qrCodec';
 
-export const HOST_STATE_KEY = 'cb_host_state_v1';
-export const PLAYER_SESSION_KEY = 'cb_player_session_v1';
-export const THEME_KEY = 'cb_theme_v1';
+const BASE_HOST_STATE_KEY = 'cb_host_state_v1';
+const BASE_PLAYER_SESSION_KEY = 'cb_player_session_v1';
+const BASE_THEME_KEY = 'cb_theme_v1';
+
+const PREVIEW_PR_RE = /^[1-9]\d*$/;
+const PREVIEW_SHA_RE = /^[0-9a-f]{7,40}$/i;
+
+export function parsePreviewPrNumber(raw?: string | null): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  return PREVIEW_PR_RE.test(trimmed) ? trimmed : null;
+}
+
+export function getPreviewPrNumber(): string | null {
+  return parsePreviewPrNumber(import.meta.env.VITE_PREVIEW_PR);
+}
+
+export function getPreviewSha(): string | null {
+  const raw = import.meta.env.VITE_PREVIEW_SHA;
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  return PREVIEW_SHA_RE.test(trimmed) ? trimmed.slice(0, 7).toLowerCase() : null;
+}
+
+export function resolveStorageKeys(previewPr?: string | null): {
+  hostStateKey: string;
+  playerSessionKey: string;
+  themeKey: string;
+} {
+  const validPr = parsePreviewPrNumber(previewPr);
+  const prefix = validPr ? `pr${validPr}:` : '';
+  return {
+    hostStateKey: `${prefix}${BASE_HOST_STATE_KEY}`,
+    playerSessionKey: `${prefix}${BASE_PLAYER_SESSION_KEY}`,
+    themeKey: BASE_THEME_KEY,
+  };
+}
+
+const resolvedKeys = resolveStorageKeys(getPreviewPrNumber());
+
+export const HOST_STATE_KEY = resolvedKeys.hostStateKey;
+export const PLAYER_SESSION_KEY = resolvedKeys.playerSessionKey;
+export const THEME_KEY = resolvedKeys.themeKey;
 
 export interface StorageAdapter {
   getItem(key: string): string | null;
