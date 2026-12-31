@@ -1153,6 +1153,7 @@ describe('UI integration flows', () => {
           }),
         };
         const reg = {
+          scope: new URL('./', window.location.href).href,
           waiting: null,
           installing,
           update: vi.fn(async () => {}),
@@ -1166,6 +1167,7 @@ describe('UI integration flows', () => {
         };
         const sw = {
           controller,
+          getRegistration: vi.fn(async () => reg),
           getRegistrations: vi.fn(async () => [reg]),
           addEventListener: vi.fn((t: string, fn: EventListener) => {
             if (!listeners.has(t)) listeners.set(t, new Set());
@@ -1183,6 +1185,8 @@ describe('UI integration flows', () => {
       const onFirst = vi.fn();
       const stopFirst = watchServiceWorkerUpdates(onFirst);
       await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
       // Initial claim is suppressed, but flips hasController = true so later updates notify
       for (const fn of firstInstall.listeners.get('controllerchange') ?? []) fn(new Event('controllerchange'));
       expect(onFirst).not.toHaveBeenCalled();
@@ -1196,6 +1200,8 @@ describe('UI integration flows', () => {
       Object.defineProperty(navigator, 'serviceWorker', { configurable: true, value: returning.sw });
       const onReturn = vi.fn();
       const stopReturn = watchServiceWorkerUpdates(onReturn);
+      await Promise.resolve();
+      await Promise.resolve();
       await Promise.resolve();
       for (const fn of returning.regListeners.get('updatefound') ?? []) fn(new Event('updatefound'));
       returning.installing.state = 'installed';

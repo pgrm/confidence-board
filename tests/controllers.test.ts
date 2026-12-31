@@ -1714,7 +1714,7 @@ describe('PlayerController deep module', () => {
     let fallbackRes: ReturnType<typeof p1.updateOwnedProfiles>;
     p1ClientPeer.send = () => false;
     try {
-      fallbackRes = p1.updateOwnedProfiles([{ id: aliceId, name: 'Alice2', color: '#38bdf8' }]);
+      fallbackRes = p1.updateOwnedProfiles([{ id: aliceId, name: 'Alice2', color: '#a78bfa' }]);
     } finally {
       p1ClientPeer.send = origSend;
     }
