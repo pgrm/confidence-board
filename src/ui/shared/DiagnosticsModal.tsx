@@ -35,6 +35,7 @@ export function DiagnosticsModal({
   const [confirmReset, setConfirmReset] = useState(false);
   const [confirmRefresh, setConfirmRefresh] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [refreshError, setRefreshError] = useState<string | null>(null);
   const [prefsReset, setPrefsReset] = useState(false);
 
   useEffect(() => {
@@ -46,6 +47,7 @@ export function DiagnosticsModal({
       setConfirmReset(false);
       setConfirmRefresh(false);
       setRefreshing(false);
+      setRefreshError(null);
       setPrefsReset(false);
       dialog.showModal();
     }
@@ -211,8 +213,12 @@ export function DiagnosticsModal({
                     className="btn-sm btn-primary"
                     disabled={refreshing}
                     onClick={() => {
+                      setRefreshError(null);
                       setRefreshing(true);
-                      void forceRefreshLatestVersion().catch(() => setRefreshing(false));
+                      void forceRefreshLatestVersion().catch((err) => {
+                        setRefreshing(false);
+                        setRefreshError(err instanceof Error ? err.message : 'Unable to reach server — keeping cached app.');
+                      });
                     }}
                   >
                     {refreshing ? 'Refreshing...' : 'Confirm Refresh'}
@@ -221,7 +227,10 @@ export function DiagnosticsModal({
                     type="button"
                     className="btn-sm"
                     disabled={refreshing}
-                    onClick={() => setConfirmRefresh(false)}
+                    onClick={() => {
+                      setRefreshError(null);
+                      setConfirmRefresh(false);
+                    }}
                   >
                     Cancel
                   </button>
@@ -230,7 +239,10 @@ export function DiagnosticsModal({
                 <button
                   type="button"
                   className="btn-sm"
-                  onClick={() => setConfirmRefresh(true)}
+                  onClick={() => {
+                    setRefreshError(null);
+                    setConfirmRefresh(true);
+                  }}
                 >
                   ↻ Force Refresh App
                 </button>
@@ -268,6 +280,11 @@ export function DiagnosticsModal({
               </button>
             )}
           </div>
+          {refreshError && (
+            <div className="alert alert-warn tiny" role="alert">
+              {refreshError}
+            </div>
+          )}
         </div>
       )}
     </dialog>

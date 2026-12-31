@@ -482,4 +482,46 @@ describe('LocalWebRtcPeer direct lifecycle tests', () => {
       }
     }
   });
+
+  it('keeps heartbeat pings running after a transient visibility probe send throw and PONG recovery', () => {
+    vi.useFakeTimers();
+    const origVisDesc = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+    installMockRtc();
+    const statuses: string[] = [];
+    const peer = new LocalWebRtcPeer(
+      { onStatus: (s) => statuses.push(s) },
+      undefined,
+      { disconnectGraceMs: 4000, heartbeatIntervalMs: 5000 },
+    );
+    try {
+      const pc = MockRTCPeerConnection.instances[0]!;
+      const ch = new MockDataChannel('confidence-rpc');
+      ch.readyState = 'open';
+      pc.ondatachannel?.({ channel: ch });
+      ch.onopen?.();
+      expect(statuses).toEqual(['open']);
+
+      Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
+      ch.throwOnSend = true;
+      document.dispatchEvent(new Event('visibilitychange'));
+      expect(statuses).toEqual(['open', 'disconnected']);
+
+      // Channel recovers via inbound PONG -> periodic PING resumes on next interval
+      ch.throwOnSend = false;
+      ch.onmessage?.({ data: JSON.stringify({ v: 1, type: 'PONG' }) });
+      expect(statuses).toEqual(['open', 'disconnected', 'open']);
+
+      const sentBefore = ch.sent.length;
+      vi.advanceTimersByTime(5000);
+      expect(ch.sent.slice(sentBefore).some((s) => JSON.parse(s).type === 'PING')).toBe(true);
+    } finally {
+      peer.close();
+      if (origVisDesc) {
+        Object.defineProperty(document, 'visibilityState', origVisDesc);
+      } else {
+        Reflect.deleteProperty(document, 'visibilityState');
+      }
+      vi.useRealTimers();
+    }
+  });
 });

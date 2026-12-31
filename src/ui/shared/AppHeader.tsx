@@ -9,6 +9,7 @@ interface AppHeaderProps {
   updateAvailable: boolean;
   confirmForceRefresh: boolean;
   refreshing: boolean;
+  refreshError?: string | null;
   theme: ThemePreference;
   onOpenGuide: () => void;
   onOpenDiagnostics: () => void;
@@ -27,6 +28,7 @@ export function AppHeader({
   updateAvailable,
   confirmForceRefresh,
   refreshing,
+  refreshError = null,
   theme,
   onOpenGuide,
   onOpenDiagnostics,
@@ -102,16 +104,19 @@ export function AppHeader({
       </header>
 
       {updateAvailable && !confirmForceRefresh && (
-        <div className="alert alert-warn row-between" role="status" style={{ flexWrap: 'wrap', gap: 8 }}>
-          <span>A newer version of Confidence Board is ready.</span>
-          <button
-            type="button"
-            className="btn-sm btn-primary"
-            disabled={refreshing}
-            onClick={onForceRefresh}
-          >
-            ↻ Refresh Now
-          </button>
+        <div className="alert alert-warn stack" role="status">
+          <div className="row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
+            <span>A newer version of Confidence Board is ready.</span>
+            <button
+              type="button"
+              className="btn-sm btn-primary"
+              disabled={refreshing}
+              onClick={onForceRefresh}
+            >
+              ↻ Refresh Now
+            </button>
+          </div>
+          {refreshError && <span className="tiny" role="alert">{refreshError}</span>}
         </div>
       )}
 
@@ -121,6 +126,7 @@ export function AppHeader({
             Running <strong>v{appVersion}</strong> — clear app cache and force reload the latest
             version? (Keeps saved game &amp; name)
           </span>
+          {refreshError && <span className="tiny" role="alert">{refreshError}</span>}
           <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
             <button
               type="button"

@@ -217,6 +217,7 @@ export function App() {
   const [updateAvailable, setUpdateAvailable] = useState(false);
   const [confirmForceRefresh, setConfirmForceRefresh] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [refreshError, setRefreshError] = useState<string | null>(null);
   const appVersion = getRunningAppVersion();
   const [livePlayerRoomId, setLivePlayerRoomId] = useState<string | null>(null);
   const [theme, setTheme] = useState<ThemePreference>(() => loadThemePreference());
@@ -332,8 +333,12 @@ export function App() {
   }, [previewPr]);
 
   const handleForceRefresh = () => {
+    setRefreshError(null);
     setRefreshing(true);
-    void forceRefreshLatestVersion().catch(() => setRefreshing(false));
+    void forceRefreshLatestVersion().catch((err) => {
+      setRefreshing(false);
+      setRefreshError(err instanceof Error ? err.message : 'Unable to reach server — keeping cached app.');
+    });
   };
 
   const returnHome = () => {
@@ -422,20 +427,13 @@ export function App() {
   return (
     <div className={`app-shell ${isTableDisplay ? 'app-shell-table' : ''}`}>
       <AppHeader
-        offline={offline}
-        swReady={swReady}
-        previewPr={previewPr}
-        previewSha={previewSha}
-        appVersion={appVersion}
-        updateAvailable={updateAvailable}
-        confirmForceRefresh={confirmForceRefresh}
-        refreshing={refreshing}
-        theme={theme}
-        onOpenGuide={() => setGuideOpen(true)}
-        onOpenDiagnostics={() => setDiagOpen(true)}
-        onToggleConfirmRefresh={() => setConfirmForceRefresh((v) => !v)}
+        offline={offline} swReady={swReady} previewPr={previewPr} previewSha={previewSha}
+        appVersion={appVersion} updateAvailable={updateAvailable}
+        confirmForceRefresh={confirmForceRefresh} refreshing={refreshing} refreshError={refreshError}
+        theme={theme} onOpenGuide={() => setGuideOpen(true)} onOpenDiagnostics={() => setDiagOpen(true)}
+        onToggleConfirmRefresh={() => { setRefreshError(null); setConfirmForceRefresh((v) => !v); }}
         onForceRefresh={handleForceRefresh}
-        onCancelRefresh={() => setConfirmForceRefresh(false)}
+        onCancelRefresh={() => { setRefreshError(null); setConfirmForceRefresh(false); }}
         onCycleTheme={cycleTheme}
       />
 

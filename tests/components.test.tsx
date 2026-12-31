@@ -6,7 +6,10 @@ import {
   createInitialRoom,
   setDeviceConnected,
 } from '../src/engine/reducer';
+import { ALL_PLAYER_COLORS, OVERFLOW_PLAYER_COLORS } from '../src/engine/helpers';
 import { PLAYER_COLORS } from '../src/engine/types';
+import { ColorSwatchPicker } from '../src/ui/shared/ColorSwatchPicker';
+import { PlayerConnectionBar } from '../src/ui/player/PlayerConnectionBar';
 import { StandingsCard } from '../src/ui/shared/StandingsCard';
 import { PlayerProfileEditor } from '../src/ui/shared/PlayerProfileEditor';
 import { useWakeLock } from '../src/ui/shared/useWakeLock';
@@ -519,7 +522,85 @@ describe('shared UI components', () => {
     );
     expect(screen.getByText(/Estimate Locked In/)).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: /Show \/ Change Estimate/ }));
+    const estInput = screen.getByPlaceholderText(/384,400/);
+    await user.clear(estInput);
     await user.click(screen.getByRole('button', { name: /Hide Estimate/ }));
     expect(screen.getByText(/Estimate Locked In/)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /Show \/ Change Estimate/ }));
+    expect(screen.getByPlaceholderText(/384,400/)).toHaveValue('4200');
+  });
+
+  it('PlayerConnectionBar renders Keep Awake: Unavailable when enabled but inactive', () => {
+    render(
+      <PlayerConnectionBar
+        roomId="ABC123"
+        isRtcOpen={false}
+        hasSnapshot={false}
+        ownedSeats={[]}
+        wakeLock={{
+          supported: true,
+          enabled: true,
+          active: false,
+          toggle: vi.fn(),
+          setEnabled: vi.fn(),
+        }}
+        onScanSync={vi.fn()}
+        onLeave={vi.fn()}
+      />,
+    );
+    const btn = screen.getByRole('button', { name: 'Keep Awake: Unavailable' });
+    expect(btn).toHaveAttribute('aria-pressed', 'true');
+  });
+
+  it('PlayerLobby keeps the same Table Code input mounted when pendingOfferRoomId clears', () => {
+    const callbacks = {
+      onJoinTable: vi.fn(),
+      onBack: vi.fn(),
+      onChangeRoomId: vi.fn(),
+      onScanJoinQr: vi.fn(),
+      onAddSeat: vi.fn(),
+      onUpdateSeat: vi.fn(),
+      onRemoveSeat: vi.fn(),
+    };
+    const { rerender } = render(
+      <PlayerLobby
+        roomId="K7M2P9"
+        seats={[{ id: 's1', name: 'Alice', color: PLAYER_COLORS[0] }]}
+        pendingOfferRoomId="K7M2P9"
+        {...callbacks}
+      />,
+    );
+    const beforeInput = screen.getByPlaceholderText('e.g. K7M2P9');
+    rerender(
+      <PlayerLobby
+        roomId="K7M2P"
+        seats={[{ id: 's1', name: 'Alice', color: PLAYER_COLORS[0] }]}
+        pendingOfferRoomId={null}
+        {...callbacks}
+      />,
+    );
+    expect(screen.getByPlaceholderText('e.g. K7M2P9')).toBe(beforeInput);
+  });
+
+  it('ColorSwatchPicker renders all 24 colors including overflow palette for >12 players', () => {
+    const selectedOverflow = OVERFLOW_PLAYER_COLORS[0];
+    render(
+      <ColorSwatchPicker
+        selected={selectedOverflow}
+        onChange={vi.fn()}
+        disabledColors={PLAYER_COLORS}
+        ariaPrefix="Pick"
+      />,
+    );
+    const buttons = screen.getAllByRole('button');
+    expect(buttons).toHaveLength(ALL_PLAYER_COLORS.length);
+    expect(screen.getByRole('button', { name: `Pick ${selectedOverflow}` })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    const enabledOthers = buttons.filter(
+      (b) => !b.hasAttribute('disabled') && b.getAttribute('aria-pressed') === 'false',
+    );
+    expect(enabledOthers).toHaveLength(OVERFLOW_PLAYER_COLORS.length - 1);
   });
 });

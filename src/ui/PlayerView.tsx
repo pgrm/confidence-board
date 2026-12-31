@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { formatChoiceLabel, normalizeColor } from '../engine/helpers';
 import { hasOwn } from '../engine/types';
-import { saveUserPreferences } from '../protocol/preferences';
+import { loadUserPreferences, saveUserPreferences } from '../protocol/preferences';
 import { extractOfferPayload } from '../protocol/qrLink';
 import type { PlayerSession } from '../protocol/storage';
 import type { QrPayload } from '../session/deps';
@@ -69,7 +69,22 @@ export function PlayerView({
   const [rpcQrModal, setRpcQrModal] = useState<QrPayload | null>(null);
   const lastHandledInviteIdRef = useRef<number | null>(null);
   const prevRtcOpenRef = useRef(false);
+  const restoredWakeLockRef = useRef(false);
   const wakeLock = useWakeLock(session.joined);
+
+  // Restore saved Keep Awake preference for joined sessions (incl. Offline QR reloads)
+  useEffect(() => {
+    if (!session.joined) {
+      restoredWakeLockRef.current = false;
+      return;
+    }
+    if (!wakeLock.supported || restoredWakeLockRef.current) return;
+    restoredWakeLockRef.current = true;
+    if (loadUserPreferences().wakeLockEnabled) {
+      wakeLock.setEnabled(true);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [session.joined, wakeLock.supported, wakeLock.setEnabled]);
 
   useEffect(() => {
     const activeRtc = session.joined && isRtcOpen;
@@ -437,9 +452,13 @@ export function PlayerView({
               )}
 
               {activePhase === 'bet' && !showWaitingCard && (() => {
-                const lockedRows = snap?.lockedChoices
-                  ? snap.players.filter((p) => hasOwn(snap.lockedChoices!, p.id))
-                  : [];
+                const lockedRows =
+                  snap?.lockedChoices &&
+                  snap.phase === 'bet' &&
+                  snap.round === activeRound &&
+                  (!snap.mode || snap.mode === activeMode)
+                    ? snap.players.filter((p) => hasOwn(snap.lockedChoices!, p.id))
+                    : [];
                 return (
                 <>
                   {lockedRows.length > 0 && (

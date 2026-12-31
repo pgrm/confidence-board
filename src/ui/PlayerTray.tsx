@@ -94,7 +94,14 @@ export function PlayerEstimateTray({
         Lock In Estimate
       </button>
       {isLocked && autoHideOnLock && (
-        <button type="button" className="btn-sm btn-block" onClick={() => setHidden(true)}>
+        <button
+          type="button"
+          className="btn-sm btn-block"
+          onClick={() => {
+            setRaw(initialRaw);
+            setHidden(true);
+          }}
+        >
           🙈 Hide Estimate
         </button>
       )}

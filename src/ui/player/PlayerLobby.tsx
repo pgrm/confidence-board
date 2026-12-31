@@ -56,32 +56,6 @@ export function PlayerLobby({
         </li>
       </ol>
 
-      {!hasPendingOffer && (
-        <>
-          <label className="field">
-            Table Code (from Host screen)
-            <div className="row">
-              <input
-                type="text"
-                placeholder="e.g. K7M2P9"
-                maxLength={6}
-                value={roomId}
-                onChange={(e) => onChangeRoomId(e.target.value)}
-                style={{
-                  fontFamily: 'ui-monospace, monospace',
-                  letterSpacing: '0.14em',
-                  fontWeight: 700,
-                }}
-              />
-              <button type="button" onClick={onScanJoinQr} style={{ whiteSpace: 'nowrap' }}>
-                📷 Scan QR
-              </button>
-            </div>
-          </label>
-          <hr className="divider" />
-        </>
-      )}
-
       <div className="row-between">
         <h3>
           {seats.length === 1 ? 'Your Name & Color' : `Seats on This Phone (${seats.length})`}
@@ -138,34 +112,34 @@ export function PlayerLobby({
         })}
       </div>
 
+      <hr className="divider" />
+      <label className="field">
+        Table Code (from Host screen)
+        <div className="row">
+          <input
+            type="text"
+            placeholder="e.g. K7M2P9"
+            maxLength={6}
+            value={roomId}
+            onChange={(e) => onChangeRoomId(e.target.value)}
+            style={{
+              fontFamily: 'ui-monospace, monospace',
+              letterSpacing: '0.14em',
+              fontWeight: 700,
+            }}
+          />
+          <button type="button" onClick={onScanJoinQr} style={{ whiteSpace: 'nowrap' }}>
+            📷 Scan QR
+          </button>
+        </div>
+      </label>
+
       {hasPendingOffer && (
-        <>
-          <div className="alert alert-success" role="status">
-            Table <strong>{pendingOfferRoomId || roomId}</strong> ready — confirm your name &amp;
-            color above and tap <strong>Join Table</strong>. Live Wi-Fi connects automatically when
-            supported, otherwise it keeps playing with Offline QR.
-          </div>
-          <label className="field">
-            Table Code
-            <div className="row">
-              <input
-                type="text"
-                placeholder="e.g. K7M2P9"
-                maxLength={6}
-                value={roomId}
-                onChange={(e) => onChangeRoomId(e.target.value)}
-                style={{
-                  fontFamily: 'ui-monospace, monospace',
-                  letterSpacing: '0.14em',
-                  fontWeight: 700,
-                }}
-              />
-              <button type="button" onClick={onScanJoinQr} style={{ whiteSpace: 'nowrap' }}>
-                📷 Scan QR
-              </button>
-            </div>
-          </label>
-        </>
+        <div className="alert alert-success" role="status">
+          Table <strong>{pendingOfferRoomId || roomId}</strong> ready — confirm your name &amp;
+          color above and tap <strong>Join Table</strong>. Live Wi-Fi connects automatically when
+          supported, otherwise it keeps playing with Offline QR.
+        </div>
       )}
 
       {bannerSlot}

@@ -411,7 +411,7 @@ export class PlayerController {
       title: 'Show Profile Update QR to Host',
       subtitle: 'Updates your name and color on the Host board.',
       value: encodeRpcQr(rpc),
-      kind: 'join_return',
+      kind: 'rpc',
     };
     this.lastBatchQr = qr;
     this.emit();

@@ -40,6 +40,8 @@ export const OVERFLOW_PLAYER_COLORS = [
   '#ca8a04',
 ] as const;
 
+export const ALL_PLAYER_COLORS: readonly string[] = [...PLAYER_COLORS, ...OVERFLOW_PLAYER_COLORS];
+
 export function normalizeColor(color: string): string {
   return color.toLowerCase();
 }
@@ -55,8 +57,7 @@ export function pickUniqueColor(
   ) {
     return preferred;
   }
-  const palette: readonly string[] = [...PLAYER_COLORS, ...OVERFLOW_PLAYER_COLORS];
-  for (const c of palette) {
+  for (const c of ALL_PLAYER_COLORS) {
     if (!usedColors.has(normalizeColor(c))) return c;
   }
   return PLAYER_COLORS[0];

@@ -58,9 +58,9 @@ export function HostView({ initialState, onOpenDiagnostics, onExit }: HostViewPr
     (d) => !d.isHost && d.transport === 'webrtc' && d.connected,
   );
 
-  // Restore saved Wake Lock preference on Table Display Only mode
+  // Restore saved Wake Lock preference across reloads
   useEffect(() => {
-    if (!wakeLock.supported || !displayOnly) return;
+    if (!wakeLock.supported) return;
     if (loadUserPreferences().wakeLockEnabled) {
       wakeLock.setEnabled(true);
     }

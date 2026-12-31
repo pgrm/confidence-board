@@ -232,7 +232,6 @@ export class LocalWebRtcPeer {
             this.dc.send(PING_PAYLOAD);
           } catch {
             this.clearDisconnectTimer();
-            this.stopHeartbeat();
             this.emitStatus('disconnected');
             return;
           }

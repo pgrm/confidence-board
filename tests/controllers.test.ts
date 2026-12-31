@@ -1709,6 +1709,18 @@ describe('PlayerController deep module', () => {
     expect(p1.getViewSnapshot().ownedSeats[0]!.color).toBe('#f59e0b');
     expect(p1.getViewSnapshot().banner?.kind).toBe('warn');
 
+    // If send() fails while connection still reports open, fallback QR uses kind: 'rpc' (not auto-closed join_return)
+    const origSend = p1ClientPeer.send.bind(p1ClientPeer);
+    let fallbackRes: ReturnType<typeof p1.updateOwnedProfiles>;
+    p1ClientPeer.send = () => false;
+    try {
+      fallbackRes = p1.updateOwnedProfiles([{ id: aliceId, name: 'Alice2', color: '#38bdf8' }]);
+    } finally {
+      p1ClientPeer.send = origSend;
+    }
+    expect(fallbackRes.error).toBeNull();
+    expect(fallbackRes.qr?.kind).toBe('rpc');
+
     host.dispose();
     p1.dispose();
     p2.dispose();

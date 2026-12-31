@@ -1015,24 +1015,35 @@ describe('UI integration flows', () => {
     expect(screen.queryByRole('region', { name: 'Force Refresh Confirmation' })).not.toBeInTheDocument();
     r3.unmount();
 
-    // 3. forceRefreshLatestVersion unregisters SW, clears caches, keeps localStorage & hash
+    // 3. forceRefreshLatestVersion probes reachability, unregisters only this app's SW, deletes only its caches, keeps localStorage & hash
     localStorage.setItem('cb_keep_me', 'yes');
+    const appScope = 'https://pgrm.github.io/confidence-board/';
+    const appCache = `workbox-precache-v2-${appScope}`;
+    const otherCache = 'workbox-precache-v2-https://pgrm.github.io/other-app/';
     const unregister = vi.fn(async () => true);
-    const getRegistrations = vi.fn(async () => [{ unregister }]);
+    const getRegistration = vi.fn(async () => ({ scope: appScope, unregister }));
     const cacheDelete = vi.fn(async () => true);
-    const cacheKeys = vi.fn(async () => ['workbox-precache-v2']);
+    const cacheKeys = vi.fn(async () => [appCache, otherCache]);
     const replaceSpy = vi.fn();
+    const fetchSpy = vi.fn(async () => ({ ok: true, status: 200 }));
 
     const origSwDesc = Object.getOwnPropertyDescriptor(navigator, 'serviceWorker');
+    const origOnLineDesc = Object.getOwnPropertyDescriptor(navigator, 'onLine');
     const origCaches = (globalThis as { caches?: unknown }).caches;
+    const origFetch = (globalThis as { fetch?: unknown }).fetch;
     const origLocation = window.location;
+    Object.defineProperty(navigator, 'onLine', { configurable: true, value: true });
     Object.defineProperty(navigator, 'serviceWorker', {
       configurable: true,
-      value: { getRegistrations },
+      value: { getRegistration },
     });
     Object.defineProperty(globalThis, 'caches', {
       configurable: true,
       value: { keys: cacheKeys, delete: cacheDelete },
+    });
+    Object.defineProperty(globalThis, 'fetch', {
+      configurable: true,
+      value: fetchSpy,
     });
     Object.defineProperty(window, 'location', {
       configurable: true,
@@ -1042,11 +1053,29 @@ describe('UI integration flows', () => {
       },
     });
     try {
+      // Offline keeps SW & caches intact
+      Object.defineProperty(navigator, 'onLine', { configurable: true, value: false });
+      await expect(forceRefreshLatestVersion()).rejects.toThrow(/Offline/i);
+      expect(unregister).not.toHaveBeenCalled();
+      expect(cacheDelete).not.toHaveBeenCalled();
+      expect(replaceSpy).not.toHaveBeenCalled();
+
+      // Failed fetch (HTTP 503) keeps SW & caches intact
+      Object.defineProperty(navigator, 'onLine', { configurable: true, value: true });
+      fetchSpy.mockResolvedValueOnce({ ok: false, status: 503 });
+      await expect(forceRefreshLatestVersion()).rejects.toThrow(/503/);
+      expect(unregister).not.toHaveBeenCalled();
+      expect(cacheDelete).not.toHaveBeenCalled();
+      expect(replaceSpy).not.toHaveBeenCalled();
+
+      // Online + fetch OK unregisters only this app's SW and deletes only its cache
       await forceRefreshLatestVersion();
-      expect(getRegistrations).toHaveBeenCalledTimes(1);
+      expect(getRegistration).toHaveBeenCalledTimes(1);
       expect(unregister).toHaveBeenCalledTimes(1);
       expect(cacheKeys).toHaveBeenCalledTimes(1);
-      expect(cacheDelete).toHaveBeenCalledWith('workbox-precache-v2');
+      expect(cacheDelete).toHaveBeenCalledTimes(1);
+      expect(cacheDelete).toHaveBeenCalledWith(appCache);
+      expect(cacheDelete).not.toHaveBeenCalledWith(otherCache);
       expect(localStorage.getItem('cb_keep_me')).toBe('yes');
       expect(replaceSpy).toHaveBeenCalledTimes(1);
       const nextUrl = String(replaceSpy.mock.calls[0]![0]);
@@ -1055,10 +1084,17 @@ describe('UI integration flows', () => {
     } finally {
       if (origSwDesc) Object.defineProperty(navigator, 'serviceWorker', origSwDesc);
       else Reflect.deleteProperty(navigator, 'serviceWorker');
+      if (origOnLineDesc) Object.defineProperty(navigator, 'onLine', origOnLineDesc);
+      else Reflect.deleteProperty(navigator, 'onLine');
       if (origCaches !== undefined) {
         Object.defineProperty(globalThis, 'caches', { configurable: true, value: origCaches });
       } else {
         Reflect.deleteProperty(globalThis, 'caches');
+      }
+      if (origFetch !== undefined) {
+        Object.defineProperty(globalThis, 'fetch', { configurable: true, value: origFetch });
+      } else {
+        Reflect.deleteProperty(globalThis, 'fetch');
       }
       Object.defineProperty(window, 'location', { configurable: true, value: origLocation });
       localStorage.removeItem('cb_keep_me');
@@ -1147,11 +1183,13 @@ describe('UI integration flows', () => {
       const onFirst = vi.fn();
       const stopFirst = watchServiceWorkerUpdates(onFirst);
       await Promise.resolve();
+      // Initial claim is suppressed, but flips hasController = true so later updates notify
       for (const fn of firstInstall.listeners.get('controllerchange') ?? []) fn(new Event('controllerchange'));
+      expect(onFirst).not.toHaveBeenCalled();
       for (const fn of firstInstall.regListeners.get('updatefound') ?? []) fn(new Event('updatefound'));
       firstInstall.installing.state = 'installed';
       for (const fn of firstInstall.installingListeners.get('statechange') ?? []) fn(new Event('statechange'));
-      expect(onFirst).not.toHaveBeenCalled();
+      expect(onFirst).toHaveBeenCalledTimes(1);
       stopFirst();
 
       const returning = makeSw({});
@@ -1314,6 +1352,74 @@ describe('UI integration flows', () => {
       expect(screen.getByRole('button', { name: '↻ Refresh Now' })).toBeInTheDocument();
     } finally {
       swSpy.mockRestore();
+    }
+  });
+
+  it('restores saved wakeLockEnabled preference on normal Host and Offline QR Player, and hides stale picks after local round advance', async () => {
+    const user = userEvent.setup();
+    const { saveUserPreferences } = await import('../src/protocol/preferences');
+    saveUserPreferences({ wakeLockEnabled: true });
+
+    const origWakeLockDesc = Object.getOwnPropertyDescriptor(navigator, 'wakeLock');
+    const requestMock = vi.fn(async () => ({
+      released: false,
+      release: async () => {},
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    }));
+    Object.defineProperty(navigator, 'wakeLock', {
+      configurable: true,
+      value: { request: requestMock },
+    });
+
+    try {
+      // 1. Normal Host (not displayOnly) restores saved Keep Awake preference
+      const hostView = render(<HostView initialState={createInitialRoom('Alice')} onExit={() => {}} />);
+      expect(await screen.findByRole('button', { name: 'Keep Awake: On' })).toHaveAttribute(
+        'aria-pressed',
+        'true',
+      );
+      hostView.unmount();
+
+      // 2. Offline QR Player restores saved Keep Awake AND hides stale round-1 picks after advancing locally to R2
+      let host = createInitialRoom('Alice');
+      const sess = createDefaultPlayerSession();
+      sess.roomId = host.roomId;
+      sess.joined = true;
+      sess.transport = 'qr';
+      sess.seats = [{ id: 'p_bob', name: 'Bob', color: '#f59e0b' }];
+      host = applyClientRpc(host, {
+        v: 1,
+        roomId: host.roomId,
+        deviceId: sess.deviceId,
+        seq: 1,
+        authToken: sess.authToken,
+        type: 'JOIN_DEVICE',
+        transport: 'qr',
+        label: 'Bob Phone',
+        players: [{ id: 'p_bob', name: 'Bob', color: '#f59e0b' }],
+      }).state;
+      host = startGame(host);
+      host = selectRoundMode(host, 'true_false');
+      host = submitHostLocalBets(host, [
+        { playerId: host.players[0]!.id, choice: 'TRUE', token: 10 },
+      ]);
+      sess.snapshot = buildHostSnapshot(host);
+
+      const playerView = render(<PlayerView initialSession={sess} onExit={() => {}} />);
+      expect(await screen.findByRole('button', { name: 'Keep Awake: On' })).toHaveAttribute(
+        'aria-pressed',
+        'true',
+      );
+      expect(screen.getByText('Table picks (token values hidden)')).toBeInTheDocument();
+
+      await user.click(screen.getByRole('button', { name: /Advance Local Round Counter/ }));
+      expect(screen.queryByText('Table picks (token values hidden)')).not.toBeInTheDocument();
+      playerView.unmount();
+    } finally {
+      if (origWakeLockDesc) Object.defineProperty(navigator, 'wakeLock', origWakeLockDesc);
+      else Reflect.deleteProperty(navigator, 'wakeLock');
+      localStorage.clear();
     }
   });
 });

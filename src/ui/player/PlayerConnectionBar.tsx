@@ -48,7 +48,11 @@ export function PlayerConnectionBar({
               aria-pressed={wakeLock.enabled}
               onClick={wakeLock.toggle}
             >
-              {wakeLock.active ? 'Keep Awake: On' : 'Keep Awake: Off'}
+              {wakeLock.active
+                ? 'Keep Awake: On'
+                : wakeLock.enabled
+                  ? 'Keep Awake: Unavailable'
+                  : 'Keep Awake: Off'}
             </button>
           )}
           {!isRtcOpen && onConnectWifi && (

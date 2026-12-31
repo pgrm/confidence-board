@@ -1,5 +1,4 @@
-import { normalizeColor } from '../../engine/helpers';
-import { PLAYER_COLORS } from '../../engine/types';
+import { ALL_PLAYER_COLORS, normalizeColor } from '../../engine/helpers';
 
 interface ColorSwatchPickerProps {
   selected: string;
@@ -21,7 +20,7 @@ export function ColorSwatchPicker({
 
   return (
     <div className="color-swatches">
-      {PLAYER_COLORS.map((c) => {
+      {ALL_PLAYER_COLORS.map((c) => {
         const norm = normalizeColor(c);
         const isSelected = selectedNorm === norm;
         const isTaken = !isSelected && disabledSet.has(norm);
