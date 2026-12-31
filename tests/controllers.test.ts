@@ -1920,6 +1920,7 @@ describe('PlayerController deep module', () => {
     expect(decodedC1).not.toBeNull();
     expect(decodedC1!.answerToken).toBe(answerToken);
     expect(decodedC1!.joinRpc.type).toBe('JOIN_DEVICE');
+    expect(decodedC1!.joinRpc.profileUpdate).toBe(true);
     expect(decodedC1!.joinRpc.players[0]).toMatchObject({ id: seatId, name: 'Renamed', color: '#a78bfa' });
     expect(p1.getViewSnapshot().lastBatchQr?.value).toBe(editRes.qr!.value);
     expect(p1.getViewSnapshot().lastProfileQr).toBeNull();
@@ -1938,6 +1939,7 @@ describe('PlayerController deep module', () => {
     const decodedJoin = decodeRpcQr(p2Edit.qr!.value);
     expect(isClientRpc(decodedJoin)).toBe(true);
     if (isClientRpc(decodedJoin) && decodedJoin.type === 'JOIN_DEVICE') {
+      expect(decodedJoin.profileUpdate).toBe(true);
       expect(decodedJoin.players[0]).toMatchObject({ id: p2Seat, name: 'OfflineB', color: '#10b981' });
     } else {
       throw new Error('Expected JOIN_DEVICE RPC');
@@ -1993,25 +1995,20 @@ describe('PlayerController deep module', () => {
 
     // 4. Shared 2-seat single-seat update sends ONLY that seat and blocks sibling color collision
     const storage4 = createMemoryStorage();
+    let sharedRoom = createInitialRoom('Host');
     const p4 = new PlayerController(createDefaultPlayerSession(), { storage: storage4, peers: factory });
-    p4.setRoomId('ROOM77');
+    p4.setRoomId(sharedRoom.roomId);
     p4.updateSeatDraft(0, { name: 'One', color: '#f59e0b' });
     p4.addSeatDraft();
     p4.updateSeatDraft(1, { name: 'Two', color: '#10b981' });
-    const p4Sess = p4.getViewSnapshot().session;
-    let sharedRoom = createInitialRoom('Host');
-    sharedRoom = applyClientRpc(sharedRoom, {
-      v: 1,
-      roomId: sharedRoom.roomId,
-      deviceId: p4Sess.deviceId,
-      seq: 1,
-      authToken: p4Sess.authToken,
-      type: 'JOIN_DEVICE',
-      transport: 'qr',
-      label: 'One + Two',
-      players: p4Sess.seats,
-    }).state;
-    p4.ingestHostSyncQr(encodeRpcQr(buildHostSnapshot(sharedRoom)));
+    const joinQr4 = p4.joinViaQr();
+    expect(joinQr4).not.toBeNull();
+    const decodedJoin4 = decodeRpcQr(joinQr4!.value);
+    if (!isClientRpc(decodedJoin4)) throw new Error('Expected ClientRpc');
+    const joinRes4 = applyClientRpc(sharedRoom, decodedJoin4);
+    expect(joinRes4.accepted).toBe(true);
+    sharedRoom = joinRes4.state;
+    expect(p4.ingestHostSyncQr(encodeRpcQr(buildHostSnapshot(sharedRoom)))).toBeNull();
     const s1 = p4.getViewSnapshot().ownedSeats[0]!.id;
     expect(p4.updateOwnedProfiles([{ id: s1, name: 'OneX', color: '#10b981' }]).error).toContain('Two');
     const singleOk = p4.updateOwnedProfiles([{ id: s1, name: 'OneX', color: '#a78bfa' }]);

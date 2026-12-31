@@ -405,7 +405,7 @@ export class PlayerController {
       this.lastJoinQr &&
       !(this.peer?.isOpen && this.session.transport === 'webrtc')
     ) {
-      const joinRpc = this.buildJoinRpc('qr') as Extract<ClientRpc, { type: 'JOIN_DEVICE' }>;
+      const joinRpc = this.buildJoinRpc('qr', { profileUpdate: true });
       const hasPendingAnswer = Boolean(
         this.pendingJoinAnswerToken && this.peer && !this.peer.isOpen,
       );
@@ -629,7 +629,10 @@ export class PlayerController {
   // Transport & Pairing
   // ---------------------------------------------------------------------------
 
-  private buildJoinRpc(transport: RemoteTransportKind): ClientRpc {
+  private buildJoinRpc(
+    transport: RemoteTransportKind,
+    opts?: { profileUpdate?: boolean },
+  ): Extract<ClientRpc, { type: 'JOIN_DEVICE' }> {
     // When reconnecting after Round 1, send only seats still owned by this device in snapshot
     const activeOwned =
       this.session.joined && this.session.snapshot && this.session.snapshot.phase !== 'lobby'
@@ -660,6 +663,7 @@ export class PlayerController {
       transport,
       label,
       players: cleanSeats,
+      ...(opts?.profileUpdate ? { profileUpdate: true } : {}),
     };
   }
 
@@ -870,7 +874,7 @@ export class PlayerController {
       joined: true,
       seats: cleanSeats,
     };
-    const joinRpc = this.buildJoinRpc('qr') as Extract<ClientRpc, { type: 'JOIN_DEVICE' }>;
+    const joinRpc = this.buildJoinRpc('qr');
     const combinedValue = encodeCombinedReturnQr(joinRpc, answerToken);
     const qrPayload: QrPayload = {
       title: 'Show Return QR to Host',

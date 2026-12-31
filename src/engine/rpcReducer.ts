@@ -140,36 +140,40 @@ export function applyClientRpc(
             'Player phone seats are locked after Round 1 starts. Ask the Host to add local seats or take over.',
         };
       }
-      const usedColors = new Set(
-        state.players
-          .filter((p) => p.deviceId !== rpc.deviceId)
-          .map((p) => normalizeColor(p.color)),
-      );
-      const incomingById = new Map(
-        rpc.players
-          .filter((input): input is typeof input & { id: string } => Boolean(input.id))
-          .map((input) => [input.id, input]),
-      );
-      const nextPlayers = state.players.map((p) => {
-        if (p.deviceId !== rpc.deviceId) return p;
-        const incoming = incomingById.get(p.id);
-        const preferred =
-          incoming && typeof incoming.color === 'string' && HEX_COLOR_PATTERN.test(incoming.color)
-            ? incoming.color
-            : undefined;
-        const nextColor =
-          preferred && !usedColors.has(normalizeColor(preferred))
-            ? preferred
-            : !usedColors.has(normalizeColor(p.color))
-              ? p.color
-              : pickUniqueColor(usedColors, p.color);
-        usedColors.add(normalizeColor(nextColor));
-        return {
-          ...p,
-          name: incoming ? sanitizeName(incoming.name, p.name) : p.name,
-          color: nextColor,
-        };
-      });
+      const isProfileUpdate = rpc.profileUpdate === true;
+      let nextPlayers = state.players;
+      if (isProfileUpdate) {
+        const usedColors = new Set(
+          state.players
+            .filter((p) => p.deviceId !== rpc.deviceId)
+            .map((p) => normalizeColor(p.color)),
+        );
+        const incomingById = new Map(
+          rpc.players
+            .filter((input): input is typeof input & { id: string } => Boolean(input.id))
+            .map((input) => [input.id, input]),
+        );
+        nextPlayers = state.players.map((p) => {
+          if (p.deviceId !== rpc.deviceId) return p;
+          const incoming = incomingById.get(p.id);
+          const preferred =
+            incoming && typeof incoming.color === 'string' && HEX_COLOR_PATTERN.test(incoming.color)
+              ? incoming.color
+              : undefined;
+          const nextColor =
+            preferred && !usedColors.has(normalizeColor(preferred))
+              ? preferred
+              : !usedColors.has(normalizeColor(p.color))
+                ? p.color
+                : pickUniqueColor(usedColors, p.color);
+          usedColors.add(normalizeColor(nextColor));
+          return {
+            ...p,
+            name: incoming ? sanitizeName(incoming.name, p.name) : p.name,
+            color: nextColor,
+          };
+        });
+      }
       return {
         state: bumpRev({
           ...state,
@@ -177,7 +181,9 @@ export function applyClientRpc(
             ...state.devices,
             [rpc.deviceId]: {
               ...existingDevice,
-              label: sanitizeName(rpc.label, existingDevice.label),
+              label: isProfileUpdate
+                ? sanitizeName(rpc.label, existingDevice.label)
+                : existingDevice.label,
               transport: rpc.transport,
               connected: true,
               lastSeenAt: now,

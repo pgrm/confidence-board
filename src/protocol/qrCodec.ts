@@ -121,6 +121,7 @@ function packMessage(msg: ClientRpc | HostSnapshot): unknown {
         msg.label,
         msg.players.map((p) => (p.id ? [p.name, p.color, p.id] : [p.name, p.color])),
         auth,
+        ...(msg.profileUpdate ? [1] : []),
       ];
     }
     if (msg.type === 'UPDATE_PROFILE') {
@@ -254,8 +255,8 @@ function unpackMessage(raw: unknown): ClientRpc | HostSnapshot {
   const kind = raw[0];
 
   if (kind === 'j') {
-    if (raw.length < 7 || raw.length > 8) throw new Error('Invalid JOIN_DEVICE tuple.');
-    const [, roomId, deviceId, seq, t, label, players, authRaw] = raw;
+    if (raw.length < 7 || raw.length > 9) throw new Error('Invalid JOIN_DEVICE tuple.');
+    const [, roomId, deviceId, seq, t, label, players, authRaw, profileUpdateRaw] = raw;
     if (typeof roomId !== 'string' || !roomId || roomId.length > 12) {
       throw new Error('Invalid roomId in JOIN_DEVICE.');
     }
@@ -271,6 +272,9 @@ function unpackMessage(raw: unknown): ClientRpc | HostSnapshot {
     const authToken = authRaw === undefined || authRaw === '' ? undefined : authRaw;
     if (authToken !== undefined && (typeof authToken !== 'string' || authToken.length > 64)) {
       throw new Error('Invalid authToken in JOIN_DEVICE.');
+    }
+    if (profileUpdateRaw !== undefined && profileUpdateRaw !== 0 && profileUpdateRaw !== 1) {
+      throw new Error('Invalid profileUpdate flag in JOIN_DEVICE.');
     }
 
     const transport: RemoteTransportKind = t === 'w' ? 'webrtc' : 'qr';
@@ -300,6 +304,7 @@ function unpackMessage(raw: unknown): ClientRpc | HostSnapshot {
         }
         return { name, color };
       }),
+      ...(profileUpdateRaw === 1 ? { profileUpdate: true } : {}),
     };
   }
 
@@ -956,6 +961,9 @@ export function isClientRpc(msg: unknown): msg is ClientRpc {
   if (type === 'JOIN_DEVICE') {
     if (msg['transport'] !== 'webrtc' && msg['transport'] !== 'qr') return false;
     if (typeof msg['label'] !== 'string' || msg['label'].length > 64) return false;
+    if (msg['profileUpdate'] !== undefined && typeof msg['profileUpdate'] !== 'boolean') {
+      return false;
+    }
     const players = msg['players'];
     if (!Array.isArray(players) || players.length === 0 || players.length > MAX_SEATS_PER_DEVICE) {
       return false;

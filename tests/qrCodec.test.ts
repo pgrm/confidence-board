@@ -407,4 +407,80 @@ describe('qrCodec W1 minimal SDP compression', () => {
     expect(() => decompressSdp(badAns)).toThrow(/offer tag/i);
     expect(extractAnswerOfferTag(badAns)).toBeNull();
   });
+
+  it('round-trips optional JOIN_DEVICE profileUpdate flag and rejects invalid values', () => {
+    const baseJoin = {
+      v: 1 as const,
+      roomId: 'ABC123',
+      deviceId: 'd_dev1',
+      seq: 2,
+      authToken: 'secret_123456',
+      type: 'JOIN_DEVICE' as const,
+      transport: 'qr' as const,
+      label: 'Alice Phone',
+      players: [{ id: 'p_1', name: 'Alice', color: '#38bdf8' }],
+    };
+    const editJoin = { ...baseJoin, profileUpdate: true };
+
+    const decodedEdit = decodeRpcQr(encodeRpcQr(editJoin));
+    expect(isClientRpc(decodedEdit)).toBe(true);
+    expect(decodedEdit).toEqual(editJoin);
+
+    const decodedPlain = decodeRpcQr(encodeRpcQr(baseJoin));
+    expect(isClientRpc(decodedPlain)).toBe(true);
+    expect(decodedPlain).toEqual(baseJoin);
+    if (isClientRpc(decodedPlain) && decodedPlain.type === 'JOIN_DEVICE') {
+      expect('profileUpdate' in decodedPlain).toBe(false);
+    }
+
+    expect(isClientRpc({ ...baseJoin, profileUpdate: 'yes' })).toBe(false);
+    expect(isClientRpc({ ...baseJoin, profileUpdate: 1 })).toBe(false);
+    expect(isClientRpc({ ...baseJoin, profileUpdate: false })).toBe(true);
+
+    const decodedFalse = decodeRpcQr(encodeRpcQr({ ...baseJoin, profileUpdate: false }));
+    expect(decodedFalse).toEqual(baseJoin);
+    if (isClientRpc(decodedFalse) && decodedFalse.type === 'JOIN_DEVICE') {
+      expect('profileUpdate' in decodedFalse).toBe(false);
+    }
+
+    // Wire-level validation for the optional 9th JOIN_DEVICE tuple element
+    const encodeRawTuple = (tuple: unknown[]): string => {
+      const plain = new TextEncoder().encode(JSON.stringify(tuple));
+      let x = 0x6d2b79f5; // xorshift32 seed for zero salt [0,0,0,0]
+      const out = new Uint8Array(4 + plain.length);
+      let word = 0;
+      for (let i = 0; i < plain.length; i++) {
+        if ((i & 3) === 0) {
+          x ^= x << 13;
+          x ^= x >>> 17;
+          x ^= x << 5;
+          word = x >>> 0;
+        }
+        out[4 + i] = plain[i]! ^ ((word >>> ((i & 3) * 8)) & 0xff);
+      }
+      return `E1:${Buffer.from(out).toString('base64url')}`;
+    };
+
+    const wireBase = [
+      'j',
+      'ABC123',
+      'd_dev1',
+      2,
+      'q',
+      'Alice Phone',
+      [['Alice', '#38bdf8', 'p_1']],
+      'secret_123456',
+    ];
+    const decodedZero = decodeRpcQr(encodeRawTuple([...wireBase, 0]));
+    expect(decodedZero).toEqual(baseJoin);
+    if (isClientRpc(decodedZero) && decodedZero.type === 'JOIN_DEVICE') {
+      expect('profileUpdate' in decodedZero).toBe(false);
+    }
+    for (const badFlag of [2, '1', null, true]) {
+      expect(() => decodeRpcQr(encodeRawTuple([...wireBase, badFlag]))).toThrow(/profileUpdate/i);
+    }
+    expect(() => decodeRpcQr(encodeRawTuple([...wireBase, 1, 'extra']))).toThrow(
+      /Invalid JOIN_DEVICE tuple/i,
+    );
+  });
 });

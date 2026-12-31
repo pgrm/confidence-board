@@ -501,7 +501,7 @@ describe('room reducer & RPC engine', () => {
     expect(isValidRoomState({ ...state, completedGames: [{ gameNumber: 1, standings: null }] })).toBe(false);
   });
 
-  it('JOIN_DEVICE after Round 1 starts updates owned seat name and untaken color while ignoring taken colors', () => {
+  it('JOIN_DEVICE after Round 1 starts applies profileUpdate edits and preserves Host profile on reconnect', () => {
     let state = createInitialRoom('Alice');
     const joined = applyClientRpc(state, {
       v: 1,
@@ -517,7 +517,7 @@ describe('room reducer & RPC engine', () => {
     expect(joined.accepted).toBe(true);
     state = startGame(joined.state);
 
-    // Re-join with updated name and Alice's taken color -> updates name, keeps untaken color
+    // Re-join with deliberate profileUpdate=true and Alice's taken color -> updates name, keeps untaken color
     const takenRes = applyClientRpc(state, {
       v: 1,
       roomId: state.roomId,
@@ -527,6 +527,7 @@ describe('room reducer & RPC engine', () => {
       type: 'JOIN_DEVICE',
       transport: 'qr',
       label: 'Bobby Phone',
+      profileUpdate: true,
       players: [{ id: 'p_bob', name: 'Bobby', color: state.players[0]!.color }],
     });
     expect(takenRes.accepted).toBe(true);
@@ -535,7 +536,7 @@ describe('room reducer & RPC engine', () => {
     expect(bob1.color).toBe('#f59e0b');
     expect(takenRes.state.devices['d_bob']?.label).toBe('Bobby Phone');
 
-    // Re-join with untaken color -> applies both name and color
+    // Re-join with deliberate profileUpdate=true and untaken color -> applies both name and color
     const okRes = applyClientRpc(takenRes.state, {
       v: 1,
       roomId: state.roomId,
@@ -545,12 +546,94 @@ describe('room reducer & RPC engine', () => {
       type: 'JOIN_DEVICE',
       transport: 'qr',
       label: 'Robert Phone',
+      profileUpdate: true,
       players: [{ id: 'p_bob', name: 'Robert', color: '#10b981' }],
     });
     expect(okRes.accepted).toBe(true);
     const bob2 = okRes.state.players.find((p) => p.id === 'p_bob')!;
     expect(bob2.name).toBe('Robert');
     expect(bob2.color).toBe('#10b981');
+
+    // Host edits Bob's profile; stale reconnect JOIN_DEVICE (without profileUpdate) preserves Host values
+    const seededBobState = {
+      ...okRes.state,
+      players: okRes.state.players.map((p) =>
+        p.id === 'p_bob' ? { ...p, score: 7, usedTokens: [5] } : p,
+      ),
+    };
+    const hostEdit = updatePlayerProfile(seededBobState, 'p_bob', {
+      name: 'RobHost',
+      color: '#a78bfa',
+    });
+    expect(hostEdit.error).toBeUndefined();
+    const disconnectedHostEdit = {
+      ...hostEdit.state,
+      devices: {
+        ...hostEdit.state.devices,
+        d_bob: {
+          ...hostEdit.state.devices['d_bob']!,
+          connected: false,
+          lastSeenAt: 100,
+        },
+      },
+    };
+    const afterQrReconnect = applyClientRpc(
+      disconnectedHostEdit,
+      {
+        v: 1,
+        roomId: disconnectedHostEdit.roomId,
+        deviceId: 'd_bob',
+        seq: 4,
+        authToken: 'secret_bob_1234',
+        type: 'JOIN_DEVICE',
+        transport: 'qr',
+        label: 'Stale Bob Phone',
+        players: [{ id: 'p_bob', name: 'Robert', color: '#10b981' }],
+      },
+      500,
+    );
+    expect(afterQrReconnect.accepted).toBe(true);
+    expect(afterQrReconnect.state.rev).toBe(disconnectedHostEdit.rev + 1);
+    expect(afterQrReconnect.state.devices['d_bob']?.label).toBe('Robert Phone');
+    expect(afterQrReconnect.state.devices['d_bob']?.transport).toBe('qr');
+    expect(afterQrReconnect.state.devices['d_bob']?.connected).toBe(true);
+    expect(afterQrReconnect.state.devices['d_bob']?.lastSeenAt).toBe(500);
+    expect(afterQrReconnect.state.processedSeqs['d_bob:0:JOIN_DEVICE']).toBe(4);
+    expect(afterQrReconnect.state.players.find((p) => p.id === 'p_bob')).toMatchObject({
+      name: 'RobHost',
+      color: '#a78bfa',
+      score: 7,
+      usedTokens: [5],
+    });
+
+    const afterRtcReconnect = applyClientRpc(
+      afterQrReconnect.state,
+      {
+        v: 1,
+        roomId: afterQrReconnect.state.roomId,
+        deviceId: 'd_bob',
+        seq: 5,
+        authToken: 'secret_bob_1234',
+        type: 'JOIN_DEVICE',
+        transport: 'webrtc',
+        label: 'Stale Bob Phone',
+        players: [{ id: 'p_bob', name: 'Robert', color: '#10b981' }],
+      },
+      900,
+    );
+    expect(afterRtcReconnect.accepted).toBe(true);
+    expect(afterRtcReconnect.state.rev).toBe(afterQrReconnect.state.rev + 1);
+    expect(afterRtcReconnect.state.devices['d_bob']?.label).toBe('Robert Phone');
+    expect(afterRtcReconnect.state.devices['d_bob']?.transport).toBe('webrtc');
+    expect(afterRtcReconnect.state.devices['d_bob']?.connected).toBe(true);
+    expect(afterRtcReconnect.state.devices['d_bob']?.lastSeenAt).toBe(900);
+    expect(afterRtcReconnect.state.processedSeqs['d_bob:0:JOIN_DEVICE']).toBe(5);
+    expect(afterRtcReconnect.state.players.find((p) => p.id === 'p_bob')).toMatchObject({
+      name: 'RobHost',
+      color: '#a78bfa',
+      score: 7,
+      usedTokens: [5],
+    });
   });
 
   it('enforces unique player colors across Host seats, JOIN_DEVICE, and UPDATE_PROFILE', () => {

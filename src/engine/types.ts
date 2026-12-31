@@ -247,6 +247,8 @@ export interface JoinDeviceRpc {
   transport: RemoteTransportKind;
   label: string;
   players: JoinDevicePlayerInput[];
+  /** Set true only when JOIN_DEVICE carries an intentional profile edit rather than reconnect metadata. */
+  profileUpdate?: boolean;
 }
 
 export interface SubmitEstimatesRpc {
