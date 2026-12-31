@@ -1509,9 +1509,10 @@ describe('PlayerController deep module', () => {
     expect(host.updatePlayerProfile(p1Id, { name: 'Phone1-Renamed', color: '#84cc16' })).toBeNull();
     expect(host.getViewSnapshot().state.players.find((p) => p.id === p1Id)?.name).toBe('Phone1-Renamed');
 
-    // Offline player profile update returns a QR payload when not connected live
+    // Offline player profile update returns an E1: UPDATE_PROFILE QR once registered & disconnected
+    expect(p1.ingestHostSyncQr(encodeRpcQr(buildHostSnapshot(host.getViewSnapshot().state)))).toBeNull();
     const offlineUpdate = p1.updateOwnedProfiles([
-      { id: p1.getViewSnapshot().session.seats[0]!.id, name: 'Phone1-QR', color: '#eab308' },
+      { id: p1.getViewSnapshot().session.seats[0]!.id, name: 'Phone1-QR', color: '#0ea5e9' },
     ]);
     expect(offlineUpdate.error).toBeNull();
     expect(offlineUpdate.qr?.value.startsWith('E1:')).toBe(true);
