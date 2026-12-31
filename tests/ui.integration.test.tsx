@@ -12,6 +12,7 @@ import {
   selectRoundMode,
   setDeviceConnected,
   startGame,
+  submitHostLocalBets,
 } from '../src/engine/reducer';
 import * as appUpdate from '../src/protocol/appUpdate';
 import { encodeRpcQr } from '../src/protocol/qrCodec';
@@ -1193,16 +1194,11 @@ describe('UI integration flows', () => {
     }).state;
     host = startGame(host);
     host = selectRoundMode(host, 'true_false');
-    host = applyClientRpc(host, {
-      v: 1,
-      roomId: host.roomId,
-      deviceId: host.hostDeviceId,
-      round: 1,
-      seq: 1,
-      type: 'SUBMIT_BETS',
-      entries: [{ playerId: host.players[0]!.id, choice: 'TRUE', token: 10 }],
-    }).state;
+    host = submitHostLocalBets(host, [
+      { playerId: host.players[0]!.id, choice: 'TRUE', token: 10 },
+    ]);
     sess.snapshot = buildHostSnapshot(host);
+    expect(sess.snapshot.lockedChoices).toEqual({ [host.players[0]!.id]: 'TRUE' });
 
     const ctrl = new PlayerController(sess);
     const updateSpy = vi.spyOn(ctrl, 'updateOwnedProfiles').mockReturnValue({ error: null });
