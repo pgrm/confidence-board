@@ -636,6 +636,216 @@ describe('room reducer & RPC engine', () => {
     });
   });
 
+  it('orders profile writes across JOIN_DEVICE and UPDATE_PROFILE per seat (2->3 and 3->2)', () => {
+    let base = createInitialRoom('Alice');
+    base = applyClientRpc(base, {
+      v: 1,
+      roomId: base.roomId,
+      deviceId: 'd_bob',
+      seq: 1,
+      authToken: 'secret_bob_1234',
+      type: 'JOIN_DEVICE',
+      transport: 'qr',
+      label: 'Bob Phone',
+      players: [{ id: 'p_bob', name: 'Bob', color: '#f59e0b' }],
+    }).state;
+    base = startGame(base);
+
+    const oldJoinEdit = {
+      v: 1 as const,
+      roomId: base.roomId,
+      deviceId: 'd_bob',
+      seq: 2,
+      authToken: 'secret_bob_1234',
+      type: 'JOIN_DEVICE' as const,
+      transport: 'qr' as const,
+      label: 'Older Phone',
+      profileUpdate: true,
+      players: [{ id: 'p_bob', name: 'Older', color: '#10b981' }],
+    };
+    const newProfileEdit = {
+      v: 1 as const,
+      roomId: base.roomId,
+      deviceId: 'd_bob',
+      seq: 3,
+      authToken: 'secret_bob_1234',
+      type: 'UPDATE_PROFILE' as const,
+      players: [{ id: 'p_bob', name: 'Newer', color: '#a78bfa' }],
+    };
+
+    // Order 2 -> 3 yields Newer
+    const fwd1 = applyClientRpc(base, oldJoinEdit, 200);
+    expect(fwd1.accepted).toBe(true);
+    const fwd2 = applyClientRpc(fwd1.state, newProfileEdit, 300);
+    expect(fwd2.accepted).toBe(true);
+    expect(fwd2.state.players.find((p) => p.id === 'p_bob')).toMatchObject({
+      name: 'Newer',
+      color: '#a78bfa',
+    });
+
+    // Order 3 -> 2 preserves Newer profile AND label, while still processing reconnect effects
+    const rev1 = applyClientRpc(base, newProfileEdit, 300);
+    expect(rev1.accepted).toBe(true);
+    const rev1Label = rev1.state.devices['d_bob']?.label;
+    const rev1Disconnected = {
+      ...rev1.state,
+      devices: {
+        ...rev1.state.devices,
+        d_bob: { ...rev1.state.devices['d_bob']!, connected: false, lastSeenAt: 300 },
+      },
+    };
+    const rev2 = applyClientRpc(
+      rev1Disconnected,
+      { ...oldJoinEdit, transport: 'webrtc' },
+      700,
+    );
+    expect(rev2.accepted).toBe(true);
+    expect(rev2.state.rev).toBe(rev1Disconnected.rev + 1);
+    expect(rev2.state.devices['d_bob']).toMatchObject({
+      label: rev1Label,
+      connected: true,
+      transport: 'webrtc',
+      lastSeenAt: 700,
+    });
+    expect(rev2.state.players.find((p) => p.id === 'p_bob')).toMatchObject({
+      name: 'Newer',
+      color: '#a78bfa',
+    });
+
+    // Mixed-batch UPDATE_PROFILE: one stale seat + one fresh seat claiming the stale seat's proposed color
+    let shared = createInitialRoom('Host', '#38bdf8');
+    shared = applyClientRpc(shared, {
+      v: 1,
+      roomId: shared.roomId,
+      deviceId: 'd_pair',
+      seq: 1,
+      authToken: 'secret_pair_1234',
+      type: 'JOIN_DEVICE',
+      transport: 'qr',
+      label: 'Pair Phone',
+      players: [{ id: 'p_a', name: 'A', color: '#f59e0b' }],
+    }).state;
+    // Seat A gets newer profile write via JOIN_DEVICE(profileUpdate: true) at seq 3
+    const aNew = applyClientRpc(shared, {
+      v: 1,
+      roomId: shared.roomId,
+      deviceId: 'd_pair',
+      seq: 3,
+      authToken: 'secret_pair_1234',
+      type: 'JOIN_DEVICE',
+      transport: 'qr',
+      label: 'Pair Phone',
+      profileUpdate: true,
+      players: [{ id: 'p_a', name: 'ANew', color: '#a78bfa' }],
+    });
+    expect(aNew.accepted).toBe(true);
+    // Unflagged seq 4 adds seat B (PROFILE_WRITE unset) while preserving seat A (PROFILE_WRITE = 3)
+    const withB = applyClientRpc(aNew.state, {
+      v: 1,
+      roomId: shared.roomId,
+      deviceId: 'd_pair',
+      seq: 4,
+      authToken: 'secret_pair_1234',
+      type: 'JOIN_DEVICE',
+      transport: 'qr',
+      label: 'Pair Phone',
+      players: [
+        { id: 'p_a', name: 'A', color: '#f59e0b' },
+        { id: 'p_b', name: 'B', color: '#10b981' },
+      ],
+    });
+    expect(withB.accepted).toBe(true);
+    // Out-of-order UPDATE_PROFILE seq 2 claims #eab308 for stale seat A and #eab308 for fresh seat B
+    const mixed = applyClientRpc(withB.state, {
+      v: 1,
+      roomId: shared.roomId,
+      deviceId: 'd_pair',
+      seq: 2,
+      authToken: 'secret_pair_1234',
+      type: 'UPDATE_PROFILE',
+      players: [
+        { id: 'p_a', name: 'AStale', color: '#eab308' },
+        { id: 'p_b', name: 'BNew', color: '#eab308' },
+      ],
+    });
+    expect(mixed.accepted).toBe(true);
+    expect(mixed.state.players.find((p) => p.id === 'p_a')).toMatchObject({
+      name: 'ANew',
+      color: '#a78bfa',
+    });
+    expect(mixed.state.players.find((p) => p.id === 'p_b')).toMatchObject({
+      name: 'BNew',
+      color: '#eab308',
+    });
+  });
+
+  it('preserves Host-edited profiles on lobby reconnects and reserves their colors for new seats', () => {
+    let state = createInitialRoom('Alice', '#38bdf8');
+    state = applyClientRpc(state, {
+      v: 1,
+      roomId: state.roomId,
+      deviceId: 'd_bob',
+      seq: 1,
+      authToken: 'secret_bob_1234',
+      type: 'JOIN_DEVICE',
+      transport: 'qr',
+      label: 'Bob Phone',
+      players: [{ id: 'p_bob', name: 'Bob', color: '#f59e0b' }],
+    }).state;
+    const edited = updatePlayerProfile(state, 'p_bob', { name: 'RobLobby', color: '#a78bfa' });
+    expect(edited.error).toBeUndefined();
+    state = edited.state;
+
+    // Unflagged lobby reconnect with stale Bob + new seat requesting Bob's preserved #a78bfa
+    const reconnected = applyClientRpc(state, {
+      v: 1,
+      roomId: state.roomId,
+      deviceId: 'd_bob',
+      seq: 2,
+      authToken: 'secret_bob_1234',
+      type: 'JOIN_DEVICE',
+      transport: 'webrtc',
+      label: 'Stale Bob Label',
+      players: [
+        { id: 'p_bob', name: 'Bob', color: '#f59e0b' },
+        { id: 'p_guest', name: 'Guest', color: '#a78bfa' },
+      ],
+    });
+    expect(reconnected.accepted).toBe(true);
+    expect(reconnected.state.devices['d_bob']?.label).toBe('Bob Phone');
+    expect(reconnected.state.devices['d_bob']?.transport).toBe('webrtc');
+    expect(reconnected.state.players.find((p) => p.id === 'p_bob')).toMatchObject({
+      name: 'RobLobby',
+      color: '#a78bfa',
+    });
+    const guest = reconnected.state.players.find((p) => p.id === 'p_guest')!;
+    expect(guest.name).toBe('Guest');
+    expect(guest.color.toLowerCase()).not.toBe('#a78bfa');
+
+    // Deliberate flagged lobby profileUpdate applies the edit
+    const flagged = applyClientRpc(reconnected.state, {
+      v: 1,
+      roomId: state.roomId,
+      deviceId: 'd_bob',
+      seq: 3,
+      authToken: 'secret_bob_1234',
+      type: 'JOIN_DEVICE',
+      transport: 'qr',
+      label: 'Rob + Guest',
+      profileUpdate: true,
+      players: [
+        { id: 'p_bob', name: 'RobPhone', color: '#10b981' },
+        { id: 'p_guest', name: 'Guest', color: guest.color },
+      ],
+    });
+    expect(flagged.accepted).toBe(true);
+    expect(flagged.state.devices['d_bob']?.label).toBe('Rob + Guest');
+    expect(flagged.state.players.find((p) => p.id === 'p_bob')).toMatchObject({
+      name: 'RobPhone',
+      color: '#10b981',
+    });
+  });
+
   it('enforces unique player colors across Host seats, JOIN_DEVICE, and UPDATE_PROFILE', () => {
     let state = createInitialRoom('Alice', '#38bdf8');
     // Explicit duplicate on addHostLocalPlayer is rejected

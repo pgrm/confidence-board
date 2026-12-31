@@ -141,23 +141,39 @@ export function applyClientRpc(
         };
       }
       const isProfileUpdate = rpc.profileUpdate === true;
+      const nextProcessedSeqs: Record<string, number> = {
+        ...state.processedSeqs,
+        [dedupeKey]: rpc.seq,
+      };
       let nextPlayers = state.players;
+      let anySeatProfileApplied = false;
       if (isProfileUpdate) {
-        const usedColors = new Set(
-          state.players
-            .filter((p) => p.deviceId !== rpc.deviceId)
-            .map((p) => normalizeColor(p.color)),
-        );
         const incomingById = new Map(
           rpc.players
             .filter((input): input is typeof input & { id: string } => Boolean(input.id))
             .map((input) => [input.id, input]),
         );
+        const isFreshProfileWrite = (pid: string): boolean => {
+          const seatKey = `${rpc.deviceId}:${pid}:PROFILE_WRITE`;
+          const lastProfileSeq = hasOwn(state.processedSeqs, seatKey)
+            ? state.processedSeqs[seatKey]!
+            : 0;
+          return rpc.seq > lastProfileSeq;
+        };
+        const usedColors = new Set(
+          state.players
+            .filter((p) => p.deviceId !== rpc.deviceId || !isFreshProfileWrite(p.id))
+            .map((p) => normalizeColor(p.color)),
+        );
         nextPlayers = state.players.map((p) => {
           if (p.deviceId !== rpc.deviceId) return p;
+          if (!isFreshProfileWrite(p.id)) return p;
           const incoming = incomingById.get(p.id);
+          if (!incoming) return p;
+          anySeatProfileApplied = true;
+          nextProcessedSeqs[`${rpc.deviceId}:${p.id}:PROFILE_WRITE`] = rpc.seq;
           const preferred =
-            incoming && typeof incoming.color === 'string' && HEX_COLOR_PATTERN.test(incoming.color)
+            typeof incoming.color === 'string' && HEX_COLOR_PATTERN.test(incoming.color)
               ? incoming.color
               : undefined;
           const nextColor =
@@ -169,7 +185,7 @@ export function applyClientRpc(
           usedColors.add(normalizeColor(nextColor));
           return {
             ...p,
-            name: incoming ? sanitizeName(incoming.name, p.name) : p.name,
+            name: sanitizeName(incoming.name, p.name),
             color: nextColor,
           };
         });
@@ -181,7 +197,7 @@ export function applyClientRpc(
             ...state.devices,
             [rpc.deviceId]: {
               ...existingDevice,
-              label: isProfileUpdate
+              label: anySeatProfileApplied
                 ? sanitizeName(rpc.label, existingDevice.label)
                 : existingDevice.label,
               transport: rpc.transport,
@@ -190,7 +206,7 @@ export function applyClientRpc(
             },
           },
           players: nextPlayers,
-          processedSeqs: { ...state.processedSeqs, [dedupeKey]: rpc.seq },
+          processedSeqs: nextProcessedSeqs,
         }),
         accepted: true,
       };
@@ -216,19 +232,40 @@ export function applyClientRpc(
       }
     }
 
-    const nextDevice: Device = {
-      id: rpc.deviceId,
-      label: sanitizeName(rpc.label, 'Player Phone'),
-      transport: rpc.transport,
-      isHost: false,
-      lockedSeats: false,
-      connected: true,
-      lastSeenAt: now,
+    const isProfileUpdate = rpc.profileUpdate === true;
+    const nextProcessedSeqs: Record<string, number> = {
+      ...state.processedSeqs,
+      [dedupeKey]: rpc.seq,
     };
+    const isFreshProfileWrite = (pid: string): boolean => {
+      const seatKey = `${rpc.deviceId}:${pid}:PROFILE_WRITE`;
+      const lastProfileSeq = hasOwn(state.processedSeqs, seatKey)
+        ? state.processedSeqs[seatKey]!
+        : 0;
+      return rpc.seq > lastProfileSeq;
+    };
+    const shouldApplyExistingProfile = (prior: Player): boolean =>
+      isProfileUpdate && isFreshProfileWrite(prior.id);
 
     const usedColors = new Set(otherPlayers.map((p) => normalizeColor(p.color)));
+    // Reserve preserved existing seat colors before assigning new or edited seats.
+    for (const input of rpc.players) {
+      const prior = input.id ? existingOwned.find((p) => p.id === input.id) : undefined;
+      if (prior && !shouldApplyExistingProfile(prior)) {
+        usedColors.add(normalizeColor(prior.color));
+      }
+    }
+
+    let anySeatProfileApplied = false;
     const nextOwned: Player[] = rpc.players.map((input, idx) => {
       const prior = input.id ? existingOwned.find((p) => p.id === input.id) : undefined;
+      if (prior && !shouldApplyExistingProfile(prior)) {
+        return prior;
+      }
+      if (prior) {
+        anySeatProfileApplied = true;
+        nextProcessedSeqs[`${rpc.deviceId}:${prior.id}:PROFILE_WRITE`] = rpc.seq;
+      }
       const preferred =
         typeof input.color === 'string' && HEX_COLOR_PATTERN.test(input.color)
           ? input.color
@@ -247,6 +284,19 @@ export function applyClientRpc(
       };
     });
 
+    const nextDevice: Device = {
+      id: rpc.deviceId,
+      label:
+        existingDevice && !anySeatProfileApplied
+          ? existingDevice.label
+          : sanitizeName(rpc.label, existingDevice?.label ?? 'Player Phone'),
+      transport: rpc.transport,
+      isHost: false,
+      lockedSeats: false,
+      connected: true,
+      lastSeenAt: now,
+    };
+
     if (rpc.transport !== 'webrtc' && rpc.transport !== 'qr') {
       return { state, accepted: false, error: 'Invalid remote transport.' };
     }
@@ -261,7 +311,7 @@ export function applyClientRpc(
         devices: { ...state.devices, [rpc.deviceId]: nextDevice },
         deviceSecrets: nextSecrets,
         players: [...otherPlayers, ...nextOwned],
-        processedSeqs: { ...state.processedSeqs, [dedupeKey]: rpc.seq },
+        processedSeqs: nextProcessedSeqs,
       }),
       accepted: true,
     };
@@ -305,12 +355,28 @@ export function applyClientRpc(
       updates.set(entry.id, { name: trimmedName, color: entry.color });
     }
 
+    const activeUpdates = new Map<string, { name: string; color: string }>();
+    const nextProcessedSeqs: Record<string, number> = {
+      ...state.processedSeqs,
+      [dedupeKey]: rpc.seq,
+    };
+    for (const [pid, patch] of updates.entries()) {
+      const seatKey = `${rpc.deviceId}:${pid}:PROFILE_WRITE`;
+      const lastProfileSeq = hasOwn(state.processedSeqs, seatKey)
+        ? state.processedSeqs[seatKey]!
+        : 0;
+      if (rpc.seq > lastProfileSeq) {
+        activeUpdates.set(pid, patch);
+        nextProcessedSeqs[seatKey] = rpc.seq;
+      }
+    }
+
     const otherColors = new Set(
       state.players
-        .filter((p) => !updates.has(p.id))
+        .filter((p) => !activeUpdates.has(p.id))
         .map((p) => normalizeColor(p.color)),
     );
-    for (const { color } of updates.values()) {
+    for (const { color } of activeUpdates.values()) {
       const norm = normalizeColor(color);
       if (otherColors.has(norm)) {
         return {
@@ -331,10 +397,10 @@ export function applyClientRpc(
           [rpc.deviceId]: { ...existingDevice, lastSeenAt: now },
         },
         players: state.players.map((p) => {
-          const patch = updates.get(p.id);
+          const patch = activeUpdates.get(p.id);
           return patch ? { ...p, name: patch.name, color: patch.color } : p;
         }),
-        processedSeqs: { ...state.processedSeqs, [dedupeKey]: rpc.seq },
+        processedSeqs: nextProcessedSeqs,
       }),
       accepted: true,
     };

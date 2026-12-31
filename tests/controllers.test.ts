@@ -6,8 +6,9 @@ import {
   revealRound,
   selectRoundMode,
   startGame,
+  takeOverPlayerOnHost,
 } from '../src/engine/reducer';
-import { encodeRpcQr } from '../src/protocol/qrCodec';
+import { decodeRpcQr, encodeRpcQr, isClientRpc } from '../src/protocol/qrCodec';
 import {
   loadHostStateResult,
   loadPlayerSessionResult,
@@ -2020,6 +2021,130 @@ describe('PlayerController deep module', () => {
       throw new Error('Expected UPDATE_PROFILE RPC');
     }
     p4.dispose();
+  });
+
+  it('merges unconfirmed offline multi-seat profile edits, checks pending colors, and regenerates on partial seat takeover', () => {
+    const storage = createMemoryStorage();
+    const { factory } = createFakePeerFactory();
+    let room = createInitialRoom('Host');
+    const p = new PlayerController(createDefaultPlayerSession(), { storage, peers: factory });
+    p.setRoomId(room.roomId);
+    p.updateSeatDraft(0, { name: 'One', color: '#f59e0b' });
+    p.addSeatDraft();
+    p.updateSeatDraft(1, { name: 'Two', color: '#10b981' });
+    const joinQr = p.joinViaQr()!;
+    const decodedJoin = decodeRpcQr(joinQr.value);
+    if (!isClientRpc(decodedJoin)) throw new Error('Expected JOIN_DEVICE');
+    room = applyClientRpc(room, decodedJoin).state;
+    expect(p.ingestHostSyncQr(encodeRpcQr(buildHostSnapshot(room)))).toBeNull();
+    const [s1, s2] = p.getViewSnapshot().ownedSeats.map((s) => s.id) as [string, string];
+
+    // Edit One -> OneA/#a78bfa (leave QR unscanned)
+    const edit1 = p.updateOwnedProfiles([{ id: s1, name: 'OneA', color: '#a78bfa' }]);
+    expect(edit1.error).toBeNull();
+    // Unrelated Host sync reverts local display snapshot, but pending #a78bfa stays reserved
+    expect(p.ingestHostSyncQr(encodeRpcQr(buildHostSnapshot(room)))).toBeNull();
+    expect(p.updateOwnedProfiles([{ id: s2, name: 'TwoB', color: '#a78bfa' }]).error).toContain(
+      'OneA',
+    );
+
+    // Edit Two -> TwoB/#eab308; lastProfileQr must contain BOTH OneA and TwoB
+    const edit2 = p.updateOwnedProfiles([{ id: s2, name: 'TwoB', color: '#eab308' }]);
+    expect(edit2.error).toBeNull();
+    const mergedRpc = decodeRpcQr(p.getViewSnapshot().lastProfileQr!.value);
+    if (isClientRpc(mergedRpc) && mergedRpc.type === 'UPDATE_PROFILE') {
+      expect(mergedRpc.players).toEqual([
+        { id: s1, name: 'OneA', color: '#a78bfa' },
+        { id: s2, name: 'TwoB', color: '#eab308' },
+      ]);
+      const applied = applyClientRpc(room, mergedRpc);
+      expect(applied.accepted).toBe(true);
+      room = applied.state;
+      expect(p.ingestHostSyncQr(encodeRpcQr(buildHostSnapshot(room)))).toBeNull();
+      expect(p.getViewSnapshot().lastProfileQr).toBeNull();
+    } else {
+      throw new Error('Expected merged UPDATE_PROFILE RPC');
+    }
+
+    // Partial seat takeover while both seats have unscanned pending edits regenerates QR for surviving seat ONLY
+    expect(p.updateOwnedProfiles([{ id: s1, name: 'OneC', color: '#a78bfa' }]).error).toBeNull();
+    expect(p.updateOwnedProfiles([{ id: s2, name: 'TwoC', color: '#eab308' }]).error).toBeNull();
+    const takenOver = takeOverPlayerOnHost(room, s1);
+    expect(p.ingestHostSyncQr(encodeRpcQr(buildHostSnapshot(takenOver)))).toBeNull();
+    const regenQr = p.getViewSnapshot().lastProfileQr;
+    expect(regenQr).not.toBeNull();
+    const decodedRegen = decodeRpcQr(regenQr!.value);
+    if (isClientRpc(decodedRegen) && decodedRegen.type === 'UPDATE_PROFILE') {
+      expect(decodedRegen.players).toEqual([{ id: s2, name: 'TwoC', color: '#eab308' }]);
+    } else {
+      throw new Error('Expected regenerated UPDATE_PROFILE RPC');
+    }
+    p.dispose();
+  });
+
+  it('delivers pending pre-registration profile edit with profileUpdate=true when connecting via acceptOfferQr', async () => {
+    const { compressSdp } = await import('../src/protocol/sdpCodec');
+    const fp = '00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF';
+    const makeOffer = (ufrag: string) =>
+      compressSdp({
+        type: 'offer',
+        sdp:
+          [
+            'v=0',
+            'o=- 1 2 IN IP4 127.0.0.1',
+            's=-',
+            't=0 0',
+            'a=group:BUNDLE 0',
+            'm=application 9 UDP/DTLS/SCTP webrtc-datachannel',
+            'c=IN IP4 0.0.0.0',
+            `a=ice-ufrag:${ufrag}`,
+            'a=ice-pwd:EfGh5678IjKl9012MnOp3456',
+            `a=fingerprint:sha-256 ${fp}`,
+            'a=setup:actpass',
+            'a=mid:0',
+            'a=sctp-port:5000',
+            'a=candidate:1 1 udp 2122260223 192.168.1.42 54321 typ host',
+            'a=end-of-candidates',
+          ].join('\r\n') + '\r\n',
+      });
+
+    const storage = createMemoryStorage();
+    const { peers, factory } = createFakePeerFactory();
+    let room = createInitialRoom('Host');
+    const p = new PlayerController(createDefaultPlayerSession(), { storage, peers: factory });
+    p.setRoomId(room.roomId);
+    p.updateSeatDraft(0, { name: 'Before', color: '#f59e0b' });
+    const joinQr = p.joinViaQr()!;
+    const decodedJoin = decodeRpcQr(joinQr.value);
+    if (!isClientRpc(decodedJoin)) throw new Error('Expected JOIN_DEVICE');
+    room = applyClientRpc(room, decodedJoin).state;
+    room = startGame(room);
+
+    const seatId = p.getViewSnapshot().ownedSeats[0]!.id;
+    const editRes = p.updateOwnedProfiles([{ id: seatId, name: 'Edited', color: '#a78bfa' }]);
+    expect(editRes.qr?.kind).toBe('join_return');
+
+    // Connect over Live Wi-Fi via acceptOfferQr() -> sent JOIN_DEVICE must carry profileUpdate: true
+    expect(await p.acceptOfferQr(makeOffer('OfferLive1'), room.roomId)).toBeNull();
+    peers[0]!.simulateOpen();
+    const firstJoin = peers[0]!.sent[0] as { type: string; profileUpdate?: boolean; players: Array<{ name: string; color: string }> };
+    expect(firstJoin.type).toBe('JOIN_DEVICE');
+    expect(firstJoin.profileUpdate).toBe(true);
+    expect(firstJoin.players[0]).toMatchObject({ name: 'Edited', color: '#a78bfa' });
+    const applied = applyClientRpc(room, firstJoin as Parameters<typeof applyClientRpc>[1]);
+    expect(applied.accepted).toBe(true);
+    room = applied.state;
+    peers[0]!.simulateMessage(buildHostSnapshot(room));
+    expect(p.getViewSnapshot().ownedSeats[0]).toMatchObject({ name: 'Edited', color: '#a78bfa' });
+
+    // Subsequent ordinary WebRTC reconnect must NOT set profileUpdate
+    peers[0]!.simulateStatus('closed');
+    expect(await p.acceptOfferQr(makeOffer('OfferLive2'), room.roomId)).toBeNull();
+    peers[1]!.simulateOpen();
+    const reconnectJoin = peers[1]!.sent[0] as { type: string; profileUpdate?: boolean };
+    expect(reconnectJoin.type).toBe('JOIN_DEVICE');
+    expect(reconnectJoin.profileUpdate).toBeUndefined();
+    p.dispose();
   });
 
   it('AsyncAttemptGuard invalidates superseded generations and tracks disposal', () => {

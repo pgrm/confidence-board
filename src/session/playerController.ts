@@ -127,6 +127,7 @@ export class PlayerController {
   private lastProfileQr: QrPayload | null = null;
   private pendingProfileTargets: Record<string, { name: string; color: string }> | null = null;
   private pendingJoinAnswerToken: string | null = null;
+  private pendingJoinProfileUpdate = false;
   private hasSubmittedRoundRpc = false;
   private draftEstimates: Record<string, EstimateEntry> = {};
   private draftBets: Record<string, BetEntry> = {};
@@ -345,7 +346,7 @@ export class PlayerController {
     const updateMap = new Map<string, { id: string; name: string; color: string }>();
     const updateIds = new Set(updates.map((u) => u.id));
     const snapOthers = (this.session.snapshot?.players ?? []).filter((p) => !updateIds.has(p.id));
-    const otherPlayers = this.wasRegisteredOnHost
+    const baseOthers = this.wasRegisteredOnHost
       ? snapOthers
       : [
           ...snapOthers,
@@ -353,6 +354,12 @@ export class PlayerController {
             (s) => !updateIds.has(s.id) && !snapOthers.some((p) => p.id === s.id),
           ),
         ];
+    const otherPlayers = baseOthers.map((p) => {
+      const pending = this.pendingProfileTargets?.[p.id];
+      return pending && !updateIds.has(p.id)
+        ? { ...p, name: pending.name, color: pending.color }
+        : p;
+    });
     const otherTableColors = new Set(otherPlayers.map((p) => normalizeColor(p.color)));
     const usedInBatch = new Set<string>(otherTableColors);
 
@@ -424,10 +431,22 @@ export class PlayerController {
             kind: 'join_return',
           };
       this.lastJoinQr = qr;
+      this.pendingJoinProfileUpdate = true;
       this.lastProfileQr = null;
       this.pendingProfileTargets = null;
       this.flash('success', 'Updated Join QR with your new name & color!');
       return { error: null, qr };
+    }
+
+    const seatIdSet = new Set(nextSeats.map((s) => s.id));
+    const mergedTargets: Record<string, { name: string; color: string }> = {};
+    if (this.pendingProfileTargets) {
+      for (const [pid, target] of Object.entries(this.pendingProfileTargets)) {
+        if (seatIdSet.has(pid)) mergedTargets[pid] = target;
+      }
+    }
+    for (const [pid, p] of updateMap.entries()) {
+      mergedTargets[pid] = { name: p.name, color: p.color };
     }
 
     const rpc: UpdateProfileRpc = {
@@ -437,7 +456,11 @@ export class PlayerController {
       seq: this.nextSeq(),
       authToken: this.session.authToken,
       type: 'UPDATE_PROFILE',
-      players: Array.from(updateMap.values()),
+      players: Object.entries(mergedTargets).map(([id, p]) => ({
+        id,
+        name: p.name,
+        color: p.color,
+      })),
     };
 
     if (this.peer?.isOpen && this.session.transport === 'webrtc') {
@@ -457,9 +480,7 @@ export class PlayerController {
       kind: 'rpc',
     };
     this.lastProfileQr = qr;
-    this.pendingProfileTargets = Object.fromEntries(
-      Array.from(updateMap.entries()).map(([id, p]) => [id, { name: p.name, color: p.color }]),
-    );
+    this.pendingProfileTargets = mergedTargets;
     this.emit();
     return { error: null, qr };
   }
@@ -556,12 +577,38 @@ export class PlayerController {
     if (merged.ownedChanged && merged.keepOwnedIds) {
       this.lastBatchQr = null;
       const keep = merged.keepOwnedIds;
-      if (
-        this.pendingProfileTargets &&
-        !Object.keys(this.pendingProfileTargets).some((pid) => keep.has(pid))
-      ) {
-        this.lastProfileQr = null;
-        this.pendingProfileTargets = null;
+      if (this.pendingProfileTargets) {
+        const prevCount = Object.keys(this.pendingProfileTargets).length;
+        const survivingEntries = Object.entries(this.pendingProfileTargets).filter(([pid]) =>
+          keep.has(pid),
+        );
+        if (survivingEntries.length === 0) {
+          this.lastProfileQr = null;
+          this.pendingProfileTargets = null;
+        } else {
+          this.pendingProfileTargets = Object.fromEntries(survivingEntries);
+          if (survivingEntries.length < prevCount) {
+            const regenRpc: UpdateProfileRpc = {
+              v: 1,
+              roomId: this.session.roomId,
+              deviceId: this.session.deviceId,
+              seq: this.nextSeq(),
+              authToken: this.session.authToken,
+              type: 'UPDATE_PROFILE',
+              players: survivingEntries.map(([id, p]) => ({
+                id,
+                name: p.name,
+                color: p.color,
+              })),
+            };
+            this.lastProfileQr = {
+              title: 'Show Profile Update QR to Host',
+              subtitle: 'Updates your name and color on the Host board.',
+              value: encodeRpcQr(regenRpc),
+              kind: 'rpc',
+            };
+          }
+        }
       }
       this.draftBets = Object.fromEntries(
         Object.entries(this.draftBets).filter(([pid]) => keep.has(pid)),
@@ -577,6 +624,7 @@ export class PlayerController {
       this.lastBatchQr = null;
       this.lastProfileQr = null;
       this.pendingProfileTargets = null;
+      this.pendingJoinProfileUpdate = false;
       this.hasSubmittedRoundRpc = false;
     }
 
@@ -584,6 +632,7 @@ export class PlayerController {
     if (merged.registeredOnHost) {
       this.lastJoinQr = null;
       this.pendingJoinAnswerToken = null;
+      this.pendingJoinProfileUpdate = false;
     }
     if (
       this.pendingOffer?.roomId &&
@@ -886,6 +935,7 @@ export class PlayerController {
     this.pendingOffer = null;
     this.pendingSync = null;
     this.pendingJoinAnswerToken = answerToken;
+    this.pendingJoinProfileUpdate = false;
     this.lastJoinQr = qrPayload;
     this.lastProfileQr = null;
     this.pendingProfileTargets = null;
@@ -957,6 +1007,7 @@ export class PlayerController {
     this.pendingOffer = null;
     this.pendingSync = null;
     this.pendingJoinAnswerToken = null;
+    this.pendingJoinProfileUpdate = false;
     this.lastProfileQr = null;
     this.pendingProfileTargets = null;
     this.session = nextSession;
@@ -1128,7 +1179,10 @@ export class PlayerController {
                 joined: true,
                 seats: this.session.joined ? this.session.seats : cleanSeats,
               };
-              const joinRpc = this.buildJoinRpc('webrtc');
+              const joinRpc = this.buildJoinRpc(
+                'webrtc',
+                this.pendingJoinProfileUpdate ? { profileUpdate: true } : undefined,
+              );
               this.prevRoundKey = this.computeRoundKey(this.session);
               const sent = peer.send(joinRpc);
               savePlayerSession(this.session, this.deps.storage);
@@ -1338,6 +1392,7 @@ export class PlayerController {
     this.lastProfileQr = null;
     this.pendingProfileTargets = null;
     this.pendingJoinAnswerToken = null;
+    this.pendingJoinProfileUpdate = false;
     this.dispose();
     clearPlayerSession(this.deps.storage);
   }
