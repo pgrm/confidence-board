@@ -1871,6 +1871,114 @@ describe('PlayerController deep module', () => {
     p2.dispose();
   });
 
+  it('regenerates pre-registration Join/Return QR on profile edit and keeps profile QR separate from pick QR', async () => {
+    const { compressSdp } = await import('../src/protocol/sdpCodec');
+    const { decodeCombinedReturnQr, decodeRpcQr, isClientRpc } = await import('../src/protocol/qrCodec');
+    const fp = '00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF';
+    const makeSdp = (setup: string, ufrag: string) =>
+      [
+        'v=0',
+        'o=- 1 2 IN IP4 127.0.0.1',
+        's=-',
+        't=0 0',
+        'a=group:BUNDLE 0',
+        'm=application 9 UDP/DTLS/SCTP webrtc-datachannel',
+        'c=IN IP4 0.0.0.0',
+        `a=ice-ufrag:${ufrag}`,
+        'a=ice-pwd:EfGh5678IjKl9012MnOp3456',
+        `a=fingerprint:sha-256 ${fp}`,
+        `a=setup:${setup}`,
+        'a=mid:0',
+        'a=sctp-port:5000',
+        'a=candidate:1 1 udp 2122260223 192.168.1.42 54321 typ host',
+        'a=end-of-candidates',
+      ].join('\r\n') + '\r\n';
+    const offerToken = compressSdp({ type: 'offer', sdp: makeSdp('actpass', 'PreRegOff1') });
+    const answerToken = compressSdp({ type: 'answer', sdp: makeSdp('active', 'PreRegAns1') }, 'PreRegOff1');
+
+    // 1. Pre-registration edit after joinUnified() regenerates C1: combined Return QR preserving answerToken
+    const storage1 = createMemoryStorage();
+    const { factory } = createFakePeerFactory();
+    const origCreate = factory.create;
+    factory.create = (cb) => {
+      const p = origCreate(cb) as FakePeer;
+      p.answerToken = answerToken;
+      return p;
+    };
+    const p1 = new PlayerController(createDefaultPlayerSession(), { storage: storage1, peers: factory });
+    p1.setPendingOffer({ token: offerToken, roomId: 'ROOM99' });
+    p1.updateSeatDraft(0, { name: 'Orig', color: '#f59e0b' });
+    const joinQr = await p1.joinUnified();
+    expect(joinQr?.value.startsWith('C1:')).toBe(true);
+    const seatId = p1.getViewSnapshot().ownedSeats[0]!.id;
+
+    const editRes = p1.updateOwnedProfiles([{ id: seatId, name: 'Renamed', color: '#a78bfa' }]);
+    expect(editRes.error).toBeNull();
+    expect(editRes.qr?.kind).toBe('join_return');
+    const decodedC1 = decodeCombinedReturnQr(editRes.qr!.value);
+    expect(decodedC1).not.toBeNull();
+    expect(decodedC1!.answerToken).toBe(answerToken);
+    expect(decodedC1!.joinRpc.type).toBe('JOIN_DEVICE');
+    expect(decodedC1!.joinRpc.players[0]).toMatchObject({ id: seatId, name: 'Renamed', color: '#a78bfa' });
+    expect(p1.getViewSnapshot().lastBatchQr?.value).toBe(editRes.qr!.value);
+    expect(p1.getViewSnapshot().lastProfileQr).toBeNull();
+    p1.dispose();
+
+    // 2. Pre-registration edit after offline joinViaQr() emits updated E1: JOIN_DEVICE QR
+    const storage2 = createMemoryStorage();
+    const p2 = new PlayerController(createDefaultPlayerSession(), { storage: storage2, peers: factory });
+    p2.setRoomId('ROOM88');
+    p2.updateSeatDraft(0, { name: 'OfflineA', color: '#f59e0b' });
+    p2.joinViaQr();
+    const p2Seat = p2.getViewSnapshot().ownedSeats[0]!.id;
+    const p2Edit = p2.updateOwnedProfiles([{ id: p2Seat, name: 'OfflineB', color: '#10b981' }]);
+    expect(p2Edit.error).toBeNull();
+    expect(p2Edit.qr?.kind).toBe('join_return');
+    const decodedJoin = decodeRpcQr(p2Edit.qr!.value);
+    expect(isClientRpc(decodedJoin)).toBe(true);
+    if (isClientRpc(decodedJoin) && decodedJoin.type === 'JOIN_DEVICE') {
+      expect(decodedJoin.players[0]).toMatchObject({ id: p2Seat, name: 'OfflineB', color: '#10b981' });
+    } else {
+      throw new Error('Expected JOIN_DEVICE RPC');
+    }
+    p2.dispose();
+
+    // 3. After registration & locking a bet, profile edit populates lastProfileQr without overwriting lastBatchQr
+    const storage3 = createMemoryStorage();
+    let room = createInitialRoom('Host');
+    const p3 = new PlayerController(createDefaultPlayerSession(), { storage: storage3, peers: factory });
+    p3.setRoomId(room.roomId);
+    p3.updateSeatDraft(0, { name: 'Carol', color: '#f59e0b' });
+    const p3Sess = p3.getViewSnapshot().session;
+    p3.joinViaQr();
+    room = applyClientRpc(room, {
+      v: 1,
+      roomId: room.roomId,
+      deviceId: p3Sess.deviceId,
+      seq: 1,
+      authToken: p3Sess.authToken,
+      type: 'JOIN_DEVICE',
+      transport: 'qr',
+      label: 'Carol',
+      players: p3Sess.seats,
+    }).state;
+    room = startGame(room);
+    room = selectRoundMode(room, 'true_false');
+    expect(p3.ingestHostSyncQr(encodeRpcQr(buildHostSnapshot(room)))).toBeNull();
+
+    const p3Seat = p3.getViewSnapshot().ownedSeats[0]!.id;
+    const betQr = p3.recordBet({ playerId: p3Seat, choice: 'TRUE', token: 5 });
+    expect(betQr).not.toBeNull();
+    const betQrValue = p3.getViewSnapshot().lastBatchQr!.value;
+
+    const profRes = p3.updateOwnedProfiles([{ id: p3Seat, name: 'Carolina', color: '#10b981' }]);
+    expect(profRes.error).toBeNull();
+    expect(profRes.qr?.kind).toBe('rpc');
+    expect(p3.getViewSnapshot().lastProfileQr?.value).toBe(profRes.qr!.value);
+    expect(p3.getViewSnapshot().lastBatchQr?.value).toBe(betQrValue);
+    p3.dispose();
+  });
+
   it('AsyncAttemptGuard invalidates superseded generations and tracks disposal', () => {
     const g = new AsyncAttemptGuard();
     const g1 = g.begin();

@@ -1428,4 +1428,80 @@ describe('UI integration flows', () => {
       localStorage.clear();
     }
   });
+
+  it('edits shared-phone seats one at a time and shows separate Profile Update QR button', async () => {
+    const user = userEvent.setup();
+    let host = createInitialRoom('Host');
+    const sess = createDefaultPlayerSession();
+    sess.roomId = host.roomId;
+    sess.joined = true;
+    sess.transport = 'qr';
+    sess.seats = [
+      { id: 'p_alice', name: 'Alice', color: '#f59e0b' },
+      { id: 'p_bob', name: 'Bob', color: '#10b981' },
+    ];
+    host = applyClientRpc(host, {
+      v: 1,
+      roomId: host.roomId,
+      deviceId: sess.deviceId,
+      seq: 1,
+      authToken: sess.authToken,
+      type: 'JOIN_DEVICE',
+      transport: 'qr',
+      label: 'Alice + Bob Phone',
+      players: sess.seats,
+    }).state;
+    sess.snapshot = buildHostSnapshot(host);
+
+    const ctrl = new PlayerController(sess);
+    const updateSpy = vi.spyOn(ctrl, 'updateOwnedProfiles').mockReturnValue({ error: null });
+    const hookSpy = vi.spyOn(sessionHooks, 'usePlayerController').mockReturnValue({
+      controller: ctrl,
+      view: {
+        ...ctrl.getViewSnapshot(),
+        lastBatchQr: { title: 'Bet QR', subtitle: 'Pick', value: 'E1:BET', kind: 'rpc' },
+        lastProfileQr: { title: 'Profile QR', subtitle: 'Prof', value: 'E1:PROF', kind: 'rpc' },
+      },
+    });
+
+    try {
+      render(<PlayerView initialSession={sess} onExit={() => {}} />);
+
+      expect(screen.getByRole('button', { name: 'Show Last Locked-In QR Again' })).toBeInTheDocument();
+      await user.click(screen.getByRole('button', { name: 'Show Last Profile Update QR Again' }));
+      const profDialog = screen.getByRole('dialog');
+      expect(within(profDialog).getByText('Profile QR')).toBeInTheDocument();
+      expect(profDialog.querySelector('textarea[readonly]')).toHaveValue('E1:PROF');
+      await user.click(within(profDialog).getAllByRole('button', { name: 'Close' })[0]!);
+
+      // Open profile panel -> shows seat picker (never mounts two sibling editors at once)
+      await user.click(screen.getByRole('button', { name: 'Edit name and color' }));
+      expect(screen.getByRole('button', { name: 'Edit Alice' })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Edit Bob' })).toBeInTheDocument();
+      expect(screen.queryAllByLabelText('Player name')).toHaveLength(0);
+
+      // Edit Alice and save -> returns cleanly to picker with Bob ready
+      await user.click(screen.getByRole('button', { name: 'Edit Alice' }));
+      expect(screen.getAllByLabelText('Player name')).toHaveLength(1);
+      const aliceInput = screen.getByLabelText('Player name');
+      await user.clear(aliceInput);
+      await user.type(aliceInput, 'Alicia');
+      await user.click(screen.getByRole('button', { name: 'Save' }));
+      expect(updateSpy).toHaveBeenCalledWith([
+        { id: 'p_alice', name: 'Alicia', color: '#f59e0b' },
+        { id: 'p_bob', name: 'Bob', color: '#10b981' },
+      ]);
+      expect(screen.getByRole('button', { name: 'Edit Bob' })).toBeInTheDocument();
+
+      // Edit Bob cleanly
+      await user.click(screen.getByRole('button', { name: 'Edit Bob' }));
+      expect(screen.getByLabelText('Player name')).toHaveValue('Bob');
+      await user.click(screen.getByRole('button', { name: 'Cancel' }));
+      expect(screen.getByRole('button', { name: 'Edit Alice' })).toBeInTheDocument();
+    } finally {
+      hookSpy.mockRestore();
+      updateSpy.mockRestore();
+      ctrl.dispose();
+    }
+  });
 });

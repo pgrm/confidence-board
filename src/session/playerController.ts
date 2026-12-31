@@ -63,6 +63,7 @@ export interface PlayerViewSnapshot {
   pendingOffer: { token: string; roomId?: string } | null;
   pendingSync: { token: string; snapshot: HostSnapshot } | null;
   lastBatchQr: QrPayload | null;
+  lastProfileQr: QrPayload | null;
   draftEstimates: Record<string, EstimateEntry>;
   draftBets: Record<string, BetEntry>;
   banner: Banner | null;
@@ -123,6 +124,8 @@ export class PlayerController {
   private pendingSync: { token: string; snapshot: HostSnapshot } | null = null;
   private lastBatchQr: QrPayload | null = null;
   private lastJoinQr: QrPayload | null = null;
+  private lastProfileQr: QrPayload | null = null;
+  private pendingJoinAnswerToken: string | null = null;
   private hasSubmittedRoundRpc = false;
   private draftEstimates: Record<string, EstimateEntry> = {};
   private draftBets: Record<string, BetEntry> = {};
@@ -201,6 +204,7 @@ export class PlayerController {
       pendingOffer: this.pendingOffer,
       pendingSync: this.pendingSync,
       lastBatchQr: effectiveLastQr,
+      lastProfileQr: this.lastProfileQr,
       draftEstimates: this.draftEstimates,
       draftBets: this.draftBets,
       banner: this.banner,
@@ -383,6 +387,42 @@ export class PlayerController {
         }
       : null;
 
+    this.updateSession({
+      ...this.session,
+      seats: nextSeats,
+      ...(nextSnap ? { snapshot: nextSnap } : {}),
+    });
+
+    // Before the Host registers this device, regenerate the Join/Return QR so edits are not rejected as unknown device
+    if (
+      !this.wasRegisteredOnHost &&
+      this.lastJoinQr &&
+      !(this.peer?.isOpen && this.session.transport === 'webrtc')
+    ) {
+      const joinRpc = this.buildJoinRpc('qr') as Extract<ClientRpc, { type: 'JOIN_DEVICE' }>;
+      const hasPendingAnswer = Boolean(
+        this.pendingJoinAnswerToken && this.peer && !this.peer.isOpen,
+      );
+      const qr: QrPayload = hasPendingAnswer
+        ? {
+            title: 'Show Return QR to Host',
+            subtitle:
+              'Updated name & color — Host scans this once to join and connect Live Wi-Fi.',
+            value: encodeCombinedReturnQr(joinRpc, this.pendingJoinAnswerToken!),
+            kind: 'join_return',
+          }
+        : {
+            title: 'Show Return QR to Host',
+            subtitle: `Updated name & color — show this Offline QR to register ${nextSeats.map((s) => s.name).join(', ')}.`,
+            value: encodeRpcQr(joinRpc),
+            kind: 'join_return',
+          };
+      this.lastJoinQr = qr;
+      this.lastProfileQr = null;
+      this.flash('success', 'Updated Join QR with your new name & color!');
+      return { error: null, qr };
+    }
+
     const rpc: UpdateProfileRpc = {
       v: 1,
       roomId: this.session.roomId,
@@ -393,14 +433,9 @@ export class PlayerController {
       players: Array.from(updateMap.values()),
     };
 
-    this.updateSession({
-      ...this.session,
-      seats: nextSeats,
-      ...(nextSnap ? { snapshot: nextSnap } : {}),
-    });
-
     if (this.peer?.isOpen && this.session.transport === 'webrtc') {
       if (this.peer.send(rpc)) {
+        this.lastProfileQr = null;
         this.flash('success', 'Updated name & color!');
         return { error: null };
       }
@@ -413,7 +448,7 @@ export class PlayerController {
       value: encodeRpcQr(rpc),
       kind: 'rpc',
     };
-    this.lastBatchQr = qr;
+    this.lastProfileQr = qr;
     this.emit();
     return { error: null, qr };
   }
@@ -509,6 +544,7 @@ export class PlayerController {
 
     if (merged.ownedChanged && merged.keepOwnedIds) {
       this.lastBatchQr = null;
+      this.lastProfileQr = null;
       const keep = merged.keepOwnedIds;
       this.draftBets = Object.fromEntries(
         Object.entries(this.draftBets).filter(([pid]) => keep.has(pid)),
@@ -522,12 +558,15 @@ export class PlayerController {
       this.draftEstimates = {};
       this.draftBets = {};
       this.lastBatchQr = null;
+      this.lastProfileQr = null;
       this.hasSubmittedRoundRpc = false;
     }
 
     this.wasRegisteredOnHost = Boolean(merged.nextWasRegistered);
     if (merged.registeredOnHost) {
       this.lastJoinQr = null;
+      this.pendingJoinAnswerToken = null;
+      this.lastProfileQr = null;
     }
     if (
       this.pendingOffer?.roomId &&
@@ -660,6 +699,7 @@ export class PlayerController {
           if (status === 'open') {
             this.clearConnectTimer();
             this.answerQrToken = null;
+            this.pendingJoinAnswerToken = null;
             this.session = {
               ...this.session,
               roomId: targetRoom,
@@ -678,6 +718,7 @@ export class PlayerController {
               this.clearConnectTimer();
               const stats = peer.getDiagnostics?.().candidateStats ?? null;
               this.peer = null;
+              this.pendingJoinAnswerToken = null;
               peer.close(false, 'join_ice_failed');
               recordDiagnosis(
                 classifyConnectionFailure({
@@ -750,6 +791,7 @@ export class PlayerController {
     const previousPeer = this.peer;
     const attemptGen = this.joinGuard.begin();
     this.peer = peer;
+    this.pendingJoinAnswerToken = null;
     this.hasSentJoinOnPeer = true; // Host registers from the C1: combined Return QR itself
 
     let answerToken: string;
@@ -806,7 +848,9 @@ export class PlayerController {
     };
     this.pendingOffer = null;
     this.pendingSync = null;
+    this.pendingJoinAnswerToken = answerToken;
     this.lastJoinQr = qrPayload;
+    this.lastProfileQr = null;
     this.updateSession(this.session);
 
     // Long pre-scan safety cap (120s) so Host taking >14s to aim camera never kills a valid Answer
@@ -816,6 +860,7 @@ export class PlayerController {
       if (!this.joinGuard.isDisposed() && this.peer === peer && !peer.isOpen) {
         peer.close();
         this.peer = null;
+        this.pendingJoinAnswerToken = null;
         this.rtcStatus = 'idle';
         this.flash(
           'warn',
@@ -836,6 +881,7 @@ export class PlayerController {
 
   private cancelPendingJoinAttempt(): void {
     this.joinGuard.invalidate();
+    this.pendingJoinAnswerToken = null;
     if (this.peer && !this.peer.isOpen) {
       this.clearConnectTimer();
       const pendingPeer = this.peer;
@@ -872,6 +918,8 @@ export class PlayerController {
     this.cancelPendingJoinAttempt();
     this.pendingOffer = null;
     this.pendingSync = null;
+    this.pendingJoinAnswerToken = null;
+    this.lastProfileQr = null;
     this.session = nextSession;
     const rpc = this.buildJoinRpc('qr');
     const qrPayload: QrPayload = {
@@ -1031,6 +1079,7 @@ export class PlayerController {
 
           if (status === 'open') {
             this.answerQrToken = null;
+            this.pendingJoinAnswerToken = null;
             if (!this.hasSentJoinOnPeer) {
               this.hasSentJoinOnPeer = true;
               this.session = {
@@ -1089,6 +1138,7 @@ export class PlayerController {
       }
       previousPeer?.close();
       this.pendingOffer = null;
+      this.pendingJoinAnswerToken = null;
       this.answerQrToken = answerToken;
       this.emit();
       return null;
@@ -1110,6 +1160,7 @@ export class PlayerController {
   switchTransport(kind: RemoteTransportKind): void {
     if (kind === 'qr') {
       this.clearConnectTimer();
+      this.pendingJoinAnswerToken = null;
       if (this.peer) {
         this.peer.close();
         this.peer = null;
@@ -1239,11 +1290,14 @@ export class PlayerController {
     this.clearConnectTimer();
     this.peer?.close(false, 'player_deactivated');
     this.peer = null;
+    this.pendingJoinAnswerToken = null;
     this.hasSentJoinOnPeer = false;
     this.rtcStatus = 'idle';
   }
 
   leaveAndClear(): void {
+    this.lastProfileQr = null;
+    this.pendingJoinAnswerToken = null;
     this.dispose();
     clearPlayerSession(this.deps.storage);
   }

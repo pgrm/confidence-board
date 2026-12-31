@@ -57,6 +57,7 @@ export function PlayerView({
     isRtcOpen,
     needsReconnect,
     lastBatchQr,
+    lastProfileQr,
     draftEstimates,
     draftBets,
   } = view;
@@ -65,6 +66,7 @@ export function PlayerView({
   const [scanOfferOpen, setScanOfferOpen] = useState(false);
   const [joining, setJoining] = useState(false);
   const [editingProfiles, setEditingProfiles] = useState(false);
+  const [editingSeatId, setEditingSeatId] = useState<string | null>(null);
   const [confirmDisableWakeLock, setConfirmDisableWakeLock] = useState(false);
   const [rpcQrModal, setRpcQrModal] = useState<QrPayload | null>(null);
   const lastHandledInviteIdRef = useRef<number | null>(null);
@@ -216,7 +218,10 @@ export function PlayerView({
             wakeLock={{ ...wakeLock, toggle: handleToggleWakeLock }}
             onEditProfile={
               ownedSeats.length > 0 && !takenOverAll
-                ? () => setEditingProfiles((v) => !v)
+                ? () => {
+                    setEditingSeatId(null);
+                    setEditingProfiles((v) => !v);
+                  }
                 : undefined
             }
             onConnectWifi={!needsReconnect ? openWebRtcScanner : undefined}
@@ -236,50 +241,78 @@ export function PlayerView({
             />
           )}
 
-          {editingProfiles && ownedSeats.length > 0 && (
-            <div className="card stack">
-              <div className="row-between">
-                <h3>Edit Name &amp; Color</h3>
-                <button
-                  type="button"
-                  className="btn-sm"
-                  onClick={() => setEditingProfiles(false)}
-                >
-                  Done
-                </button>
+          {editingProfiles && ownedSeats.length > 0 && (() => {
+            const activeSeat =
+              ownedSeats.length === 1
+                ? ownedSeats[0]!
+                : ownedSeats.find((s) => s.id === editingSeatId) ?? null;
+            const closePanel = () => {
+              setEditingSeatId(null);
+              setEditingProfiles(false);
+            };
+            return (
+              <div className="card stack">
+                <div className="row-between">
+                  <h3>Edit Name &amp; Color</h3>
+                  <button type="button" className="btn-sm" onClick={closePanel}>
+                    Done
+                  </button>
+                </div>
+                {activeSeat ? (() => {
+                  const otherPlayers = (snap?.players ?? []).filter((p) => p.id !== activeSeat.id);
+                  const disabledColors = otherPlayers.map((p) => p.color);
+                  const disabledOwners = Object.fromEntries(
+                    otherPlayers.map((p) => [normalizeColor(p.color), p.name]),
+                  );
+                  return (
+                    <PlayerProfileEditor
+                      key={`${activeSeat.id}:${activeSeat.name}:${activeSeat.color}`}
+                      title={ownedSeats.length > 1 ? activeSeat.name : undefined}
+                      initialName={activeSeat.name}
+                      initialColor={activeSeat.color}
+                      disabledColors={disabledColors}
+                      disabledOwners={disabledOwners}
+                      onSave={(patch) => {
+                        const nextUpdates = ownedSeats.map((s) =>
+                          s.id === activeSeat.id
+                            ? { id: s.id, name: patch.name, color: patch.color }
+                            : { id: s.id, name: s.name, color: s.color },
+                        );
+                        const res = controller.updateOwnedProfiles(nextUpdates);
+                        if (res.error) return res.error;
+                        if (res.qr) setRpcQrModal(res.qr);
+                        return null;
+                      }}
+                      onCancel={() => {
+                        if (ownedSeats.length === 1) closePanel();
+                        else setEditingSeatId(null);
+                      }}
+                    />
+                  );
+                })() : (
+                  <div className="stack">
+                    <span className="tiny">Pick one seat to edit at a time:</span>
+                    {ownedSeats.map((seat) => (
+                      <div key={seat.id} className="player-row">
+                        <div className="row">
+                          <span className="seat-dot" style={{ background: seat.color }} />
+                          <strong>{seat.name}</strong>
+                        </div>
+                        <button
+                          type="button"
+                          className="btn-sm"
+                          aria-label={`Edit ${seat.name}`}
+                          onClick={() => setEditingSeatId(seat.id)}
+                        >
+                          Edit
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
-              {ownedSeats.map((seat) => {
-                const otherPlayers = (snap?.players ?? []).filter((p) => p.id !== seat.id);
-                const disabledColors = otherPlayers.map((p) => p.color);
-                const disabledOwners = Object.fromEntries(
-                  otherPlayers.map((p) => [normalizeColor(p.color), p.name]),
-                );
-                return (
-                  <PlayerProfileEditor
-                    key={`${seat.id}:${seat.name}:${seat.color}`}
-                    title={ownedSeats.length > 1 ? seat.name : undefined}
-                    initialName={seat.name}
-                    initialColor={seat.color}
-                    disabledColors={disabledColors}
-                    disabledOwners={disabledOwners}
-                    onSave={(patch) => {
-                      const nextUpdates = ownedSeats.map((s) =>
-                        s.id === seat.id
-                          ? { id: s.id, name: patch.name, color: patch.color }
-                          : { id: s.id, name: s.name, color: s.color },
-                      );
-                      const res = controller.updateOwnedProfiles(nextUpdates);
-                      if (res.error) return res.error;
-                      if (res.qr) setRpcQrModal(res.qr);
-                      setEditingProfiles(false);
-                      return null;
-                    }}
-                    onCancel={() => setEditingProfiles(false)}
-                  />
-                );
-              })}
-            </div>
-          )}
+            );
+          })()}
 
           {needsReconnect && (
             <div className="alert alert-warn stack">
@@ -545,12 +578,13 @@ export function PlayerView({
               })()}
 
               {lastBatchQr && (
-                <button
-                  type="button"
-                  className="btn-warn btn-block"
-                  onClick={() => setRpcQrModal(lastBatchQr)}
-                >
+                <button type="button" className="btn-warn btn-block" onClick={() => setRpcQrModal(lastBatchQr)}>
                   Show Last Locked-In QR Again
+                </button>
+              )}
+              {lastProfileQr && (
+                <button type="button" className="btn-sm btn-block" onClick={() => setRpcQrModal(lastProfileQr)}>
+                  Show Last Profile Update QR Again
                 </button>
               )}
 
