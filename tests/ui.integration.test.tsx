@@ -1489,7 +1489,6 @@ describe('UI integration flows', () => {
       await user.click(screen.getByRole('button', { name: 'Save' }));
       expect(updateSpy).toHaveBeenCalledWith([
         { id: 'p_alice', name: 'Alicia', color: '#f59e0b' },
-        { id: 'p_bob', name: 'Bob', color: '#10b981' },
       ]);
       expect(screen.getByRole('button', { name: 'Edit Bob' })).toBeInTheDocument();
 

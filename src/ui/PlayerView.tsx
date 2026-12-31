@@ -273,12 +273,9 @@ export function PlayerView({
                       disabledColors={disabledColors}
                       disabledOwners={disabledOwners}
                       onSave={(patch) => {
-                        const nextUpdates = ownedSeats.map((s) =>
-                          s.id === activeSeat.id
-                            ? { id: s.id, name: patch.name, color: patch.color }
-                            : { id: s.id, name: s.name, color: s.color },
-                        );
-                        const res = controller.updateOwnedProfiles(nextUpdates);
+                        const res = controller.updateOwnedProfiles([
+                          { id: activeSeat.id, name: patch.name, color: patch.color },
+                        ]);
                         if (res.error) return res.error;
                         if (res.qr) setRpcQrModal(res.qr);
                         return null;

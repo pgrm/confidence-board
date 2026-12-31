@@ -501,6 +501,58 @@ describe('room reducer & RPC engine', () => {
     expect(isValidRoomState({ ...state, completedGames: [{ gameNumber: 1, standings: null }] })).toBe(false);
   });
 
+  it('JOIN_DEVICE after Round 1 starts updates owned seat name and untaken color while ignoring taken colors', () => {
+    let state = createInitialRoom('Alice');
+    const joined = applyClientRpc(state, {
+      v: 1,
+      roomId: state.roomId,
+      deviceId: 'd_bob',
+      seq: 1,
+      authToken: 'secret_bob_1234',
+      type: 'JOIN_DEVICE',
+      transport: 'qr',
+      label: 'Bob Phone',
+      players: [{ id: 'p_bob', name: 'Bob', color: '#f59e0b' }],
+    });
+    expect(joined.accepted).toBe(true);
+    state = startGame(joined.state);
+
+    // Re-join with updated name and Alice's taken color -> updates name, keeps untaken color
+    const takenRes = applyClientRpc(state, {
+      v: 1,
+      roomId: state.roomId,
+      deviceId: 'd_bob',
+      seq: 2,
+      authToken: 'secret_bob_1234',
+      type: 'JOIN_DEVICE',
+      transport: 'qr',
+      label: 'Bobby Phone',
+      players: [{ id: 'p_bob', name: 'Bobby', color: state.players[0]!.color }],
+    });
+    expect(takenRes.accepted).toBe(true);
+    const bob1 = takenRes.state.players.find((p) => p.id === 'p_bob')!;
+    expect(bob1.name).toBe('Bobby');
+    expect(bob1.color).toBe('#f59e0b');
+    expect(takenRes.state.devices['d_bob']?.label).toBe('Bobby Phone');
+
+    // Re-join with untaken color -> applies both name and color
+    const okRes = applyClientRpc(takenRes.state, {
+      v: 1,
+      roomId: state.roomId,
+      deviceId: 'd_bob',
+      seq: 3,
+      authToken: 'secret_bob_1234',
+      type: 'JOIN_DEVICE',
+      transport: 'qr',
+      label: 'Robert Phone',
+      players: [{ id: 'p_bob', name: 'Robert', color: '#10b981' }],
+    });
+    expect(okRes.accepted).toBe(true);
+    const bob2 = okRes.state.players.find((p) => p.id === 'p_bob')!;
+    expect(bob2.name).toBe('Robert');
+    expect(bob2.color).toBe('#10b981');
+  });
+
   it('enforces unique player colors across Host seats, JOIN_DEVICE, and UPDATE_PROFILE', () => {
     let state = createInitialRoom('Alice', '#38bdf8');
     // Explicit duplicate on addHostLocalPlayer is rejected

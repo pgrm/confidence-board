@@ -1977,7 +1977,52 @@ describe('PlayerController deep module', () => {
     expect(profRes.qr?.kind).toBe('rpc');
     expect(p3.getViewSnapshot().lastProfileQr?.value).toBe(profRes.qr!.value);
     expect(p3.getViewSnapshot().lastBatchQr?.value).toBe(betQrValue);
+
+    // Unrelated snapshot (still showing Carol/#f59e0b) must RETAIN lastProfileQr
+    const unrelatedSnap = buildHostSnapshot(room);
+    expect(p3.ingestHostSyncQr(encodeRpcQr(unrelatedSnap))).toBeNull();
+    expect(p3.getViewSnapshot().lastProfileQr?.value).toBe(profRes.qr!.value);
+
+    // Snapshot confirming Carolina/#10b981 clears lastProfileQr
+    const decodedProf = decodeRpcQr(profRes.qr!.value);
+    if (!isClientRpc(decodedProf)) throw new Error('Expected ClientRpc');
+    const confirmedRoom = applyClientRpc(room, decodedProf).state;
+    expect(p3.ingestHostSyncQr(encodeRpcQr(buildHostSnapshot(confirmedRoom)))).toBeNull();
+    expect(p3.getViewSnapshot().lastProfileQr).toBeNull();
     p3.dispose();
+
+    // 4. Shared 2-seat single-seat update sends ONLY that seat and blocks sibling color collision
+    const storage4 = createMemoryStorage();
+    const p4 = new PlayerController(createDefaultPlayerSession(), { storage: storage4, peers: factory });
+    p4.setRoomId('ROOM77');
+    p4.updateSeatDraft(0, { name: 'One', color: '#f59e0b' });
+    p4.addSeatDraft();
+    p4.updateSeatDraft(1, { name: 'Two', color: '#10b981' });
+    const p4Sess = p4.getViewSnapshot().session;
+    let sharedRoom = createInitialRoom('Host');
+    sharedRoom = applyClientRpc(sharedRoom, {
+      v: 1,
+      roomId: sharedRoom.roomId,
+      deviceId: p4Sess.deviceId,
+      seq: 1,
+      authToken: p4Sess.authToken,
+      type: 'JOIN_DEVICE',
+      transport: 'qr',
+      label: 'One + Two',
+      players: p4Sess.seats,
+    }).state;
+    p4.ingestHostSyncQr(encodeRpcQr(buildHostSnapshot(sharedRoom)));
+    const s1 = p4.getViewSnapshot().ownedSeats[0]!.id;
+    expect(p4.updateOwnedProfiles([{ id: s1, name: 'OneX', color: '#10b981' }]).error).toContain('Two');
+    const singleOk = p4.updateOwnedProfiles([{ id: s1, name: 'OneX', color: '#a78bfa' }]);
+    expect(singleOk.error).toBeNull();
+    const decodedSingle = decodeRpcQr(singleOk.qr!.value);
+    if (isClientRpc(decodedSingle) && decodedSingle.type === 'UPDATE_PROFILE') {
+      expect(decodedSingle.players).toEqual([{ id: s1, name: 'OneX', color: '#a78bfa' }]);
+    } else {
+      throw new Error('Expected UPDATE_PROFILE RPC');
+    }
+    p4.dispose();
   });
 
   it('AsyncAttemptGuard invalidates superseded generations and tracks disposal', () => {

@@ -125,6 +125,7 @@ export class PlayerController {
   private lastBatchQr: QrPayload | null = null;
   private lastJoinQr: QrPayload | null = null;
   private lastProfileQr: QrPayload | null = null;
+  private pendingProfileTargets: Record<string, { name: string; color: string }> | null = null;
   private pendingJoinAnswerToken: string | null = null;
   private hasSubmittedRoundRpc = false;
   private draftEstimates: Record<string, EstimateEntry> = {};
@@ -342,11 +343,17 @@ export class PlayerController {
     }
 
     const updateMap = new Map<string, { id: string; name: string; color: string }>();
-    const otherTableColors = new Set(
-      (this.session.snapshot?.players ?? [])
-        .filter((p) => p.deviceId !== this.session.deviceId)
-        .map((p) => normalizeColor(p.color)),
-    );
+    const updateIds = new Set(updates.map((u) => u.id));
+    const snapOthers = (this.session.snapshot?.players ?? []).filter((p) => !updateIds.has(p.id));
+    const otherPlayers = this.wasRegisteredOnHost
+      ? snapOthers
+      : [
+          ...snapOthers,
+          ...this.session.seats.filter(
+            (s) => !updateIds.has(s.id) && !snapOthers.some((p) => p.id === s.id),
+          ),
+        ];
+    const otherTableColors = new Set(otherPlayers.map((p) => normalizeColor(p.color)));
     const usedInBatch = new Set<string>(otherTableColors);
 
     for (const raw of updates) {
@@ -359,9 +366,7 @@ export class PlayerController {
       }
       const norm = normalizeColor(raw.color);
       if (usedInBatch.has(norm)) {
-        const owner = (this.session.snapshot?.players ?? []).find(
-          (p) => p.deviceId !== this.session.deviceId && normalizeColor(p.color) === norm,
-        );
+        const owner = otherPlayers.find((p) => normalizeColor(p.color) === norm);
         return {
           error: owner
             ? `That color is already taken by ${owner.name}.`
@@ -393,9 +398,10 @@ export class PlayerController {
       ...(nextSnap ? { snapshot: nextSnap } : {}),
     });
 
-    // Before the Host registers this device, regenerate the Join/Return QR so edits are not rejected as unknown device
+    // Before the Host registers this device (and before any round RPC), regenerate the Join/Return QR so edits are not rejected as unknown device
     if (
       !this.wasRegisteredOnHost &&
+      !this.hasSubmittedRoundRpc &&
       this.lastJoinQr &&
       !(this.peer?.isOpen && this.session.transport === 'webrtc')
     ) {
@@ -419,6 +425,7 @@ export class PlayerController {
           };
       this.lastJoinQr = qr;
       this.lastProfileQr = null;
+      this.pendingProfileTargets = null;
       this.flash('success', 'Updated Join QR with your new name & color!');
       return { error: null, qr };
     }
@@ -436,6 +443,7 @@ export class PlayerController {
     if (this.peer?.isOpen && this.session.transport === 'webrtc') {
       if (this.peer.send(rpc)) {
         this.lastProfileQr = null;
+        this.pendingProfileTargets = null;
         this.flash('success', 'Updated name & color!');
         return { error: null };
       }
@@ -449,6 +457,9 @@ export class PlayerController {
       kind: 'rpc',
     };
     this.lastProfileQr = qr;
+    this.pendingProfileTargets = Object.fromEntries(
+      Array.from(updateMap.entries()).map(([id, p]) => [id, { name: p.name, color: p.color }]),
+    );
     this.emit();
     return { error: null, qr };
   }
@@ -544,8 +555,14 @@ export class PlayerController {
 
     if (merged.ownedChanged && merged.keepOwnedIds) {
       this.lastBatchQr = null;
-      this.lastProfileQr = null;
       const keep = merged.keepOwnedIds;
+      if (
+        this.pendingProfileTargets &&
+        !Object.keys(this.pendingProfileTargets).some((pid) => keep.has(pid))
+      ) {
+        this.lastProfileQr = null;
+        this.pendingProfileTargets = null;
+      }
       this.draftBets = Object.fromEntries(
         Object.entries(this.draftBets).filter(([pid]) => keep.has(pid)),
       );
@@ -559,6 +576,7 @@ export class PlayerController {
       this.draftBets = {};
       this.lastBatchQr = null;
       this.lastProfileQr = null;
+      this.pendingProfileTargets = null;
       this.hasSubmittedRoundRpc = false;
     }
 
@@ -566,7 +584,6 @@ export class PlayerController {
     if (merged.registeredOnHost) {
       this.lastJoinQr = null;
       this.pendingJoinAnswerToken = null;
-      this.lastProfileQr = null;
     }
     if (
       this.pendingOffer?.roomId &&
@@ -576,11 +593,27 @@ export class PlayerController {
       this.pendingOffer = null;
     }
 
-    this.updateSession(merged.nextSession);
-
     const revertedOnSameRev = Boolean(
       prevSnap && incoming.rev === prevSnap.rev && merged.profileChangedByHost,
     );
+    const profileConfirmed =
+      this.pendingProfileTargets !== null &&
+      Object.entries(this.pendingProfileTargets).every(([pid, target]) => {
+        const pl = incoming.players.find((x) => x.id === pid);
+        return (
+          Boolean(pl) &&
+          pl!.name === target.name &&
+          normalizeColor(pl!.color) === normalizeColor(target.color)
+        );
+      });
+    // Retain unscanned Offline Profile QR across unrelated/same-rev syncs until Host confirms the update
+    if (profileConfirmed) {
+      this.lastProfileQr = null;
+      this.pendingProfileTargets = null;
+    }
+
+    this.updateSession(merged.nextSession);
+
     this.flash(
       revertedOnSameRev ? 'warn' : 'success',
       revertedOnSameRev
@@ -851,6 +884,7 @@ export class PlayerController {
     this.pendingJoinAnswerToken = answerToken;
     this.lastJoinQr = qrPayload;
     this.lastProfileQr = null;
+    this.pendingProfileTargets = null;
     this.updateSession(this.session);
 
     // Long pre-scan safety cap (120s) so Host taking >14s to aim camera never kills a valid Answer
@@ -920,6 +954,7 @@ export class PlayerController {
     this.pendingSync = null;
     this.pendingJoinAnswerToken = null;
     this.lastProfileQr = null;
+    this.pendingProfileTargets = null;
     this.session = nextSession;
     const rpc = this.buildJoinRpc('qr');
     const qrPayload: QrPayload = {
@@ -1297,6 +1332,7 @@ export class PlayerController {
 
   leaveAndClear(): void {
     this.lastProfileQr = null;
+    this.pendingProfileTargets = null;
     this.pendingJoinAnswerToken = null;
     this.dispose();
     clearPlayerSession(this.deps.storage);
