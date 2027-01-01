@@ -2213,6 +2213,73 @@ describe('PlayerController deep module', () => {
     p.dispose();
   });
 
+  it('retains profile update retry QR after live WebRTC enqueue until Host snapshot confirms it', async () => {
+    const { compressSdp } = await import('../src/protocol/sdpCodec');
+    const fp = '00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF';
+    const offerToken = compressSdp({
+      type: 'offer',
+      sdp:
+        [
+          'v=0',
+          'o=- 1 2 IN IP4 127.0.0.1',
+          's=-',
+          't=0 0',
+          'a=group:BUNDLE 0',
+          'm=application 9 UDP/DTLS/SCTP webrtc-datachannel',
+          'c=IN IP4 0.0.0.0',
+          'a=ice-ufrag:RetryUfrag1',
+          'a=ice-pwd:EfGh5678IjKl9012MnOp3456',
+          `a=fingerprint:sha-256 ${fp}`,
+          'a=setup:actpass',
+          'a=mid:0',
+          'a=sctp-port:5000',
+          'a=candidate:1 1 udp 2122260223 192.168.1.42 54321 typ host',
+          'a=end-of-candidates',
+        ].join('\r\n') + '\r\n',
+    });
+
+    const storage = createMemoryStorage();
+    const { peers, factory } = createFakePeerFactory();
+    let room = createInitialRoom('Host');
+    const p = new PlayerController(createDefaultPlayerSession(), { storage, peers: factory });
+    p.setRoomId(room.roomId);
+    p.updateSeatDraft(0, { name: 'Before', color: '#f59e0b' });
+    expect(await p.acceptOfferQr(offerToken, room.roomId)).toBeNull();
+    peers[0]!.simulateOpen();
+    const joinMsg = peers[0]!.sent[0] as Parameters<typeof applyClientRpc>[1];
+    const joined = applyClientRpc(room, joinMsg);
+    expect(joined.accepted).toBe(true);
+    room = joined.state;
+    peers[0]!.simulateMessage(buildHostSnapshot(room));
+
+    const seatId = p.getViewSnapshot().ownedSeats[0]!.id;
+    // Live send succeeds locally (enqueued) but Host never receives it
+    const res = p.updateOwnedProfiles([{ id: seatId, name: 'After', color: '#a78bfa' }]);
+    expect(res.error).toBeNull();
+    expect(res.qr).toBeUndefined();
+    const sentRpc = peers[0]!.sent[1];
+    const retryQr = p.getViewSnapshot().lastProfileQr;
+    expect(retryQr).not.toBeNull();
+    expect(retryQr?.kind).toBe('rpc');
+    const decodedRetry = decodeRpcQr(retryQr!.value);
+    expect(decodedRetry).toEqual(sentRpc);
+
+    // Drop connection and sync stale/same-rev Host snapshot showing old profile -> retry QR stays retained
+    peers[0]!.simulateStatus('closed');
+    expect(p.ingestHostSyncQr(encodeRpcQr(buildHostSnapshot(room)))).toBeNull();
+    expect(p.getViewSnapshot().lastProfileQr?.value).toBe(retryQr!.value);
+
+    // Apply retained retry QR on Host and ingest confirming snapshot -> clears retry QR and updates seat
+    if (!isClientRpc(decodedRetry)) throw new Error('Expected UPDATE_PROFILE RPC');
+    const confirmed = applyClientRpc(room, decodedRetry);
+    expect(confirmed.accepted).toBe(true);
+    room = confirmed.state;
+    expect(p.ingestHostSyncQr(encodeRpcQr(buildHostSnapshot(room)))).toBeNull();
+    expect(p.getViewSnapshot().lastProfileQr).toBeNull();
+    expect(p.getViewSnapshot().ownedSeats[0]).toMatchObject({ name: 'After', color: '#a78bfa' });
+    p.dispose();
+  });
+
   it('AsyncAttemptGuard invalidates superseded generations and tracks disposal', () => {
     const g = new AsyncAttemptGuard();
     const g1 = g.begin();

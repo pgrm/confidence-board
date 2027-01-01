@@ -490,16 +490,6 @@ export class PlayerController {
       })),
     };
 
-    if (this.peer?.isOpen && this.session.transport === 'webrtc') {
-      if (this.peer.send(rpc)) {
-        this.lastProfileQr = null;
-        this.pendingProfileTargets = null;
-        this.flash('success', 'Updated name & color!');
-        return { error: null };
-      }
-      this.flash('warn', 'Live Wi-Fi hiccup — show this QR to the Host to update.');
-    }
-
     const qr: QrPayload = {
       title: 'Show Profile Update QR to Host',
       subtitle: 'Updates your name and color on the Host board.',
@@ -508,6 +498,16 @@ export class PlayerController {
     };
     this.lastProfileQr = qr;
     this.pendingProfileTargets = mergedTargets;
+
+    if (this.peer?.isOpen && this.session.transport === 'webrtc') {
+      if (this.peer.send(rpc)) {
+        // Retain retry QR & pending targets until a Host snapshot confirms the edit
+        this.flash('success', 'Updated name & color!');
+        return { error: null };
+      }
+      this.flash('warn', 'Live Wi-Fi hiccup — show this QR to the Host to update.');
+    }
+
     this.emit();
     return { error: null, qr };
   }
