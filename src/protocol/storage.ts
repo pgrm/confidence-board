@@ -1,6 +1,7 @@
 import {
   HEX_COLOR_PATTERN,
   MAX_NAME_LENGTH,
+  MAX_PROCESSED_SEQS,
   MAX_SEATS_PER_DEVICE,
   VALID_PHASES,
   VALID_ROUND_MODES,
@@ -227,7 +228,7 @@ export function isValidRoomState(v: unknown): v is RoomState {
   const ar = v['activeRound'];
   if (!isPlainObject(ar['estimates']) || !isPlainObject(ar['bets'])) return false;
   if (!Array.isArray(v['history'])) return false;
-  if (!isPlainObject(v['processedSeqs'])) return false;
+  if (!isPlainObject(v['processedSeqs']) || Object.keys(v['processedSeqs']).length > MAX_PROCESSED_SEQS) return false;
   return true;
 }
 

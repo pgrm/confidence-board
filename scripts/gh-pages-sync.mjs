@@ -34,9 +34,22 @@ function remoteBranchExists(remote, branch, repoDir) {
 function copyDirContents(sourceDir, targetDir) {
   fs.mkdirSync(targetDir, { recursive: true });
   for (const entry of fs.readdirSync(sourceDir)) {
-    fs.cpSync(path.join(sourceDir, entry), path.join(targetDir, entry), {
-      recursive: true,
-    });
+    if (entry === '.git') {
+      throw new Error(`Refusing to copy disallowed ".git" entry from ${sourceDir}`);
+    }
+    const srcPath = path.join(sourceDir, entry);
+    const dstPath = path.join(targetDir, entry);
+    const st = fs.lstatSync(srcPath);
+    if (st.isSymbolicLink()) {
+      throw new Error(`Refusing to copy symlink from build artifact: ${srcPath}`);
+    }
+    if (st.isDirectory()) {
+      copyDirContents(srcPath, dstPath);
+    } else if (st.isFile()) {
+      fs.copyFileSync(srcPath, dstPath);
+    } else {
+      throw new Error(`Refusing to copy non-regular file from build artifact: ${srcPath}`);
+    }
   }
 }
 

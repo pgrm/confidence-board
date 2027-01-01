@@ -5,6 +5,7 @@ import {
   HEX_COLOR_PATTERN,
   MAX_NAME_LENGTH,
   MAX_PLAYERS_PER_ROOM,
+  MAX_PROCESSED_SEQS,
   MAX_SEATS_PER_DEVICE,
   MAX_TOKEN_VALUE,
   MODE_CHOICES,
@@ -33,6 +34,43 @@ import {
 import { buildNumberLine, evaluateRoundOutcomes } from './scoring';
 
 const CROCKFORD_ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
+export { MAX_PROCESSED_SEQS };
+
+function recordProcessedSeq(
+  processedSeqs: Record<string, number>,
+  dedupeKey: string,
+  seq: number,
+): Record<string, number> {
+  const next: Record<string, number> = {};
+  for (const [k, v] of Object.entries(processedSeqs)) {
+    if (k !== dedupeKey && hasOwn(processedSeqs, k)) {
+      next[k] = v;
+    }
+  }
+  next[dedupeKey] = seq;
+  const keys = Object.keys(next);
+  if (keys.length > MAX_PROCESSED_SEQS) {
+    let excess = keys.length - MAX_PROCESSED_SEQS;
+    // Evict oldest round-scoped keys first so JOIN_DEVICE (round 0) replay protection survives
+    for (const k of keys) {
+      if (excess <= 0) break;
+      if (k !== dedupeKey && !k.endsWith(':0:JOIN_DEVICE')) {
+        delete next[k];
+        excess -= 1;
+      }
+    }
+    if (excess > 0) {
+      for (const k of Object.keys(next)) {
+        if (excess <= 0) break;
+        if (k !== dedupeKey) {
+          delete next[k];
+          excess -= 1;
+        }
+      }
+    }
+  }
+  return next;
+}
 
 export function randomId(prefix: string, length = 8): string {
   const bytes = new Uint8Array(length);
@@ -924,7 +962,7 @@ export function applyClientRpc(
               lastSeenAt: now,
             },
           },
-          processedSeqs: { ...state.processedSeqs, [dedupeKey]: rpc.seq },
+          processedSeqs: recordProcessedSeq(state.processedSeqs, dedupeKey, rpc.seq),
         }),
         accepted: true,
       };
@@ -991,7 +1029,7 @@ export function applyClientRpc(
         devices: { ...state.devices, [rpc.deviceId]: nextDevice },
         deviceSecrets: nextSecrets,
         players: [...otherPlayers, ...nextOwned],
-        processedSeqs: { ...state.processedSeqs, [dedupeKey]: rpc.seq },
+        processedSeqs: recordProcessedSeq(state.processedSeqs, dedupeKey, rpc.seq),
       }),
       accepted: true,
     };
@@ -1071,7 +1109,7 @@ export function applyClientRpc(
           ...state.activeRound,
           estimates: nextEstimates,
         },
-        processedSeqs: { ...state.processedSeqs, [dedupeKey]: rpc.seq },
+        processedSeqs: recordProcessedSeq(state.processedSeqs, dedupeKey, rpc.seq),
       }),
       accepted: true,
     };
@@ -1144,7 +1182,7 @@ export function applyClientRpc(
           ...state.activeRound,
           bets: nextBets,
         },
-        processedSeqs: { ...state.processedSeqs, [dedupeKey]: rpc.seq },
+        processedSeqs: recordProcessedSeq(state.processedSeqs, dedupeKey, rpc.seq),
       }),
       accepted: true,
     };

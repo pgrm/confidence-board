@@ -23,6 +23,7 @@ export const MAX_SEATS_PER_DEVICE = 6;
 export const MAX_PLAYERS_PER_ROOM = 24;
 export const MAX_NAME_LENGTH = 32;
 export const MAX_TOKEN_VALUE = 1e12;
+export const MAX_PROCESSED_SEQS = 256;
 export const SAFE_ID_PATTERN = /^[a-zA-Z0-9_-]{1,32}$/;
 export const AUTH_TOKEN_PATTERN = /^\S{8,64}$/;
 export const HEX_COLOR_PATTERN = /^#[0-9a-fA-F]{6}$/;

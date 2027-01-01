@@ -498,4 +498,45 @@ describe('room reducer & RPC engine', () => {
     expect(isValidRoomState({ ...state, completedGames: [null] })).toBe(false);
     expect(isValidRoomState({ ...state, completedGames: [{ gameNumber: 1, standings: null }] })).toBe(false);
   });
+
+  it('caps processedSeqs at MAX_PROCESSED_SEQS and rejects oversized persisted maps', () => {
+    let state = createInitialRoom('Alice');
+    const join = applyClientRpc(state, {
+      v: 1,
+      roomId: state.roomId,
+      deviceId: 'd_cap',
+      seq: 1,
+      authToken: 'secret_cap_1234',
+      type: 'JOIN_DEVICE',
+      transport: 'qr',
+      label: 'Cap Phone',
+      players: [{ id: 'p_cap', name: 'Cap', color: '#f59e0b' }],
+    });
+    expect(join.accepted).toBe(true);
+    state = join.state;
+
+    // Seed 260 synthetic dedupe entries
+    const bloated: Record<string, number> = {};
+    for (let i = 0; i < 260; i++) bloated[`old_${i}:1:SUBMIT_BETS`] = 1;
+    state = { ...state, processedSeqs: bloated };
+    expect(isValidRoomState(state)).toBe(false);
+
+    // Next accepted RPC prunes processedSeqs back down to <= 256 while preserving the newest key
+    const nextJoin = applyClientRpc(state, {
+      v: 1,
+      roomId: state.roomId,
+      deviceId: 'd_cap',
+      seq: 2,
+      authToken: 'secret_cap_1234',
+      type: 'JOIN_DEVICE',
+      transport: 'qr',
+      label: 'Cap Phone',
+      players: [{ id: 'p_cap', name: 'Cap', color: '#f59e0b' }],
+    });
+    expect(nextJoin.accepted).toBe(true);
+    const keys = Object.keys(nextJoin.state.processedSeqs);
+    expect(keys.length).toBeLessThanOrEqual(256);
+    expect(nextJoin.state.processedSeqs['d_cap:0:JOIN_DEVICE']).toBe(2);
+    expect(isValidRoomState(nextJoin.state)).toBe(true);
+  });
 });

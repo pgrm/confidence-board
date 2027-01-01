@@ -1417,4 +1417,36 @@ describe('PlayerController deep module', () => {
     expect(p2.getViewSnapshot().session.joined).toBe(false);
     p2.dispose();
   });
+
+  it('caps HostController pendingSlots to prevent unbounded WebRTC peer accumulation', async () => {
+    const storage = createMemoryStorage();
+    const createdPeers: FakePeer[] = [];
+    const factory: PeerFactory = {
+      isSupported: () => true,
+      create: (callbacks) => {
+        const p = new FakePeer(callbacks);
+        p.offerToken = `W1:OFFER_${createdPeers.length}`;
+        createdPeers.push(p);
+        return p;
+      },
+    };
+    const host = new HostController(createInitialRoom('Host'), { storage, peers: factory });
+    const internal = host as unknown as { pendingSlots: Map<string, { slotId: string; peer: PeerLike; boundDeviceId: string | null; offerToken: string; step: 'show_offer' }> };
+    for (let i = 0; i < 18; i++) {
+      const p = new FakePeer({});
+      createdPeers.push(p);
+      internal.pendingSlots.set(`stale_${i}`, {
+        slotId: `stale_${i}`,
+        peer: p,
+        boundDeviceId: null,
+        offerToken: `W1:STALE_${i}`,
+        step: 'show_offer',
+      });
+    }
+    await host.prepareLobbyJoinQr(true);
+    expect(internal.pendingSlots.size).toBeLessThanOrEqual(16);
+    const closedCount = createdPeers.filter((p) => p.closed).length;
+    expect(closedCount).toBeGreaterThanOrEqual(3);
+    host.dispose();
+  });
 });

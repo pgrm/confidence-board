@@ -80,6 +80,7 @@ interface PendingSlot {
 }
 
 const UNBOUND_HANDSHAKE_TIMEOUT_MS = 12000;
+export const MAX_PENDING_SLOTS = 16;
 
 /**
  * Deep module owning all Host session state synchronously:
@@ -914,6 +915,28 @@ export class HostController {
     }
 
     slot.peer = peer;
+    while (this.pendingSlots.size >= MAX_PENDING_SLOTS) {
+      let evictId: string | null = null;
+      for (const [id, existing] of this.pendingSlots.entries()) {
+        if (id !== this.activePairingSlotId && !existing.boundDeviceId) {
+          evictId = id;
+          break;
+        }
+      }
+      if (!evictId) {
+        for (const id of this.pendingSlots.keys()) {
+          if (id !== this.activePairingSlotId) {
+            evictId = id;
+            break;
+          }
+        }
+      }
+      if (!evictId) {
+        evictId = this.pendingSlots.keys().next().value ?? null;
+      }
+      if (!evictId) break;
+      this.cleanupPendingSlot(evictId);
+    }
     this.pendingSlots.set(slotId, slot);
     // Track slot immediately so cancelWebRtcPairing() works even during ICE gathering
     this.activePairingSlotId = slotId;
