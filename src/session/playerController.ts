@@ -384,6 +384,49 @@ export class PlayerController {
       updateMap.set(raw.id, { id: raw.id, name: cleanName, color: raw.color });
     }
 
+    const isPreRegJoinEdit =
+      !this.wasRegisteredOnHost &&
+      !this.hasSubmittedRoundRpc &&
+      Boolean(this.lastJoinQr) &&
+      !(this.peer?.isOpen && this.session.transport === 'webrtc');
+
+    const seatIdSet = new Set(this.session.seats.map((s) => s.id));
+    const mergedTargets: Record<string, { name: string; color: string }> = {};
+    if (!isPreRegJoinEdit && this.pendingProfileTargets) {
+      for (const [pid, target] of Object.entries(this.pendingProfileTargets)) {
+        if (seatIdSet.has(pid)) mergedTargets[pid] = target;
+      }
+    }
+    for (const [pid, p] of updateMap.entries()) {
+      mergedTargets[pid] = { name: p.name, color: p.color };
+    }
+
+    if (!isPreRegJoinEdit && this.pendingProfileTargets) {
+      const mergedIds = new Set(Object.keys(mergedTargets));
+      const externalPlayers = (this.session.snapshot?.players ?? []).filter(
+        (p) => !mergedIds.has(p.id),
+      );
+      const seenMergedColors = new Set<string>(
+        externalPlayers.map((p) => normalizeColor(p.color)),
+      );
+      for (const patch of updateMap.values()) {
+        seenMergedColors.add(normalizeColor(patch.color));
+      }
+      for (const [pid, target] of Object.entries(mergedTargets)) {
+        if (updateIds.has(pid)) continue;
+        const norm = normalizeColor(target.color);
+        if (seenMergedColors.has(norm)) {
+          const owner = externalPlayers.find((p) => normalizeColor(p.color) === norm);
+          return {
+            error: owner
+              ? `Pending color for ${target.name} is already taken by ${owner.name}. Edit ${target.name} to pick another color.`
+              : `Pending color for ${target.name} conflicts with another player.`,
+          };
+        }
+        seenMergedColors.add(norm);
+      }
+    }
+
     const nextSeats = this.session.seats.map((s) => {
       const patch = updateMap.get(s.id);
       return patch ? { ...s, name: patch.name, color: patch.color } : s;
@@ -406,12 +449,7 @@ export class PlayerController {
     });
 
     // Before the Host registers this device (and before any round RPC), regenerate the Join/Return QR so edits are not rejected as unknown device
-    if (
-      !this.wasRegisteredOnHost &&
-      !this.hasSubmittedRoundRpc &&
-      this.lastJoinQr &&
-      !(this.peer?.isOpen && this.session.transport === 'webrtc')
-    ) {
+    if (isPreRegJoinEdit) {
       const joinRpc = this.buildJoinRpc('qr', { profileUpdate: true });
       const hasPendingAnswer = Boolean(
         this.pendingJoinAnswerToken && this.peer && !this.peer.isOpen,
@@ -436,17 +474,6 @@ export class PlayerController {
       this.pendingProfileTargets = null;
       this.flash('success', 'Updated Join QR with your new name & color!');
       return { error: null, qr };
-    }
-
-    const seatIdSet = new Set(nextSeats.map((s) => s.id));
-    const mergedTargets: Record<string, { name: string; color: string }> = {};
-    if (this.pendingProfileTargets) {
-      for (const [pid, target] of Object.entries(this.pendingProfileTargets)) {
-        if (seatIdSet.has(pid)) mergedTargets[pid] = target;
-      }
-    }
-    for (const [pid, p] of updateMap.entries()) {
-      mergedTargets[pid] = { name: p.name, color: p.color };
     }
 
     const rpc: UpdateProfileRpc = {
@@ -574,6 +601,7 @@ export class PlayerController {
       return merged.error ?? 'Received malformed Host snapshot.';
     }
 
+    let shouldRegenProfileQr = false;
     if (merged.ownedChanged && merged.keepOwnedIds) {
       this.lastBatchQr = null;
       const keep = merged.keepOwnedIds;
@@ -588,25 +616,7 @@ export class PlayerController {
         } else {
           this.pendingProfileTargets = Object.fromEntries(survivingEntries);
           if (survivingEntries.length < prevCount) {
-            const regenRpc: UpdateProfileRpc = {
-              v: 1,
-              roomId: this.session.roomId,
-              deviceId: this.session.deviceId,
-              seq: this.nextSeq(),
-              authToken: this.session.authToken,
-              type: 'UPDATE_PROFILE',
-              players: survivingEntries.map(([id, p]) => ({
-                id,
-                name: p.name,
-                color: p.color,
-              })),
-            };
-            this.lastProfileQr = {
-              title: 'Show Profile Update QR to Host',
-              subtitle: 'Updates your name and color on the Host board.',
-              value: encodeRpcQr(regenRpc),
-              kind: 'rpc',
-            };
+            shouldRegenProfileQr = true;
           }
         }
       }
@@ -626,6 +636,7 @@ export class PlayerController {
       this.pendingProfileTargets = null;
       this.pendingJoinProfileUpdate = false;
       this.hasSubmittedRoundRpc = false;
+      shouldRegenProfileQr = false;
     }
 
     this.wasRegisteredOnHost = Boolean(merged.nextWasRegistered);
@@ -645,23 +656,54 @@ export class PlayerController {
     const revertedOnSameRev = Boolean(
       prevSnap && incoming.rev === prevSnap.rev && merged.profileChangedByHost,
     );
-    const profileConfirmed =
-      this.pendingProfileTargets !== null &&
-      Object.entries(this.pendingProfileTargets).every(([pid, target]) => {
+    // Remove confirmed targets individually; retain only unconfirmed targets across unrelated/same-rev syncs
+    if (this.pendingProfileTargets !== null) {
+      const prevCount = Object.keys(this.pendingProfileTargets).length;
+      const unconfirmedEntries = Object.entries(this.pendingProfileTargets).filter(([pid, target]) => {
         const pl = incoming.players.find((x) => x.id === pid);
-        return (
+        return !(
           Boolean(pl) &&
           pl!.name === target.name &&
           normalizeColor(pl!.color) === normalizeColor(target.color)
         );
       });
-    // Retain unscanned Offline Profile QR across unrelated/same-rev syncs until Host confirms the update
-    if (profileConfirmed) {
-      this.lastProfileQr = null;
-      this.pendingProfileTargets = null;
+      if (unconfirmedEntries.length === 0) {
+        this.lastProfileQr = null;
+        this.pendingProfileTargets = null;
+        shouldRegenProfileQr = false;
+      } else if (unconfirmedEntries.length < prevCount) {
+        this.pendingProfileTargets = Object.fromEntries(unconfirmedEntries);
+        shouldRegenProfileQr = true;
+      }
     }
 
-    this.updateSession(merged.nextSession);
+    // Install merged session BEFORE nextSeq() and emit ONCE with the regenerated QR & incremented seq
+    this.session = merged.nextSession;
+
+    if (shouldRegenProfileQr && this.pendingProfileTargets) {
+      const survivingEntries = Object.entries(this.pendingProfileTargets);
+      const regenRpc: UpdateProfileRpc = {
+        v: 1,
+        roomId: this.session.roomId,
+        deviceId: this.session.deviceId,
+        seq: this.nextSeq(),
+        authToken: this.session.authToken,
+        type: 'UPDATE_PROFILE',
+        players: survivingEntries.map(([id, p]) => ({
+          id,
+          name: p.name,
+          color: p.color,
+        })),
+      };
+      this.lastProfileQr = {
+        title: 'Show Profile Update QR to Host',
+        subtitle: 'Updates your name and color on the Host board.',
+        value: encodeRpcQr(regenRpc),
+        kind: 'rpc',
+      };
+    }
+
+    this.updateSession(this.session);
 
     this.flash(
       revertedOnSameRev ? 'warn' : 'success',

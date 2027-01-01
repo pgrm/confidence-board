@@ -2076,10 +2076,76 @@ describe('PlayerController deep module', () => {
     const decodedRegen = decodeRpcQr(regenQr!.value);
     if (isClientRpc(decodedRegen) && decodedRegen.type === 'UPDATE_PROFILE') {
       expect(decodedRegen.players).toEqual([{ id: s2, name: 'TwoC', color: '#eab308' }]);
+      // Applying regenerated QR followed by another edit must use a strictly newer seq (K_LEsTY)
+      const appliedRegen = applyClientRpc(takenOver, decodedRegen);
+      expect(appliedRegen.accepted).toBe(true);
+      const nextEdit = p.updateOwnedProfiles([{ id: s2, name: 'TwoD', color: '#f43f5e' }]);
+      expect(nextEdit.error).toBeNull();
+      const decodedNext = decodeRpcQr(nextEdit.qr!.value);
+      if (isClientRpc(decodedNext) && decodedNext.type === 'UPDATE_PROFILE') {
+        expect(decodedNext.seq).toBeGreaterThan(decodedRegen.seq);
+        const appliedNext = applyClientRpc(appliedRegen.state, decodedNext);
+        expect(appliedNext.accepted).toBe(true);
+        expect(appliedNext.duplicate).toBeUndefined();
+        expect(appliedNext.state.players.find((pl) => pl.id === s2)).toMatchObject({
+          name: 'TwoD',
+          color: '#f43f5e',
+        });
+      } else {
+        throw new Error('Expected follow-up UPDATE_PROFILE RPC');
+      }
+      expect(p.ingestHostSyncQr(encodeRpcQr(buildHostSnapshot(appliedRegen.state)))).toBeNull();
     } else {
       throw new Error('Expected regenerated UPDATE_PROFILE RPC');
     }
     p.dispose();
+
+    // K_LEsTS + K_LEsTV: individual confirmed target pruning & validating retained targets against Host colors
+    const storage2 = createMemoryStorage();
+    let room2 = createInitialRoom('Host', '#38bdf8');
+    const p2 = new PlayerController(createDefaultPlayerSession(), { storage: storage2, peers: factory });
+    p2.setRoomId(room2.roomId);
+    p2.updateSeatDraft(0, { name: 'A', color: '#f59e0b' });
+    p2.addSeatDraft();
+    p2.updateSeatDraft(1, { name: 'B', color: '#10b981' });
+    const j2 = decodeRpcQr(p2.joinViaQr()!.value);
+    if (!isClientRpc(j2)) throw new Error('Expected JOIN_DEVICE');
+    room2 = applyClientRpc(room2, j2).state;
+    expect(p2.ingestHostSyncQr(encodeRpcQr(buildHostSnapshot(room2)))).toBeNull();
+    const [aId, bId] = p2.getViewSnapshot().ownedSeats.map((s) => s.id) as [string, string];
+
+    // Queue pending edits for A (#a78bfa) and B (#eab308)
+    expect(p2.updateOwnedProfiles([{ id: aId, name: 'ANew', color: '#a78bfa' }]).error).toBeNull();
+    expect(p2.updateOwnedProfiles([{ id: bId, name: 'BNew', color: '#eab308' }]).error).toBeNull();
+    // Host confirms A independently -> syncing prunes A and regenerates lastProfileQr with ONLY B
+    const hostConfirmedA = {
+      ...room2,
+      rev: room2.rev + 1,
+      players: room2.players.map((pl) =>
+        pl.id === aId ? { ...pl, name: 'ANew', color: '#a78bfa' } : pl,
+      ),
+    };
+    expect(p2.ingestHostSyncQr(encodeRpcQr(buildHostSnapshot(hostConfirmedA)))).toBeNull();
+    const bOnlyQr = decodeRpcQr(p2.getViewSnapshot().lastProfileQr!.value);
+    if (isClientRpc(bOnlyQr) && bOnlyQr.type === 'UPDATE_PROFILE') {
+      expect(bOnlyQr.players).toEqual([{ id: bId, name: 'BNew', color: '#eab308' }]);
+    } else {
+      throw new Error('Expected B-only UPDATE_PROFILE QR after A confirmed');
+    }
+
+    // Host assigns B's pending #eab308 to Host before B's edit arrives -> next edit to A must reject stale pending B color
+    const hostTookYellow = {
+      ...hostConfirmedA,
+      rev: hostConfirmedA.rev + 1,
+      players: hostConfirmedA.players.map((pl) =>
+        pl.id === hostConfirmedA.players[0]!.id ? { ...pl, color: '#eab308' } : pl,
+      ),
+    };
+    expect(p2.ingestHostSyncQr(encodeRpcQr(buildHostSnapshot(hostTookYellow)))).toBeNull();
+    const conflictRes = p2.updateOwnedProfiles([{ id: aId, name: 'ANew2', color: '#06b6d4' }]);
+    expect(conflictRes.error).toContain('BNew');
+    expect(conflictRes.qr).toBeUndefined();
+    p2.dispose();
   });
 
   it('delivers pending pre-registration profile edit with profileUpdate=true when connecting via acceptOfferQr', async () => {
