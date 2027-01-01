@@ -917,25 +917,15 @@ export class HostController {
     slot.peer = peer;
     while (this.pendingSlots.size >= MAX_PENDING_SLOTS) {
       let evictId: string | null = null;
+      let fallbackBoundId: string | null = null;
       for (const [id, existing] of this.pendingSlots.entries()) {
-        if (id !== this.activePairingSlotId && !existing.boundDeviceId) {
+        if (!existing.boundDeviceId) {
           evictId = id;
           break;
         }
+        fallbackBoundId ??= id;
       }
-      if (!evictId) {
-        for (const id of this.pendingSlots.keys()) {
-          if (id !== this.activePairingSlotId) {
-            evictId = id;
-            break;
-          }
-        }
-      }
-      if (!evictId) {
-        evictId = this.pendingSlots.keys().next().value ?? null;
-      }
-      if (!evictId) break;
-      this.cleanupPendingSlot(evictId);
+      this.cleanupPendingSlot((evictId ?? fallbackBoundId)!);
     }
     this.pendingSlots.set(slotId, slot);
     // Track slot immediately so cancelWebRtcPairing() works even during ICE gathering

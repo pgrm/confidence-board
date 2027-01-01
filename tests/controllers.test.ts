@@ -1449,4 +1449,77 @@ describe('PlayerController deep module', () => {
     expect(closedCount).toBeGreaterThanOrEqual(3);
     host.dispose();
   });
+
+  it('evicts unbound pendingSlots before bound ones and falls back to oldest bound slot when all are bound', async () => {
+    const storage = createMemoryStorage();
+    const createdPeers: FakePeer[] = [];
+    const factory: PeerFactory = {
+      isSupported: () => true,
+      create: (callbacks) => {
+        const p = new FakePeer(callbacks);
+        p.offerToken = `W1:OFFER_${createdPeers.length}`;
+        createdPeers.push(p);
+        return p;
+      },
+    };
+    const host = new HostController(createInitialRoom('Host'), { storage, peers: factory });
+    const internal = host as unknown as {
+      pendingSlots: Map<
+        string,
+        { slotId: string; peer: PeerLike; boundDeviceId: string | null; offerToken: string; step: 'show_offer' }
+      >;
+    };
+
+    // Case 1: bound slot is oldest, unbound slot is newer -> unbound slot is evicted first
+    const boundPeer = new FakePeer({});
+    internal.pendingSlots.set('bound_first', {
+      slotId: 'bound_first',
+      peer: boundPeer,
+      boundDeviceId: 'd_bound_first',
+      offerToken: 'W1:BOUND_FIRST',
+      step: 'show_offer',
+    });
+    for (let i = 0; i < 14; i++) {
+      internal.pendingSlots.set(`bound_${i}`, {
+        slotId: `bound_${i}`,
+        peer: new FakePeer({}),
+        boundDeviceId: `d_bound_${i}`,
+        offerToken: `W1:BOUND_${i}`,
+        step: 'show_offer',
+      });
+    }
+    const unboundPeer = new FakePeer({});
+    internal.pendingSlots.set('unbound_last', {
+      slotId: 'unbound_last',
+      peer: unboundPeer,
+      boundDeviceId: null,
+      offerToken: 'W1:UNBOUND_LAST',
+      step: 'show_offer',
+    });
+    await host.startWebRtcPairing(true);
+    expect(internal.pendingSlots.size).toBe(16);
+    expect(unboundPeer.closed).toBe(true);
+    expect(internal.pendingSlots.has('unbound_last')).toBe(false);
+    expect(boundPeer.closed).toBe(false);
+    expect(internal.pendingSlots.has('bound_first')).toBe(true);
+
+    // Case 2: all 16 remaining slots are bound -> falls back to evicting oldest bound slot
+    host.cancelWebRtcPairing();
+    const extraBoundPeer = new FakePeer({});
+    internal.pendingSlots.set('bound_extra', {
+      slotId: 'bound_extra',
+      peer: extraBoundPeer,
+      boundDeviceId: 'd_bound_extra',
+      offerToken: 'W1:BOUND_EXTRA',
+      step: 'show_offer',
+    });
+    expect(internal.pendingSlots.size).toBe(16);
+    await host.startWebRtcPairing(true);
+    expect(internal.pendingSlots.size).toBe(16);
+    expect(boundPeer.closed).toBe(true);
+    expect(internal.pendingSlots.has('bound_first')).toBe(false);
+    expect(internal.pendingSlots.has('bound_0')).toBe(true);
+    expect(extraBoundPeer.closed).toBe(false);
+    host.dispose();
+  });
 });

@@ -41,32 +41,24 @@ function recordProcessedSeq(
   dedupeKey: string,
   seq: number,
 ): Record<string, number> {
-  const next: Record<string, number> = {};
+  const next: Record<string, number> = Object.create(null);
+  const priorKeys: string[] = [];
   for (const [k, v] of Object.entries(processedSeqs)) {
-    if (k !== dedupeKey && hasOwn(processedSeqs, k)) {
+    if (k !== dedupeKey) {
       next[k] = v;
+      priorKeys.push(k);
     }
   }
   next[dedupeKey] = seq;
-  const keys = Object.keys(next);
-  if (keys.length > MAX_PROCESSED_SEQS) {
-    let excess = keys.length - MAX_PROCESSED_SEQS;
+  const excess = priorKeys.length + 1 - MAX_PROCESSED_SEQS;
+  if (excess > 0) {
     // Evict oldest round-scoped keys first so JOIN_DEVICE (round 0) replay protection survives
-    for (const k of keys) {
-      if (excess <= 0) break;
-      if (k !== dedupeKey && !k.endsWith(':0:JOIN_DEVICE')) {
-        delete next[k];
-        excess -= 1;
-      }
-    }
-    if (excess > 0) {
-      for (const k of Object.keys(next)) {
-        if (excess <= 0) break;
-        if (k !== dedupeKey) {
-          delete next[k];
-          excess -= 1;
-        }
-      }
+    const evictOrder = [
+      ...priorKeys.filter((k) => !k.endsWith(':0:JOIN_DEVICE')),
+      ...priorKeys.filter((k) => k.endsWith(':0:JOIN_DEVICE')),
+    ];
+    for (let i = 0; i < excess; i++) {
+      delete next[evictOrder[i]!];
     }
   }
   return next;

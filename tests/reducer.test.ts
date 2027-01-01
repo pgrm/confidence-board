@@ -539,4 +539,90 @@ describe('room reducer & RPC engine', () => {
     expect(nextJoin.state.processedSeqs['d_cap:0:JOIN_DEVICE']).toBe(2);
     expect(isValidRoomState(nextJoin.state)).toBe(true);
   });
+
+  it('preserves JOIN_DEVICE dedupe keys over round-scoped keys and evicts oldest JOIN_DEVICE keys on overflow', () => {
+    let base = createInitialRoom('Alice');
+    base = applyClientRpc(base, {
+      v: 1,
+      roomId: base.roomId,
+      deviceId: 'd_cap',
+      seq: 1,
+      authToken: 'secret_cap_1234',
+      type: 'JOIN_DEVICE',
+      transport: 'qr',
+      label: 'Cap Phone',
+      players: [{ id: 'p_cap', name: 'Cap', color: '#f59e0b' }],
+    }).state;
+
+    // Case 1: mixed keys — 5 JOIN_DEVICE keys survive while oldest round-scoped keys are evicted
+    const mixed: Record<string, number> = {};
+    for (let i = 0; i < 5; i++) mixed[`join_${i}:0:JOIN_DEVICE`] = 1;
+    for (let i = 0; i < 255; i++) mixed[`old_${i}:1:SUBMIT_BETS`] = 1;
+    const afterMixed = applyClientRpc(
+      { ...base, processedSeqs: mixed },
+      {
+        v: 1,
+        roomId: base.roomId,
+        deviceId: 'd_cap',
+        seq: 2,
+        authToken: 'secret_cap_1234',
+        type: 'JOIN_DEVICE',
+        transport: 'qr',
+        label: 'Cap Phone',
+        players: [{ id: 'p_cap', name: 'Cap', color: '#f59e0b' }],
+      },
+    );
+    expect(afterMixed.accepted).toBe(true);
+    expect(Object.keys(afterMixed.state.processedSeqs)).toHaveLength(256);
+    expect(afterMixed.state.processedSeqs['d_cap:0:JOIN_DEVICE']).toBe(2);
+    for (let i = 0; i < 5; i++) {
+      expect(afterMixed.state.processedSeqs[`join_${i}:0:JOIN_DEVICE`]).toBe(1);
+    }
+    for (let i = 0; i < 5; i++) {
+      expect(afterMixed.state.processedSeqs[`old_${i}:1:SUBMIT_BETS`]).toBeUndefined();
+    }
+    expect(afterMixed.state.processedSeqs['old_5:1:SUBMIT_BETS']).toBe(1);
+    expect(isValidRoomState(afterMixed.state)).toBe(true);
+    // Replaying the updated JOIN_DEVICE seq is still rejected as a duplicate
+    const mixedReplay = applyClientRpc(afterMixed.state, {
+      v: 1,
+      roomId: base.roomId,
+      deviceId: 'd_cap',
+      seq: 2,
+      authToken: 'secret_cap_1234',
+      type: 'JOIN_DEVICE',
+      transport: 'qr',
+      label: 'Cap Phone',
+      players: [{ id: 'p_cap', name: 'Cap', color: '#f59e0b' }],
+    });
+    expect(mixedReplay.duplicate).toBe(true);
+
+    // Case 2: >256 JOIN_DEVICE keys — oldest JOIN_DEVICE keys are evicted to stay within cap
+    const allJoins: Record<string, number> = {};
+    for (let i = 0; i < 260; i++) allJoins[`join_${i}:0:JOIN_DEVICE`] = 1;
+    const afterOverflow = applyClientRpc(
+      { ...base, processedSeqs: allJoins },
+      {
+        v: 1,
+        roomId: base.roomId,
+        deviceId: 'd_cap',
+        seq: 2,
+        authToken: 'secret_cap_1234',
+        type: 'JOIN_DEVICE',
+        transport: 'qr',
+        label: 'Cap Phone',
+        players: [{ id: 'p_cap', name: 'Cap', color: '#f59e0b' }],
+      },
+    );
+    expect(afterOverflow.accepted).toBe(true);
+    expect(Object.keys(afterOverflow.state.processedSeqs)).toHaveLength(256);
+    expect(afterOverflow.state.processedSeqs['d_cap:0:JOIN_DEVICE']).toBe(2);
+    for (let i = 0; i < 5; i++) {
+      expect(afterOverflow.state.processedSeqs[`join_${i}:0:JOIN_DEVICE`]).toBeUndefined();
+    }
+    for (let i = 5; i < 260; i++) {
+      expect(afterOverflow.state.processedSeqs[`join_${i}:0:JOIN_DEVICE`]).toBe(1);
+    }
+    expect(isValidRoomState(afterOverflow.state)).toBe(true);
+  });
 });
