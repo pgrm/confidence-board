@@ -323,6 +323,47 @@ export function hasOwn(obj: object, key: string): boolean {
   return Object.prototype.hasOwnProperty.call(obj, key);
 }
 
+function seqKeyTier(
+  key: string,
+  activeDevices: Record<string, unknown>,
+  currentRound: number,
+): number {
+  const [deviceId, roundStr] = key.split(':');
+  if (!hasOwn(activeDevices, deviceId!)) return 0;
+  if (currentRound > 0 && roundStr === String(currentRound)) return 3;
+  if (roundStr === '0') return 2;
+  return 1;
+}
+
+/**
+ * Caps processedSeqs to MAX_PROCESSED_SEQS while protecting current-round
+ * watermarks and active-device JOIN_DEVICE replay keys ahead of inactive
+ * devices and past rounds (oldest-first within each tier).
+ */
+export function pruneProcessedSeqs(
+  processedSeqs: Record<string, number>,
+  activeDevices: Record<string, unknown>,
+  currentRound: number,
+  protectedKey?: string,
+): Record<string, number> {
+  const next: Record<string, number> = Object.create(null);
+  const priorKeys: string[] = [];
+  for (const [k, v] of Object.entries(processedSeqs)) {
+    next[k] = v;
+    if (k !== protectedKey) priorKeys.push(k);
+  }
+  const excess = Object.keys(next).length - MAX_PROCESSED_SEQS;
+  if (excess > 0) {
+    const evictOrder = priorKeys
+      .map((k, idx) => ({ k, idx, tier: seqKeyTier(k, activeDevices, currentRound) }))
+      .sort((a, b) => a.tier - b.tier || a.idx - b.idx);
+    for (let i = 0; i < excess; i++) {
+      delete next[evictOrder[i]!.k];
+    }
+  }
+  return next;
+}
+
 export function isSafeId(id: unknown): id is string {
   return (
     typeof id === 'string' &&

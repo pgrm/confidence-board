@@ -13,6 +13,7 @@ import {
   hasOwn,
   isSafeId,
   isValidAuthToken,
+  pruneProcessedSeqs,
   truncateCodePoints,
   type ActiveRoundState,
   type BetEntry,
@@ -40,28 +41,15 @@ function recordProcessedSeq(
   processedSeqs: Record<string, number>,
   dedupeKey: string,
   seq: number,
+  activeDevices: Record<string, unknown>,
+  currentRound: number,
 ): Record<string, number> {
   const next: Record<string, number> = Object.create(null);
-  const priorKeys: string[] = [];
   for (const [k, v] of Object.entries(processedSeqs)) {
-    if (k !== dedupeKey) {
-      next[k] = v;
-      priorKeys.push(k);
-    }
+    if (k !== dedupeKey) next[k] = v;
   }
   next[dedupeKey] = seq;
-  const excess = priorKeys.length + 1 - MAX_PROCESSED_SEQS;
-  if (excess > 0) {
-    // Evict oldest round-scoped keys first so JOIN_DEVICE (round 0) replay protection survives
-    const evictOrder = [
-      ...priorKeys.filter((k) => !k.endsWith(':0:JOIN_DEVICE')),
-      ...priorKeys.filter((k) => k.endsWith(':0:JOIN_DEVICE')),
-    ];
-    for (let i = 0; i < excess; i++) {
-      delete next[evictOrder[i]!];
-    }
-  }
-  return next;
+  return pruneProcessedSeqs(next, activeDevices, currentRound, dedupeKey);
 }
 
 export function randomId(prefix: string, length = 8): string {
@@ -954,7 +942,13 @@ export function applyClientRpc(
               lastSeenAt: now,
             },
           },
-          processedSeqs: recordProcessedSeq(state.processedSeqs, dedupeKey, rpc.seq),
+          processedSeqs: recordProcessedSeq(
+            state.processedSeqs,
+            dedupeKey,
+            rpc.seq,
+            state.devices,
+            state.round,
+          ),
         }),
         accepted: true,
       };
@@ -1015,13 +1009,20 @@ export function applyClientRpc(
       nextSecrets[rpc.deviceId] = rpc.authToken;
     }
 
+    const nextDevices = { ...state.devices, [rpc.deviceId]: nextDevice };
     return {
       state: bumpRev({
         ...state,
-        devices: { ...state.devices, [rpc.deviceId]: nextDevice },
+        devices: nextDevices,
         deviceSecrets: nextSecrets,
         players: [...otherPlayers, ...nextOwned],
-        processedSeqs: recordProcessedSeq(state.processedSeqs, dedupeKey, rpc.seq),
+        processedSeqs: recordProcessedSeq(
+          state.processedSeqs,
+          dedupeKey,
+          rpc.seq,
+          nextDevices,
+          state.round,
+        ),
       }),
       accepted: true,
     };
@@ -1101,7 +1102,13 @@ export function applyClientRpc(
           ...state.activeRound,
           estimates: nextEstimates,
         },
-        processedSeqs: recordProcessedSeq(state.processedSeqs, dedupeKey, rpc.seq),
+        processedSeqs: recordProcessedSeq(
+          state.processedSeqs,
+          dedupeKey,
+          rpc.seq,
+          state.devices,
+          state.round,
+        ),
       }),
       accepted: true,
     };
@@ -1174,7 +1181,13 @@ export function applyClientRpc(
           ...state.activeRound,
           bets: nextBets,
         },
-        processedSeqs: recordProcessedSeq(state.processedSeqs, dedupeKey, rpc.seq),
+        processedSeqs: recordProcessedSeq(
+          state.processedSeqs,
+          dedupeKey,
+          rpc.seq,
+          state.devices,
+          state.round,
+        ),
       }),
       accepted: true,
     };

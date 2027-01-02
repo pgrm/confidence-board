@@ -26,6 +26,7 @@ const PRIVATE_KEY_HEADER_RE = new RegExp(
   `${'-'.repeat(5)}BEGIN [A-Z0-9 ]{0,24}PRIVATE KEY${'-'.repeat(5)}`,
 );
 const TAILNET_HOST_RE = /\b([a-z0-9-]+)\.ts\.net\b/gi;
+const ALLOWED_TAILNET_SUBDOMAINS = new Set(['example-tailnet']);
 const HOME_PATH_RE = /\/(?:home|Users)\/[a-zA-Z0-9._-]+\//g;
 const REMOTE_CTRL_RE = new RegExp(['antigravity', 'google', 'com/r/'].join('\\.'), 'gi');
 const SECRET_TOKEN_RE = /\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|ya29\.[A-Za-z0-9._-]{20,})\b/g;
@@ -55,7 +56,7 @@ describe('public repository privacy and secret hygiene', () => {
 
       for (const match of content.matchAll(TAILNET_HOST_RE)) {
         const sub = (match[1] ?? '').toLowerCase();
-        if (!sub.includes('example') && !sub.includes('test')) {
+        if (!ALLOWED_TAILNET_SUBDOMAINS.has(sub)) {
           violations.push(`${rel}: private tailnet domain "${match[0]}"`);
         }
       }

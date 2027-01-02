@@ -540,7 +540,7 @@ describe('room reducer & RPC engine', () => {
     expect(isValidRoomState(nextJoin.state)).toBe(true);
   });
 
-  it('preserves JOIN_DEVICE dedupe keys over round-scoped keys and evicts oldest JOIN_DEVICE keys on overflow', () => {
+  it('preserves active JOIN_DEVICE dedupe keys over removed-device keys and evicts oldest on overflow', () => {
     let base = createInitialRoom('Alice');
     base = applyClientRpc(base, {
       v: 1,
@@ -554,12 +554,24 @@ describe('room reducer & RPC engine', () => {
       players: [{ id: 'p_cap', name: 'Cap', color: '#f59e0b' }],
     }).state;
 
-    // Case 1: mixed keys — 5 JOIN_DEVICE keys survive while oldest round-scoped keys are evicted
+    // Case 1: mixed keys — 5 active JOIN_DEVICE keys survive while oldest removed-device keys are evicted
+    const mixedDevices = { ...base.devices };
     const mixed: Record<string, number> = {};
-    for (let i = 0; i < 5; i++) mixed[`join_${i}:0:JOIN_DEVICE`] = 1;
+    for (let i = 0; i < 5; i++) {
+      mixedDevices[`join_${i}`] = {
+        id: `join_${i}`,
+        label: `Join ${i}`,
+        transport: 'qr',
+        isHost: false,
+        lockedSeats: false,
+        connected: false,
+        lastSeenAt: 0,
+      };
+      mixed[`join_${i}:0:JOIN_DEVICE`] = 1;
+    }
     for (let i = 0; i < 255; i++) mixed[`old_${i}:1:SUBMIT_BETS`] = 1;
     const afterMixed = applyClientRpc(
-      { ...base, processedSeqs: mixed },
+      { ...base, devices: mixedDevices, processedSeqs: mixed },
       {
         v: 1,
         roomId: base.roomId,
@@ -624,5 +636,230 @@ describe('room reducer & RPC engine', () => {
       expect(afterOverflow.state.processedSeqs[`join_${i}:0:JOIN_DEVICE`]).toBe(1);
     }
     expect(isValidRoomState(afterOverflow.state)).toBe(true);
+  });
+
+  it('protects current-round watermarks over obsolete JOIN_DEVICE and past-round keys', () => {
+    let state = createInitialRoom('Alice');
+    // Join and remove 254 distinct devices in the lobby (their JOIN_DEVICE keys remain)
+    for (let i = 0; i < 254; i++) {
+      const devId = `d_tmp_${i}`;
+      const pId = `p_tmp_${i}`;
+      state = applyClientRpc(state, {
+        v: 1,
+        roomId: state.roomId,
+        deviceId: devId,
+        seq: 1,
+        authToken: `tok_tmp_${i}_1234`,
+        type: 'JOIN_DEVICE',
+        transport: 'qr',
+        label: `Temp ${i}`,
+        players: [{ id: pId, name: `Temp${i}`, color: '#38bdf8' }],
+      }).state;
+      state = removePlayerInLobby(state, pId);
+    }
+
+    // Join active devices A and B, start round 1 (True/False)
+    state = applyClientRpc(state, {
+      v: 1,
+      roomId: state.roomId,
+      deviceId: 'd_a',
+      seq: 1,
+      authToken: 'tok_a_123456',
+      type: 'JOIN_DEVICE',
+      transport: 'qr',
+      label: 'Phone A',
+      players: [{ id: 'p_a', name: 'A', color: '#f59e0b' }],
+    }).state;
+    state = applyClientRpc(state, {
+      v: 1,
+      roomId: state.roomId,
+      deviceId: 'd_b',
+      seq: 1,
+      authToken: 'tok_b_123456',
+      type: 'JOIN_DEVICE',
+      transport: 'qr',
+      label: 'Phone B',
+      players: [{ id: 'p_b', name: 'B', color: '#10b981' }],
+    }).state;
+    state = startGame(state);
+    state = selectRoundMode(state, 'true_false');
+
+    // A submits seq 2 (TRUE), then updates with seq 3 (FALSE)
+    state = applyClientRpc(state, {
+      v: 1,
+      roomId: state.roomId,
+      deviceId: 'd_a',
+      round: 1,
+      seq: 2,
+      authToken: 'tok_a_123456',
+      type: 'SUBMIT_BETS',
+      entries: [{ playerId: 'p_a', choice: 'TRUE', token: 5 }],
+    }).state;
+    state = applyClientRpc(state, {
+      v: 1,
+      roomId: state.roomId,
+      deviceId: 'd_a',
+      round: 1,
+      seq: 3,
+      authToken: 'tok_a_123456',
+      type: 'SUBMIT_BETS',
+      entries: [{ playerId: 'p_a', choice: 'FALSE', token: 6 }],
+    }).state;
+
+    // B's bet triggers eviction — obsolete removed-device JOIN_DEVICE keys must be evicted first
+    state = applyClientRpc(state, {
+      v: 1,
+      roomId: state.roomId,
+      deviceId: 'd_b',
+      round: 1,
+      seq: 2,
+      authToken: 'tok_b_123456',
+      type: 'SUBMIT_BETS',
+      entries: [{ playerId: 'p_b', choice: 'TRUE', token: 4 }],
+    }).state;
+
+    expect(Object.keys(state.processedSeqs)).toHaveLength(256);
+    expect(state.processedSeqs['d_a:1:SUBMIT_BETS']).toBe(3);
+    expect(state.processedSeqs['d_b:1:SUBMIT_BETS']).toBe(2);
+    expect(state.processedSeqs['d_a:0:JOIN_DEVICE']).toBe(1);
+    expect(state.processedSeqs['d_b:0:JOIN_DEVICE']).toBe(1);
+
+    // Replaying A's old seq 2 (TRUE) must be deduplicated and leave FALSE untouched
+    const replay = applyClientRpc(state, {
+      v: 1,
+      roomId: state.roomId,
+      deviceId: 'd_a',
+      round: 1,
+      seq: 2,
+      authToken: 'tok_a_123456',
+      type: 'SUBMIT_BETS',
+      entries: [{ playerId: 'p_a', choice: 'TRUE', token: 5 }],
+    });
+    expect(replay.accepted).toBe(true);
+    expect(replay.duplicate).toBe(true);
+    expect(replay.state.activeRound.bets['p_a']?.choice).toBe('FALSE');
+
+    // Tier 1 check: past-round keys for active devices are evicted before active JOIN_DEVICE (tier 2) and current round (tier 3)
+    const pastRoundHeavy: Record<string, number> = {
+      'd_a:0:JOIN_DEVICE': 1,
+      'd_b:0:JOIN_DEVICE': 1,
+      'd_a:2:SUBMIT_BETS': 3,
+    };
+    for (let r = 1; r <= 253; r++) pastRoundHeavy[`d_a:${r === 2 ? 999 : r}:SUBMIT_ESTIMATES`] = 1;
+    const round2 = { ...state, round: 2, processedSeqs: pastRoundHeavy };
+    const afterRound2Bet = applyClientRpc(round2, {
+      v: 1,
+      roomId: round2.roomId,
+      deviceId: 'd_b',
+      round: 2,
+      seq: 2,
+      authToken: 'tok_b_123456',
+      type: 'SUBMIT_BETS',
+      entries: [{ playerId: 'p_b', choice: 'TRUE', token: 4 }],
+    });
+    expect(afterRound2Bet.accepted).toBe(true);
+    expect(Object.keys(afterRound2Bet.state.processedSeqs)).toHaveLength(256);
+    expect(afterRound2Bet.state.processedSeqs['d_a:1:SUBMIT_ESTIMATES']).toBeUndefined();
+    expect(afterRound2Bet.state.processedSeqs['d_a:0:JOIN_DEVICE']).toBe(1);
+    expect(afterRound2Bet.state.processedSeqs['d_b:0:JOIN_DEVICE']).toBe(1);
+    expect(afterRound2Bet.state.processedSeqs['d_a:2:SUBMIT_BETS']).toBe(3);
+    expect(afterRound2Bet.state.processedSeqs['d_b:2:SUBMIT_BETS']).toBe(2);
+  });
+
+  it('migrates oversized legacy processedSeqs maps on load without deleting the room and rejects corrupt maps', () => {
+    let legacy = createInitialRoom('Alice');
+    const devices = { ...legacy.devices };
+    const players = [...legacy.players];
+    const processedSeqs: Record<string, number> = {};
+
+    // 23 active remote devices completing 6 Number Line rounds = 23 + 276 = 299 keys
+    for (let d = 0; d < 23; d++) {
+      const devId = `d_${d}`;
+      devices[devId] = {
+        id: devId,
+        label: `Phone ${d}`,
+        transport: 'qr',
+        isHost: false,
+        lockedSeats: true,
+        connected: true,
+        lastSeenAt: 1000,
+      };
+      players.push({
+        id: `p_${d}`,
+        name: `P${d}`,
+        color: '#38bdf8',
+        deviceId: devId,
+        usedTokens: [1],
+        keptTokens: [],
+        discardedTokens: [],
+        score: d,
+      });
+      processedSeqs[`${devId}:0:JOIN_DEVICE`] = 1;
+      for (let r = 1; r <= 6; r++) {
+        processedSeqs[`${devId}:${r}:SUBMIT_ESTIMATES`] = r * 2;
+        processedSeqs[`${devId}:${r}:SUBMIT_BETS`] = r * 2 + 1;
+      }
+    }
+    legacy = { ...legacy, round: 6, phase: 'bet', devices, players, processedSeqs };
+    expect(Object.keys(legacy.processedSeqs)).toHaveLength(299);
+    // Strict validator still enforces MAX_PROCESSED_SEQS
+    expect(isValidRoomState(legacy)).toBe(false);
+
+    const mem = new Map<string, string>([['cb_host_state_v1', JSON.stringify(legacy)]]);
+    const adapter = {
+      getItem: (k: string) => mem.get(k) ?? null,
+      setItem: (k: string, v: string) => void mem.set(k, v),
+      removeItem: (k: string) => void mem.delete(k),
+    };
+    const loaded = loadHostStateResult(adapter);
+    expect(loaded.corruptCleared).toBe(false);
+    expect(loaded.value).not.toBeNull();
+    expect(Object.keys(loaded.value!.processedSeqs)).toHaveLength(256);
+    expect(loaded.value!.players).toHaveLength(24);
+    expect(loaded.value!.players[23]!.score).toBe(22);
+    // Active round-6 watermarks and JOIN_DEVICE keys survived migration
+    expect(loaded.value!.processedSeqs['d_0:6:SUBMIT_BETS']).toBe(13);
+    expect(loaded.value!.processedSeqs['d_22:6:SUBMIT_ESTIMATES']).toBe(12);
+    expect(loaded.value!.processedSeqs['d_0:0:JOIN_DEVICE']).toBe(1);
+    // Migrated room is persisted and passes strict validation on reload
+    const persisted = mem.get('cb_host_state_v1');
+    expect(persisted).toBeDefined();
+    expect(isValidRoomState(JSON.parse(persisted!))).toBe(true);
+
+    // Throwing setItem during migration still returns the recovered room without clearing storage
+    const readOnlyAdapter = {
+      getItem: (k: string) => (k === 'cb_host_state_v1' ? JSON.stringify(legacy) : null),
+      setItem: () => {
+        throw new Error('QuotaExceededError');
+      },
+      removeItem: () => {
+        throw new Error('Should not clear valid legacy room');
+      },
+    };
+    const readOnlyLoaded = loadHostStateResult(readOnlyAdapter);
+    expect(readOnlyLoaded.corruptCleared).toBe(false);
+    expect(readOnlyLoaded.value).not.toBeNull();
+    expect(Object.keys(readOnlyLoaded.value!.processedSeqs)).toHaveLength(256);
+
+    // Non-integer, negative, and float values in processedSeqs are quarantined and cleared
+    for (const badEntry of ['bad', -1, 1.5]) {
+      mem.set(
+        'cb_host_state_v1',
+        JSON.stringify({ ...createInitialRoom('Alice'), processedSeqs: { 'd_a:0:JOIN_DEVICE': badEntry } }),
+      );
+      const badVal = loadHostStateResult(adapter);
+      expect(badVal.value).toBeNull();
+      expect(badVal.corruptCleared).toBe(true);
+      expect(mem.has('cb_host_state_v1')).toBe(false);
+    }
+
+    // Oversized (> MAX_LEGACY_PROCESSED_SEQS) map is quarantined and cleared
+    const huge: Record<string, number> = {};
+    for (let i = 0; i < 4097; i++) huge[`d_${i}:0:JOIN_DEVICE`] = 1;
+    mem.set('cb_host_state_v1', JSON.stringify({ ...createInitialRoom('Alice'), processedSeqs: huge }));
+    const tooHuge = loadHostStateResult(adapter);
+    expect(tooHuge.value).toBeNull();
+    expect(tooHuge.corruptCleared).toBe(true);
+    expect(mem.has('cb_host_state_v1')).toBe(false);
   });
 });
