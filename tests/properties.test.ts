@@ -455,6 +455,10 @@ function assertInvariants(state: RoomState, prevRev: number): void {
     expect(keptSet.size + discSet.size).toBe(p.usedTokens.length);
   }
 
+  // Unique color invariant across all players at the table (case-insensitive)
+  const colorSet = new Set(state.players.map((p) => p.color.toLowerCase()));
+  expect(colorSet.size).toBe(state.players.length);
+
   // Snapshot MUST NEVER leak secret estimates/bets or deviceSecrets
   const snap = buildHostSnapshot(state);
   const snapJson = JSON.stringify(snap);
@@ -463,11 +467,14 @@ function assertInvariants(state: RoomState, prevRev: number): void {
     expect(snap.reveal).toBeNull();
     expect('bets' in (snap as unknown as Record<string, unknown>)).toBe(false);
     expect(snapJson).not.toContain('"token"');
-    if (state.activeRound.mode !== 'number_line') {
-      for (const choice of ['"TRUE"', '"FALSE"', '"MORE"', '"LESS"', '"A"', '"B"', '"C"', '"D"']) {
-        expect(snapJson).not.toContain(choice);
+    if (snap.lockedChoices) {
+      for (const [pid, choice] of Object.entries(snap.lockedChoices)) {
+        expect(snap.lockedPlayerIds).toContain(pid);
+        expect(choice).toBe(state.activeRound.bets[pid]!.choice);
       }
     }
+  } else {
+    expect(snap.lockedChoices).toBeUndefined();
   }
   if (state.phase === 'estimate') {
     expect(snap.numberLine).toBeNull();

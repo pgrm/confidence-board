@@ -9,6 +9,7 @@ import {
   getLatestDiagnosis,
   logDiag,
   recordDiagnosis,
+  redactSensitiveText,
 } from '../src/protocol/diagnostics';
 import { inspectSdpCandidates } from '../src/protocol/sdpCodec';
 
@@ -113,6 +114,13 @@ describe('diagnostics & root-cause classifier', () => {
       combined: 'Bad QR [token]',
       elapsedMs: 120,
     });
+    expect(
+      redactSensitiveText('UA Chrome/134.0.0.0 CriOS/134.0.0.0 Safari/537.36 vs https://192.168.1.5 and 10.0.0.4'),
+    ).toBe('UA Chrome/134.0.0.0 CriOS/134.0.0.0 Safari/537.36 vs https://192.168.x.x and 10.x.x.x');
+    expect(redactSensitiveText('host/192.168.1.1')).toBe('host/192.168.x.x');
+    expect(redactSensitiveText('http://proxy/10.0.0.1')).toBe('http://proxy/10.x.x.x');
+    expect(redactSensitiveText('peer/172.16.0.5:8080')).toBe('peer/172.x.x.x:8080');
+    expect(redactSensitiveText('a/10.0.0.4')).toBe('a/10.x.x.x');
 
     for (let i = 0; i < 230; i++) {
       logDiag('info', 'session', `evt_${i}`);
@@ -263,5 +271,30 @@ describe('diagnostics & root-cause classifier', () => {
       expect(out).toContain('12:34:56');
       expect(out).toContain('std::option');
     }
+  });
+
+  it('prefers dropping noisy state chatter before handshake milestones when truncating bug report URLs', () => {
+    logDiag('info', 'webrtc', 'peer:created', { peerId: 'p1' });
+    logDiag('info', 'webrtc', 'answer:start', { peerId: 'p1' });
+    logDiag('info', 'webrtc', 'answer:ready', { peerId: 'p1', keptUdpHost: 6 });
+    for (let i = 0; i < 15; i++) {
+      logDiag('info', 'webrtc', 'iceGatheringState', { peerId: 'p1', state: `gathering_${i}` });
+      logDiag('info', 'webrtc', 'signalingState', { peerId: 'p1', state: `stable_${i}` });
+    }
+    logDiag('warn', 'webrtc', 'connectionState', { peerId: 'p1', state: 'failed' });
+
+    const diag = classifyConnectionFailure({
+      webrtcSupported: true,
+      stage: 'ice_failed',
+      candidateStats: inspectSdpCandidates('a=candidate:1 1 udp 1 192.168.1.5 5000 typ host'),
+      errorMessage: 'Player WebRTC transitioned to failed',
+    });
+    const url = buildGitHubBugReportUrl(diag, { role: 'player', roomId: '2MHB9X' });
+    expect(url.length).toBeLessThanOrEqual(2000);
+    const body = new URL(url).searchParams.get('body') ?? '';
+    expect(body).toContain('webrtc:answer:ready');
+    expect(body).toContain('webrtc:connectionState');
+    expect(body).not.toContain('webrtc:iceGatheringState');
+    expect(body).not.toContain('webrtc:signalingState');
   });
 });

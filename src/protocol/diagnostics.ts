@@ -77,6 +77,8 @@ const GITHUB_ISSUES_NEW_URL = 'https://github.com/pgrm/confidence-board/issues/n
 
 const IPV4_RE = /^(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
 const IPV4_INLINE_RE = /\b(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}\b/g;
+const UA_PRODUCT_PREFIX_RE =
+  /(?:^|\s)(?:Chrome|Chromium|Edg|EdgA|EdgiOS|CriOS|FxiOS|Firefox|Safari|Version|OPR|SamsungBrowser)\/$/i;
 const MDNS_INLINE_RE = /\b[a-z0-9-]+\.local\b/gi;
 const IPV6_INLINE_RE =
   /(^|[^a-z0-9:])((?:[0-9a-f]{1,4}:){1,7}:(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*)?|::(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*)?|(?:[0-9a-f]{1,4}:){4,7}[0-9a-f]{1,4})(?=$|[^a-z0-9:])/gi;
@@ -118,7 +120,13 @@ export function redactSensitiveText(input: string, maxLen = 240): string {
   const scrubbed = input
     .replace(TOKEN_INLINE_RE, '[token]')
     .replace(MDNS_INLINE_RE, 'mdns:.local')
-    .replace(IPV4_INLINE_RE, (m) => anonymizeHostAddress(m))
+    .replace(IPV4_INLINE_RE, (m, offset: number, full: string) => {
+      // Preserve only known browser User-Agent version tokens like Chrome/134.0.0.0
+      if (UA_PRODUCT_PREFIX_RE.test(full.slice(Math.max(0, offset - 20), offset))) {
+        return m;
+      }
+      return anonymizeHostAddress(m);
+    })
     .replace(IPV6_INLINE_RE, (_m, prefix: string, addr: string) => `${prefix}${anonymizeHostAddress(addr)}`)
     .replace(/```/g, "'''");
   return scrubbed.length > maxLen ? scrubbed.slice(0, maxLen) : scrubbed;
@@ -589,11 +597,24 @@ export function buildGitHubBugReportUrl(
   const eventsHeaderIdx = reportLines.findIndex((line) => line.startsWith('## Recent Events ('));
   if (eventsHeaderIdx !== -1) {
     const prefixLines = reportLines.slice(0, eventsHeaderIdx + 1);
-    const eventLines = reportLines.slice(eventsHeaderIdx + 1);
+    const rawEventLines = reportLines.slice(eventsHeaderIdx + 1);
+    // Drop noisy low-signal state chatter first so handshake milestones survive the 2000-char URL cap
+    const LOW_SIGNAL_EVENT_RE =
+      / webrtc:(?:iceGatheringState|signalingState|offer:start|answer:start|peer:created)\b/;
+    const filteredEventLines = rawEventLines.filter((line) => !LOW_SIGNAL_EVENT_RE.test(line));
+    const filteredDropped = rawEventLines.length - filteredEventLines.length;
+    if (filteredDropped > 0) {
+      const filteredNotice = `- ... (${filteredDropped} low-signal event${filteredDropped === 1 ? '' : 's'} omitted)`;
+      const filteredUrl = buildUrl([...prefixLines, filteredNotice, ...filteredEventLines]);
+      if (filteredUrl.length <= MAX_GITHUB_URL_LENGTH) return filteredUrl;
+    }
+
+    const eventLines = filteredEventLines.length > 0 ? filteredEventLines : rawEventLines;
     let dropped = 0;
     while (dropped < eventLines.length) {
       dropped += 1;
-      const omittedNotice = `- ... (${dropped} older event${dropped === 1 ? '' : 's'} omitted)`;
+      const totalDropped = dropped + (eventLines === filteredEventLines ? filteredDropped : 0);
+      const omittedNotice = `- ... (${totalDropped} older event${totalDropped === 1 ? '' : 's'} omitted)`;
       const candidateLines = [...prefixLines, omittedNotice, ...eventLines.slice(dropped)];
       const candidateUrl = buildUrl(candidateLines);
       if (candidateUrl.length <= MAX_GITHUB_URL_LENGTH) return candidateUrl;

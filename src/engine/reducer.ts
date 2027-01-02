@@ -1,27 +1,29 @@
 import {
+  bumpRev,
+  emptyActiveRound,
+  isColorTaken,
+  normalizeColor,
+  pickUniqueColor,
+  randomId,
+  sanitizeColor,
+  sanitizeName,
+  validateBetChoice,
+} from './helpers';
+import { computeCompetitionStandings } from './tableHistory';
+import {
   DEFAULT_TOKEN_VALUES,
   DEFAULT_TOTAL_ROUNDS,
   FRIENDSHIP_OVERRIDE_MESSAGE,
   HEX_COLOR_PATTERN,
   MAX_NAME_LENGTH,
   MAX_PLAYERS_PER_ROOM,
-  MAX_PROCESSED_SEQS,
-  MAX_SEATS_PER_DEVICE,
   MAX_TOKEN_VALUE,
-  MODE_CHOICES,
   PLAYER_COLORS,
   hasOwn,
-  isSafeId,
-  isValidAuthToken,
-  pruneProcessedSeqs,
   truncateCodePoints,
-  type ActiveRoundState,
   type BetEntry,
-  type ClientRpc,
-  type CompletedGameRecord,
   type Device,
   type EstimateEntry,
-  type GameStanding,
   type HostSnapshot,
   type Player,
   type RemoteTransportKind,
@@ -29,42 +31,10 @@ import {
   type RoomState,
   type RoundMode,
   type RoundRecord,
-  type RpcResult,
-  type TableLeaderboardEntry,
 } from './types';
 import { buildNumberLine, evaluateRoundOutcomes } from './scoring';
 
-const CROCKFORD_ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
-export { MAX_PROCESSED_SEQS };
-
-function recordProcessedSeq(
-  processedSeqs: Record<string, number>,
-  dedupeKey: string,
-  seq: number,
-  activeDevices: Record<string, unknown>,
-  currentRound: number,
-): Record<string, number> {
-  const next: Record<string, number> = Object.create(null);
-  for (const [k, v] of Object.entries(processedSeqs)) {
-    if (k !== dedupeKey) next[k] = v;
-  }
-  next[dedupeKey] = seq;
-  return pruneProcessedSeqs(next, activeDevices, currentRound, dedupeKey);
-}
-
-export function randomId(prefix: string, length = 8): string {
-  const bytes = new Uint8Array(length);
-  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
-    crypto.getRandomValues(bytes);
-  } else {
-    for (let i = 0; i < length; i++) bytes[i] = Math.floor(Math.random() * 256);
-  }
-  let out = '';
-  for (let i = 0; i < length; i++) {
-    out += CROCKFORD_ALPHABET[bytes[i]! % CROCKFORD_ALPHABET.length];
-  }
-  return prefix ? `${prefix}_${out}` : out;
-}
+export { randomId } from './helpers';
 
 export function generateAuthToken(): string {
   return randomId('t', 24);
@@ -72,56 +42,6 @@ export function generateAuthToken(): string {
 
 export function generateRoomCode(): string {
   return randomId('', 6);
-}
-
-function emptyActiveRound(readerPlayerId: string | null = null): ActiveRoundState {
-  return {
-    mode: null,
-    readerPlayerId,
-    estimates: {},
-    numberLine: null,
-    bets: {},
-    correctAnswer: null,
-    correctNumber: null,
-    outcomes: null,
-  };
-}
-
-function bumpRev(state: RoomState): RoomState {
-  return { ...state, rev: state.rev + 1 };
-}
-
-function sanitizeColor(color: unknown, fallback: string): string {
-  return typeof color === 'string' && HEX_COLOR_PATTERN.test(color) ? color : fallback;
-}
-
-function sanitizeName(name: unknown, fallback: string): string {
-  if (typeof name !== 'string') return fallback;
-  const trimmed = truncateCodePoints(name.trim(), MAX_NAME_LENGTH).trim();
-  return trimmed || fallback;
-}
-
-function validateBetChoice(state: RoomState, choice: string): { valid: boolean; normalized: string; error?: string } {
-  const normChoice = choice.trim().toUpperCase();
-  if (!normChoice) {
-    return { valid: false, normalized: normChoice, error: 'Missing answer choice.' };
-  }
-  const activeMode = state.activeRound.mode;
-  if (!activeMode) {
-    return { valid: false, normalized: normChoice, error: 'No active round mode selected.' };
-  }
-  const validChoices =
-    activeMode === 'number_line'
-      ? new Set((state.activeRound.numberLine?.slots ?? []).map((s) => s.id.toUpperCase()))
-      : new Set(MODE_CHOICES[activeMode].map((c) => c.value.toUpperCase()));
-  if (!validChoices.has(normChoice)) {
-    return {
-      valid: false,
-      normalized: normChoice,
-      error: `Invalid choice "${choice}" for ${activeMode.replace('_', ' ')}.`,
-    };
-  }
-  return { valid: true, normalized: normChoice };
 }
 
 function resolveRoomConfig(config?: Partial<RoomConfig>): RoomConfig {
@@ -288,11 +208,20 @@ export function addHostLocalPlayer(
   const cleanName =
     typeof name === 'string' ? truncateCodePoints(name.trim(), MAX_NAME_LENGTH).trim() : '';
   if (!cleanName) return state;
-  const fallbackColor = PLAYER_COLORS[state.players.length % PLAYER_COLORS.length]!;
+  const usedColors = new Set(state.players.map((p) => normalizeColor(p.color)));
+  let chosenColor: string;
+  if (color !== undefined) {
+    if (!HEX_COLOR_PATTERN.test(color) || usedColors.has(normalizeColor(color))) {
+      return state;
+    }
+    chosenColor = color;
+  } else {
+    chosenColor = pickUniqueColor(usedColors);
+  }
   const player: Player = {
     id: idGen('p', 6),
     name: cleanName,
-    color: sanitizeColor(color, fallbackColor),
+    color: chosenColor,
     deviceId: state.hostDeviceId,
     usedTokens: [],
     keptTokens: [],
@@ -303,6 +232,47 @@ export function addHostLocalPlayer(
     ...state,
     players: [...state.players, player],
   });
+}
+
+export function updatePlayerProfile(
+  state: RoomState,
+  playerId: string,
+  patch: { name?: string; color?: string },
+): { state: RoomState; error?: string } {
+  const target = state.players.find((p) => p.id === playerId);
+  if (!target) return { state, error: 'Player not found.' };
+
+  let nextName = target.name;
+  if (patch.name !== undefined) {
+    const trimmed = truncateCodePoints(patch.name.trim(), MAX_NAME_LENGTH).trim();
+    if (!trimmed) return { state, error: 'Player name cannot be empty.' };
+    nextName = trimmed;
+  }
+
+  let nextColor = target.color;
+  if (patch.color !== undefined) {
+    if (!HEX_COLOR_PATTERN.test(patch.color)) {
+      return { state, error: 'Invalid color format.' };
+    }
+    const owner = isColorTaken(state.players, patch.color, playerId);
+    if (owner) {
+      return { state, error: `Color is already taken by ${owner.name}.` };
+    }
+    nextColor = patch.color;
+  }
+
+  if (nextName === target.name && nextColor === target.color) {
+    return { state };
+  }
+
+  return {
+    state: bumpRev({
+      ...state,
+      players: state.players.map((p) =>
+        p.id === playerId ? { ...p, name: nextName, color: nextColor } : p,
+      ),
+    }),
+  };
 }
 
 export function removeHostLocalPlayer(state: RoomState, playerId: string): RoomState {
@@ -344,146 +314,13 @@ export function removePlayerInLobby(state: RoomState, playerId: string): RoomSta
   });
 }
 
-/**
- * Standard competition ranking (1, 1, 3) for a single game's final standings.
- */
-export function computeCompetitionStandings(players: Player[]): GameStanding[] {
-  const ordered = [...players].sort(
-    (a, b) => b.score - a.score || a.name.localeCompare(b.name) || a.id.localeCompare(b.id),
-  );
-  const standings: GameStanding[] = [];
-  for (let i = 0; i < ordered.length; i++) {
-    const p = ordered[i]!;
-    const prev = i > 0 ? standings[i - 1] : undefined;
-    const rank = prev && prev.score === p.score ? prev.rank : i + 1;
-    standings.push({
-      playerId: p.id,
-      name: p.name,
-      color: p.color,
-      score: p.score,
-      rank,
-      won: rank === 1,
-    });
-  }
-  return standings;
-}
-
-/**
- * Aggregates cumulative wins, games played, and total points across completed games at a Table.
- */
-export function computeTableLeaderboard(
-  players: Player[],
-  completedGames: CompletedGameRecord[],
-): TableLeaderboardEntry[] {
-  const byId = new Map<string, Omit<TableLeaderboardEntry, 'rank'>>();
-  const activeIds = new Set(players.map((p) => p.id));
-
-  for (const p of players) {
-    byId.set(p.id, {
-      playerId: p.id,
-      name: p.name,
-      color: p.color,
-      gamesWon: 0,
-      gamesPlayed: 0,
-      totalPoints: 0,
-      active: true,
-    });
-  }
-
-  for (const game of completedGames) {
-    for (const s of game.standings) {
-      const existing = byId.get(s.playerId);
-      if (existing) {
-        existing.gamesPlayed += 1;
-        existing.totalPoints += s.score;
-        if (s.won) existing.gamesWon += 1;
-      } else {
-        byId.set(s.playerId, {
-          playerId: s.playerId,
-          name: s.name,
-          color: s.color,
-          gamesWon: s.won ? 1 : 0,
-          gamesPlayed: 1,
-          totalPoints: s.score,
-          active: activeIds.has(s.playerId),
-        });
-      }
-    }
-  }
-
-  const sorted = Array.from(byId.values()).sort(
-    (a, b) =>
-      b.gamesWon - a.gamesWon ||
-      b.totalPoints - a.totalPoints ||
-      a.name.localeCompare(b.name) ||
-      a.playerId.localeCompare(b.playerId),
-  );
-
-  const ranked: TableLeaderboardEntry[] = [];
-  for (let i = 0; i < sorted.length; i++) {
-    const entry = sorted[i]!;
-    const prev = i > 0 ? ranked[i - 1] : undefined;
-    const sameTie =
-      prev && prev.gamesWon === entry.gamesWon && prev.totalPoints === entry.totalPoints;
-    ranked.push({
-      ...entry,
-      rank: sameTie ? prev.rank : i + 1,
-    });
-  }
-  return ranked;
-}
-
-function resetPlayersForNewGame(players: Player[]): Player[] {
-  return players.map((p) => ({
-    ...p,
-    usedTokens: [],
-    keptTokens: [],
-    discardedTokens: [],
-    score: 0,
-  }));
-}
-
-/**
- * Starts the next game at the same persistent Table while keeping all players & live Wi-Fi connected.
- */
-export function startNextGame(state: RoomState): RoomState {
-  if (state.phase !== 'finished' || state.players.length === 0) return state;
-  const nextPlayers = resetPlayersForNewGame(state.players);
-  const nextCursor = (state.readerCursor + 1) % nextPlayers.length;
-  const nextReaderId = nextPlayers[nextCursor]?.id ?? null;
-  return bumpRev({
-    ...state,
-    gameNumber: (state.gameNumber || 1) + 1,
-    round: 1,
-    readerCursor: nextCursor,
-    phase: 'mode_select',
-    players: nextPlayers,
-    history: [],
-    activeRound: emptyActiveRound(nextReaderId),
-  });
-}
-
-/**
- * Returns a finished Table back to Lobby so seats can be added/removed/changed before the next game,
- * while keeping completedGames history and connected Live Wi-Fi devices intact.
- */
-export function returnToTableLobby(state: RoomState): RoomState {
-  if (state.phase !== 'finished') return state;
-  const nextDevices: Record<string, Device> = {};
-  for (const [id, dev] of Object.entries(state.devices)) {
-    nextDevices[id] = dev.isHost ? dev : { ...dev, lockedSeats: false };
-  }
-  return bumpRev({
-    ...state,
-    gameNumber: (state.gameNumber || 1) + 1,
-    round: 0,
-    phase: 'lobby',
-    devices: nextDevices,
-    players: resetPlayersForNewGame(state.players),
-    history: [],
-    activeRound: emptyActiveRound(null),
-  });
-}
+export {
+  computeCompetitionStandings,
+  computeTableLeaderboard,
+  returnToTableLobby,
+  startNextGame,
+} from './tableHistory';
+export { applyClientRpc } from './rpcReducer';
 
 /**
  * Reassigns any player seat to the Host device anytime mid-game
@@ -811,391 +648,6 @@ export function commitRoundAndAdvance(state: RoomState, now: number = Date.now()
   });
 }
 
-// ---------------------------------------------------------------------------
-// Transport-Agnostic Client RPC Handler (WebRTC + QR-RPC share this exact fn)
-// ---------------------------------------------------------------------------
-
-export function applyClientRpc(
-  state: RoomState,
-  rpc: ClientRpc,
-  now: number = Date.now(),
-  idGen: (prefix: string, len?: number) => string = randomId,
-): RpcResult {
-  if (!rpc || rpc.v !== 1) {
-    return { state, accepted: false, error: 'Unsupported RPC version.' };
-  }
-  if (typeof rpc.roomId !== 'string' || rpc.roomId.toUpperCase() !== state.roomId.toUpperCase()) {
-    return {
-      state,
-      accepted: false,
-      error: `Room code mismatch (got ${String(rpc.roomId)}, expected ${state.roomId}).`,
-    };
-  }
-  if (!isSafeId(rpc.deviceId)) {
-    return { state, accepted: false, error: 'Invalid device ID.' };
-  }
-  if (rpc.deviceId === state.hostDeviceId) {
-    return { state, accepted: false, error: 'Cannot apply remote RPC from host device ID.' };
-  }
-  if (!Number.isSafeInteger(rpc.seq) || rpc.seq < 1) {
-    return { state, accepted: false, error: 'Invalid RPC sequence number.' };
-  }
-
-  // Per-device secret auth check (prevents cross-device spoofing from HostSnapshot IDs)
-  const expectedSecret = hasOwn(state.deviceSecrets, rpc.deviceId)
-    ? state.deviceSecrets[rpc.deviceId]
-    : undefined;
-  if (expectedSecret !== undefined && rpc.authToken !== expectedSecret) {
-    return {
-      state,
-      accepted: false,
-      error: 'Device authentication token mismatch. Ask the Host to Take Over your seat.',
-    };
-  }
-  if (rpc.type === 'JOIN_DEVICE' && expectedSecret === undefined && !isValidAuthToken(rpc.authToken)) {
-    return {
-      state,
-      accepted: false,
-      error: 'Missing or invalid device authentication token.',
-    };
-  }
-
-  const rpcRound = rpc.type === 'JOIN_DEVICE' ? 0 : rpc.round;
-  if (rpc.type !== 'JOIN_DEVICE' && (!Number.isSafeInteger(rpcRound) || rpcRound < 1)) {
-    return { state, accepted: false, error: 'Invalid round number.' };
-  }
-
-  const dedupeKey = `${rpc.deviceId}:${rpcRound}:${rpc.type}`;
-  const lastSeq = hasOwn(state.processedSeqs, dedupeKey)
-    ? state.processedSeqs[dedupeKey]
-    : undefined;
-  if (lastSeq !== undefined && rpc.seq <= lastSeq) {
-    return { state, accepted: true, duplicate: true };
-  }
-
-  if (rpc.type === 'JOIN_DEVICE') {
-    const existingDevice = hasOwn(state.devices, rpc.deviceId)
-      ? state.devices[rpc.deviceId]
-      : undefined;
-    const existingOwned = state.players.filter((p) => p.deviceId === rpc.deviceId);
-
-    if (!Array.isArray(rpc.players) || rpc.players.length === 0) {
-      return { state, accepted: false, error: 'Device must declare at least 1 seat.' };
-    }
-    if (rpc.players.length > MAX_SEATS_PER_DEVICE) {
-      return {
-        state,
-        accepted: false,
-        error: `A single phone may hold at most ${MAX_SEATS_PER_DEVICE} seats.`,
-      };
-    }
-
-    // Validate player IDs & duplicates
-    const seenIncomingIds = new Set<string>();
-    for (const input of rpc.players) {
-      if (!input || typeof input !== 'object') {
-        return { state, accepted: false, error: 'Invalid player entry in join request.' };
-      }
-      if (input.id !== undefined) {
-        if (!isSafeId(input.id)) {
-          return { state, accepted: false, error: 'Invalid player seat ID.' };
-        }
-        if (seenIncomingIds.has(input.id)) {
-          return { state, accepted: false, error: 'Duplicate player seat ID in join request.' };
-        }
-        seenIncomingIds.add(input.id);
-      }
-    }
-
-    const seatsLocked = existingDevice?.lockedSeats || state.phase !== 'lobby';
-    if (seatsLocked) {
-      // Allow reconnect if device still owns >=1 seat, includes all currently owned seats,
-      // and any extra incoming IDs are seats the Host took over (not another remote phone's seats).
-      const incomingIds = rpc.players
-        .map((p) => p.id)
-        .filter((id): id is string => Boolean(id));
-      const incomingSet = new Set(incomingIds);
-      const ownedIds = existingOwned.map((p) => p.id);
-      const ownsAllCurrent = ownedIds.length > 0 && ownedIds.every((id) => incomingSet.has(id));
-      const extrasAreHostOwned = incomingIds.every((id) => {
-        if (ownedIds.includes(id)) return true;
-        const p = state.players.find((pl) => pl.id === id);
-        return Boolean(p && p.deviceId === state.hostDeviceId);
-      });
-      if (!existingDevice || !ownsAllCurrent || !extrasAreHostOwned) {
-        return {
-          state,
-          accepted: false,
-          error:
-            'Player phone seats are locked after Round 1 starts. Ask the Host to add local seats or take over.',
-        };
-      }
-      return {
-        state: bumpRev({
-          ...state,
-          devices: {
-            ...state.devices,
-            [rpc.deviceId]: {
-              ...existingDevice,
-              transport: rpc.transport,
-              connected: true,
-              lastSeenAt: now,
-            },
-          },
-          processedSeqs: recordProcessedSeq(
-            state.processedSeqs,
-            dedupeKey,
-            rpc.seq,
-            state.devices,
-            state.round,
-          ),
-        }),
-        accepted: true,
-      };
-    }
-
-    const otherPlayers = state.players.filter((p) => p.deviceId !== rpc.deviceId);
-    if (otherPlayers.length + rpc.players.length > MAX_PLAYERS_PER_ROOM) {
-      return {
-        state,
-        accepted: false,
-        error: `Room player limit (${MAX_PLAYERS_PER_ROOM}) reached.`,
-      };
-    }
-
-    const otherPlayerIds = new Set(otherPlayers.map((p) => p.id));
-    for (const input of rpc.players) {
-      if (input.id && otherPlayerIds.has(input.id)) {
-        return {
-          state,
-          accepted: false,
-          error: 'Requested player seat ID already belongs to another phone.',
-        };
-      }
-    }
-
-    const nextDevice: Device = {
-      id: rpc.deviceId,
-      label: sanitizeName(rpc.label, 'Player Phone'),
-      transport: rpc.transport,
-      isHost: false,
-      lockedSeats: false,
-      connected: true,
-      lastSeenAt: now,
-    };
-
-    const nextOwned: Player[] = rpc.players.map((input, idx) => {
-      const prior = input.id ? existingOwned.find((p) => p.id === input.id) : undefined;
-      return {
-        id: input.id ?? prior?.id ?? idGen('p', 6),
-        name: sanitizeName(input.name, `Player ${otherPlayers.length + idx + 1}`),
-        color: sanitizeColor(
-          input.color,
-          PLAYER_COLORS[(otherPlayers.length + idx) % PLAYER_COLORS.length]!,
-        ),
-        deviceId: rpc.deviceId,
-        usedTokens: prior?.usedTokens ?? [],
-        keptTokens: prior?.keptTokens ?? [],
-        discardedTokens: prior?.discardedTokens ?? [],
-        score: prior?.score ?? 0,
-      };
-    });
-
-    if (rpc.transport !== 'webrtc' && rpc.transport !== 'qr') {
-      return { state, accepted: false, error: 'Invalid remote transport.' };
-    }
-    const nextSecrets = { ...state.deviceSecrets };
-    if (expectedSecret === undefined && isValidAuthToken(rpc.authToken)) {
-      nextSecrets[rpc.deviceId] = rpc.authToken;
-    }
-
-    const nextDevices = { ...state.devices, [rpc.deviceId]: nextDevice };
-    return {
-      state: bumpRev({
-        ...state,
-        devices: nextDevices,
-        deviceSecrets: nextSecrets,
-        players: [...otherPlayers, ...nextOwned],
-        processedSeqs: recordProcessedSeq(
-          state.processedSeqs,
-          dedupeKey,
-          rpc.seq,
-          nextDevices,
-          state.round,
-        ),
-      }),
-      accepted: true,
-    };
-  }
-
-  if (!hasOwn(state.devices, rpc.deviceId)) {
-    return { state, accepted: false, error: 'Unknown device. Join the lobby first.' };
-  }
-  const device = state.devices[rpc.deviceId]!;
-  const hostGameNum = state.gameNumber || 1;
-  const rpcGameNum = rpc.gameNumber ?? 1;
-  if (rpcGameNum !== hostGameNum) {
-    return {
-      state,
-      accepted: false,
-      error: `Game mismatch (got Game ${rpcGameNum}, host is on Game ${hostGameNum}). Scan the Host Sync QR to sync for Game ${hostGameNum}.`,
-    };
-  }
-  if (rpc.round !== state.round) {
-    return {
-      state,
-      accepted: false,
-      error: `Round mismatch (got round ${rpc.round}, host is on round ${state.round}).`,
-    };
-  }
-
-  if (rpc.type === 'SUBMIT_ESTIMATES') {
-    if (state.phase !== 'estimate' || state.activeRound.mode !== 'number_line') {
-      return { state, accepted: false, error: 'Host is not accepting Number Line estimates right now.' };
-    }
-    if (!Array.isArray(rpc.entries) || rpc.entries.length === 0) {
-      return { state, accepted: false, error: 'Estimate batch is empty.' };
-    }
-
-    const nextEstimates = { ...state.activeRound.estimates };
-    const seenIds = new Set<string>();
-    for (const entry of rpc.entries) {
-      if (!entry || typeof entry !== 'object' || !isSafeId(entry.playerId)) {
-        return { state, accepted: false, error: 'Invalid player seat ID.' };
-      }
-      if (seenIds.has(entry.playerId)) {
-        return { state, accepted: false, error: 'Duplicate player seat in estimate batch.' };
-      }
-      seenIds.add(entry.playerId);
-      const player = state.players.find((p) => p.id === entry.playerId);
-      if (!player) {
-        return { state, accepted: false, error: `Unknown player seat ${entry.playerId}.` };
-      }
-      if (player.deviceId !== rpc.deviceId) {
-        return {
-          state,
-          accepted: false,
-          error: `Seat ${player.name} is not assigned to this phone.`,
-        };
-      }
-      if (!Number.isFinite(entry.value)) {
-        return { state, accepted: false, error: `Invalid estimate for ${player.name}.` };
-      }
-      nextEstimates[entry.playerId] = {
-        playerId: entry.playerId,
-        value: entry.value,
-        display:
-          typeof entry.display === 'string'
-            ? truncateCodePoints(entry.display, 32)
-            : String(entry.value),
-      };
-    }
-
-    return {
-      state: bumpRev({
-        ...state,
-        devices: {
-          ...state.devices,
-          [rpc.deviceId]: { ...device, lastSeenAt: now },
-        },
-        activeRound: {
-          ...state.activeRound,
-          estimates: nextEstimates,
-        },
-        processedSeqs: recordProcessedSeq(
-          state.processedSeqs,
-          dedupeKey,
-          rpc.seq,
-          state.devices,
-          state.round,
-        ),
-      }),
-      accepted: true,
-    };
-  }
-
-  if (rpc.type === 'SUBMIT_BETS') {
-    if (state.phase !== 'bet') {
-      return { state, accepted: false, error: 'Host is not accepting bets right now.' };
-    }
-    if (!Array.isArray(rpc.entries) || rpc.entries.length === 0) {
-      return { state, accepted: false, error: 'Bet batch is empty.' };
-    }
-
-    const validTokens = new Set(state.config.tokenValues);
-    const nextBets = { ...state.activeRound.bets };
-    const seenIds = new Set<string>();
-
-    for (const entry of rpc.entries) {
-      if (!entry || typeof entry !== 'object' || !isSafeId(entry.playerId)) {
-        return { state, accepted: false, error: 'Invalid player seat ID.' };
-      }
-      if (seenIds.has(entry.playerId)) {
-        return { state, accepted: false, error: 'Duplicate player seat in bet batch.' };
-      }
-      seenIds.add(entry.playerId);
-      const player = state.players.find((p) => p.id === entry.playerId);
-      if (!player) {
-        return { state, accepted: false, error: `Unknown player seat ${entry.playerId}.` };
-      }
-      if (player.deviceId !== rpc.deviceId) {
-        return {
-          state,
-          accepted: false,
-          error: `Seat ${player.name} is not assigned to this phone.`,
-        };
-      }
-      if (!validTokens.has(entry.token)) {
-        return { state, accepted: false, error: `Token ${entry.token} is not valid in this room.` };
-      }
-      if (player.usedTokens.includes(entry.token)) {
-        return {
-          state,
-          accepted: false,
-          error: `${player.name} already used token ${entry.token}.`,
-        };
-      }
-      if (typeof entry.choice !== 'string') {
-        return { state, accepted: false, error: `Invalid answer choice for ${player.name}.` };
-      }
-      const choiceCheck = validateBetChoice(state, entry.choice);
-      if (!choiceCheck.valid) {
-        return { state, accepted: false, error: choiceCheck.error };
-      }
-      // Store normalized uppercase choice so Number Line scoring never misses 's0' vs 'S0'
-      nextBets[entry.playerId] = {
-        playerId: entry.playerId,
-        choice: choiceCheck.normalized,
-        token: entry.token,
-      };
-    }
-
-    return {
-      state: bumpRev({
-        ...state,
-        devices: {
-          ...state.devices,
-          [rpc.deviceId]: { ...device, lastSeenAt: now },
-        },
-        activeRound: {
-          ...state.activeRound,
-          bets: nextBets,
-        },
-        processedSeqs: recordProcessedSeq(
-          state.processedSeqs,
-          dedupeKey,
-          rpc.seq,
-          state.devices,
-          state.round,
-        ),
-      }),
-      accepted: true,
-    };
-  }
-
-  return { state, accepted: false, error: 'Unknown RPC type.' };
-}
-
 /**
  * Builds the authoritative Host -> Client snapshot.
  * IMPORTANT: Never leaks secret estimates during `estimate`, secret bets during `bet`,
@@ -1239,6 +691,13 @@ export function buildHostSnapshot(state: RoomState): HostSnapshot {
   const hasWins = Object.keys(tableWins).length > 0;
   const gameNumber = state.gameNumber || 1;
 
+  const lockedChoices =
+    state.phase === 'bet' && lockedPlayerIds.length > 0
+      ? Object.fromEntries(
+          lockedPlayerIds.map((pid) => [pid, state.activeRound.bets[pid]!.choice]),
+        )
+      : undefined;
+
   return {
     v: 1,
     roomId: state.roomId,
@@ -1259,6 +718,7 @@ export function buildHostSnapshot(state: RoomState): HostSnapshot {
       score: p.score,
     })),
     lockedPlayerIds,
+    ...(lockedChoices ? { lockedChoices } : {}),
     numberLine:
       state.phase === 'estimate_reveal' || state.phase === 'bet' || state.phase === 'reveal'
         ? state.activeRound.numberLine

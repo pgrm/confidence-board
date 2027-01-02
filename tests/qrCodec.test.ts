@@ -10,6 +10,7 @@ import {
   isClientRpc,
   isHostSnapshot,
 } from '../src/protocol/qrCodec';
+import { extractAnswerOfferTag, extractSdpUfrag } from '../src/protocol/sdpCodec';
 import {
   addHostLocalPlayer,
   buildHostSnapshot,
@@ -310,5 +311,176 @@ describe('qrCodec W1 minimal SDP compression', () => {
     expect(decodeRpcQr(encodeRpcQr(g2Est))).toEqual(g2Est);
     expect(isClientRpc({ ...g2Bet, gameNumber: 0 })).toBe(false);
     expect(isClientRpc({ ...g2Est, gameNumber: 0 })).toBe(false);
+
+    // HostSnapshot lockedChoices round-trip (both with and without tableWins)
+    const betSnapWithWins = {
+      ...snap,
+      phase: 'bet' as const,
+      lockedPlayerIds: [state.players[0]!.id],
+      lockedChoices: { [state.players[0]!.id]: 'TRUE' },
+      reveal: null,
+    };
+    expect(decodeRpcQr(encodeRpcQr(betSnapWithWins))).toEqual(betSnapWithWins);
+    const betSnapNoWins = {
+      ...betSnapWithWins,
+      gameNumber: undefined,
+      tableWins: undefined,
+    };
+    delete (betSnapNoWins as Record<string, unknown>)['gameNumber'];
+    delete (betSnapNoWins as Record<string, unknown>)['tableWins'];
+    expect(decodeRpcQr(encodeRpcQr(betSnapNoWins))).toEqual(betSnapNoWins);
+    expect(
+      isHostSnapshot({ ...betSnapNoWins, lockedChoices: { [state.players[0]!.id]: 10 } }),
+    ).toBe(false);
+
+    // UPDATE_PROFILE round-trip & strict validation
+    const profileRpc = {
+      v: 1 as const,
+      roomId: 'ABC123',
+      deviceId: 'd_1',
+      seq: 5,
+      authToken: 'secret_token_1234',
+      type: 'UPDATE_PROFILE' as const,
+      players: [{ id: 'p_1', name: 'Renamed', color: '#84cc16' }],
+    };
+    expect(isClientRpc(profileRpc)).toBe(true);
+    expect(decodeRpcQr(encodeRpcQr(profileRpc))).toEqual(profileRpc);
+    expect(isClientRpc({ ...profileRpc, players: [] })).toBe(false);
+    expect(isClientRpc({ ...profileRpc, players: [{ id: 'p_1', name: '   ', color: '#84cc16' }] })).toBe(false);
+    expect(isClientRpc({ ...profileRpc, players: [{ id: 'p_1', name: 'Bad', color: 'red' }] })).toBe(false);
+  });
+
+  it('embeds optional answer ou offer tag, stays backward compatible, and rejects invalid ou', () => {
+    const fp = '00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF';
+    const makeSdp = (setup: string, ufrag: string) =>
+      [
+        'v=0',
+        'o=- 1 2 IN IP4 127.0.0.1',
+        's=-',
+        't=0 0',
+        'a=group:BUNDLE 0',
+        'm=application 9 UDP/DTLS/SCTP webrtc-datachannel',
+        'c=IN IP4 0.0.0.0',
+        `a=ice-ufrag:${ufrag}`,
+        'a=ice-pwd:EfGh5678IjKl9012MnOp3456',
+        `a=fingerprint:sha-256 ${fp}`,
+        `a=setup:${setup}`,
+        'a=mid:0',
+        'a=sctp-port:5000',
+        'a=candidate:1 1 udp 2122260223 192.168.1.42 54321 typ host',
+        'a=end-of-candidates',
+      ].join('\r\n') + '\r\n';
+
+    const offerSdp = makeSdp('actpass', 'OfferUfrag1');
+    const answerSdp = makeSdp('active', 'AnswerUfrag1');
+    expect(extractSdpUfrag(offerSdp)).toBe('OfferUfrag1');
+    expect(extractSdpUfrag('no ufrag here')).toBeNull();
+    expect(extractSdpUfrag('a=ice-ufrag:bad value!\r\n')).toBeNull();
+
+    // Answer with ou tag
+    const taggedAnswer = compressSdp({ type: 'answer', sdp: answerSdp }, 'OfferUfrag1');
+    expect(extractAnswerOfferTag(taggedAnswer)).toBe('OfferUfrag1');
+    expect(decompressSdp(taggedAnswer).type).toBe('answer');
+
+    // Backward-compatible Answer without ou tag
+    const untaggedAnswer = compressSdp({ type: 'answer', sdp: answerSdp });
+    expect(extractAnswerOfferTag(untaggedAnswer)).toBeNull();
+    expect(decompressSdp(untaggedAnswer).type).toBe('answer');
+
+    // Offers never emit ou tag
+    const offerToken = compressSdp({ type: 'offer', sdp: offerSdp }, 'IgnoredUfrag');
+    expect(extractAnswerOfferTag(offerToken)).toBeNull();
+    expect(extractAnswerOfferTag('E1:NOT_AN_ANSWER')).toBeNull();
+    expect(extractAnswerOfferTag('W1:!!!')).toBeNull();
+
+    // Corrupt / invalid ou rejected by decompressSdp (including ou injected into an offer)
+    const rawOfferObj = JSON.parse(
+      Buffer.from(offerToken.slice(3), 'base64url').toString('utf8'),
+    ) as Record<string, unknown>;
+    const badOffer = `W1:${Buffer.from(JSON.stringify({ ...rawOfferObj, ou: 'OfferUfrag1' })).toString('base64url')}`;
+    expect(() => decompressSdp(badOffer)).toThrow(/offer tag/i);
+
+    const rawAnsObj = JSON.parse(
+      Buffer.from(taggedAnswer.slice(3), 'base64url').toString('utf8'),
+    ) as Record<string, unknown>;
+    const badAns = `W1:${Buffer.from(JSON.stringify({ ...rawAnsObj, ou: 'bad ufrag!' })).toString('base64url')}`;
+    expect(() => decompressSdp(badAns)).toThrow(/offer tag/i);
+    expect(extractAnswerOfferTag(badAns)).toBeNull();
+  });
+
+  it('round-trips optional JOIN_DEVICE profileUpdate flag and rejects invalid values', () => {
+    const baseJoin = {
+      v: 1 as const,
+      roomId: 'ABC123',
+      deviceId: 'd_dev1',
+      seq: 2,
+      authToken: 'secret_123456',
+      type: 'JOIN_DEVICE' as const,
+      transport: 'qr' as const,
+      label: 'Alice Phone',
+      players: [{ id: 'p_1', name: 'Alice', color: '#38bdf8' }],
+    };
+    const editJoin = { ...baseJoin, profileUpdate: true };
+
+    const decodedEdit = decodeRpcQr(encodeRpcQr(editJoin));
+    expect(isClientRpc(decodedEdit)).toBe(true);
+    expect(decodedEdit).toEqual(editJoin);
+
+    const decodedPlain = decodeRpcQr(encodeRpcQr(baseJoin));
+    expect(isClientRpc(decodedPlain)).toBe(true);
+    expect(decodedPlain).toEqual(baseJoin);
+    if (isClientRpc(decodedPlain) && decodedPlain.type === 'JOIN_DEVICE') {
+      expect('profileUpdate' in decodedPlain).toBe(false);
+    }
+
+    expect(isClientRpc({ ...baseJoin, profileUpdate: 'yes' })).toBe(false);
+    expect(isClientRpc({ ...baseJoin, profileUpdate: 1 })).toBe(false);
+    expect(isClientRpc({ ...baseJoin, profileUpdate: false })).toBe(true);
+
+    const decodedFalse = decodeRpcQr(encodeRpcQr({ ...baseJoin, profileUpdate: false }));
+    expect(decodedFalse).toEqual(baseJoin);
+    if (isClientRpc(decodedFalse) && decodedFalse.type === 'JOIN_DEVICE') {
+      expect('profileUpdate' in decodedFalse).toBe(false);
+    }
+
+    // Wire-level validation for the optional 9th JOIN_DEVICE tuple element
+    const encodeRawTuple = (tuple: unknown[]): string => {
+      const plain = new TextEncoder().encode(JSON.stringify(tuple));
+      let x = 0x6d2b79f5; // xorshift32 seed for zero salt [0,0,0,0]
+      const out = new Uint8Array(4 + plain.length);
+      let word = 0;
+      for (let i = 0; i < plain.length; i++) {
+        if ((i & 3) === 0) {
+          x ^= x << 13;
+          x ^= x >>> 17;
+          x ^= x << 5;
+          word = x >>> 0;
+        }
+        out[4 + i] = plain[i]! ^ ((word >>> ((i & 3) * 8)) & 0xff);
+      }
+      return `E1:${Buffer.from(out).toString('base64url')}`;
+    };
+
+    const wireBase = [
+      'j',
+      'ABC123',
+      'd_dev1',
+      2,
+      'q',
+      'Alice Phone',
+      [['Alice', '#38bdf8', 'p_1']],
+      'secret_123456',
+    ];
+    const decodedZero = decodeRpcQr(encodeRawTuple([...wireBase, 0]));
+    expect(decodedZero).toEqual(baseJoin);
+    if (isClientRpc(decodedZero) && decodedZero.type === 'JOIN_DEVICE') {
+      expect('profileUpdate' in decodedZero).toBe(false);
+    }
+    for (const badFlag of [2, '1', null, true]) {
+      expect(() => decodeRpcQr(encodeRawTuple([...wireBase, badFlag]))).toThrow(/profileUpdate/i);
+    }
+    expect(() => decodeRpcQr(encodeRawTuple([...wireBase, 1, 'extra']))).toThrow(
+      /Invalid JOIN_DEVICE tuple/i,
+    );
   });
 });

@@ -13,7 +13,7 @@ Offline-first, zero-server companion PWA for science & confidence tabletop games
 | **Pass-and-Play Seats** | Shared seats on Player phone (locked at Round 1) or Host phone (editable anytime) | Friends with dead batteries or uncached browsers |
 
 - **Zero card content stored:** Question Reader reads physical cards aloud and also plays.
-- **Anti-peek privacy:** Host board masks choices until Reveal; QR codes use salted XOR+base64url (`E1:`) so identical bets look distinct and normal phone cameras cannot read picks.
+- **Anti-peek privacy:** Host board shows locked choices while hiding confidence token values until Reveal (estimates stay hidden until Estimate Reveal); QR codes use salted XOR+base64url (`E1:`) so identical bets look distinct and normal phone cameras cannot read picks.
 - **Friendship Override:** Auto-scores `True/False`, `More or Less`, `Multiple Choice A–D`, and 2-phase `Number Line` rounds, with a clearly badged manual override toggle (*"Keeping a friendship might be more important than sticking to the rules"*).
 - **Extensible signaling:** Offline `QrSignalingProvider` implements `SignalingProvider` so a lightweight server relay can plug in later without touching the game engine.
 

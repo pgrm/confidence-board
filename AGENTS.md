@@ -23,9 +23,9 @@ npm run test:e2e             # headless Chromium E2E (e2e/run.mjs)
 
 | Layer | Path | Invariants |
 | :--- | :--- | :--- |
-| Engine | `src/engine/` | Pure reducer, single-use tokens, RPC dedupe, masked picks |
+| Engine | `src/engine/` | Pure reducer, single-use tokens, RPC dedupe, masked token values (locked choices visible during bet; estimates masked until estimate reveal) |
 | Protocol | `src/protocol/` | Schema validation, `E1:` QR & `W1:` SDP codecs, CRLF guards |
 | Session | `src/session/` | Sync ownership, StrictMode safety, peer teardown |
 | UI | `src/ui/` | Accessible UI, QR fallback, camera cleanup, white QR zones |
 
-Store zero card content; mask picks until Reveal and badge Friendship Override.
+Store zero card content; mask confidence token values until Reveal (choices visible once locked; estimates masked until estimate reveal) and badge Friendship Override.

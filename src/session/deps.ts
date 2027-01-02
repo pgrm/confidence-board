@@ -20,7 +20,8 @@ export interface PeerLike {
   acceptOfferAndCreateAnswer(offerToken: string): Promise<string>;
   acceptAnswerToken(answerToken: string): Promise<void>;
   send(msg: ClientRpc | HostSnapshot): boolean;
-  close(notify?: boolean): void;
+  close(notify?: boolean, reason?: string): void;
+  getOfferUfrag?(): string | null;
   getDiagnostics?(): {
     candidateStats: CandidateStats | null;
     iceState: string;
@@ -47,6 +48,8 @@ export interface SessionDeps {
   clock: SessionClock;
   ids: IdGenerator;
   getBaseUrl: () => string | null;
+  /** Delay before automatically spinning up the next Lobby Offer QR after a C1: upgrade starts. */
+  nextOfferDelayMs?: number;
 }
 
 export interface Banner {

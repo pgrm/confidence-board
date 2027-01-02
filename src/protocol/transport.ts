@@ -18,6 +18,6 @@ export interface SignalingProvider {
   readonly kind: 'qr' | 'relay';
   encodeOffer(desc: RTCSessionDescriptionInit): Promise<string>;
   decodeOffer(payload: string): Promise<RTCSessionDescriptionInit>;
-  encodeAnswer(desc: RTCSessionDescriptionInit): Promise<string>;
+  encodeAnswer(desc: RTCSessionDescriptionInit, offerUfrag?: string): Promise<string>;
   decodeAnswer(payload: string): Promise<RTCSessionDescriptionInit>;
 }

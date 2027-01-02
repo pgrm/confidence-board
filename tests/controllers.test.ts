@@ -6,8 +6,9 @@ import {
   revealRound,
   selectRoundMode,
   startGame,
+  takeOverPlayerOnHost,
 } from '../src/engine/reducer';
-import { encodeRpcQr } from '../src/protocol/qrCodec';
+import { decodeRpcQr, encodeRpcQr, isClientRpc } from '../src/protocol/qrCodec';
 import {
   loadHostStateResult,
   loadPlayerSessionResult,
@@ -15,6 +16,7 @@ import {
 } from '../src/protocol/storage';
 import type { LocalWebRtcCallbacks } from '../src/protocol/webrtc';
 import type { PeerFactory, PeerLike } from '../src/session/deps';
+import { AsyncAttemptGuard } from '../src/session/asyncGuard';
 import { HostController } from '../src/session/hostController';
 import { PlayerController, createDefaultPlayerSession } from '../src/session/playerController';
 
@@ -51,7 +53,7 @@ class FakePeer implements PeerLike {
     return this.offerToken;
   }
 
-  async acceptOfferAndCreateAnswer(): Promise<string> {
+  async acceptOfferAndCreateAnswer(_offerToken?: string): Promise<string> {
     if (this.failOffer) throw new Error('Invalid offer');
     return this.answerToken;
   }
@@ -690,6 +692,7 @@ describe('PlayerController deep module', () => {
       storage,
       peers: factory,
       getBaseUrl: () => 'https://pgrm.github.io/confidence-board/',
+      nextOfferDelayMs: 0,
     });
     const roomId = host.getViewSnapshot().state.roomId;
 
@@ -779,6 +782,7 @@ describe('PlayerController deep module', () => {
       storage,
       peers: factory,
       getBaseUrl: () => 'https://pgrm.github.io/confidence-board/',
+      nextOfferDelayMs: 0,
     });
     const roomId = host.getViewSnapshot().state.roomId;
     await host.prepareLobbyJoinQr();
@@ -1418,7 +1422,883 @@ describe('PlayerController deep module', () => {
     p2.dispose();
   });
 
-  it('caps HostController pendingSlots to prevent unbounded WebRTC peer accumulation', async () => {
+  it('keeps Phone 1 connected when Phone 2 joins via C1: and across Refresh QR', async () => {
+    const storage = createMemoryStorage();
+    const { factory, peers } = createFakePeerFactory();
+    const { compressSdp } = await import('../src/protocol/sdpCodec');
+    const answerSdp =
+      [
+        'v=0',
+        'o=- 1 2 IN IP4 127.0.0.1',
+        's=-',
+        't=0 0',
+        'a=group:BUNDLE 0',
+        'm=application 9 UDP/DTLS/SCTP webrtc-datachannel',
+        'c=IN IP4 0.0.0.0',
+        'a=ice-ufrag:AbCd1234',
+        'a=ice-pwd:EfGh5678IjKl9012MnOp3456',
+        'a=fingerprint:sha-256 00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF',
+        'a=setup:active',
+        'a=mid:0',
+        'a=sctp-port:5000',
+        'a=candidate:1 1 udp 2122260223 192.168.1.42 54321 typ host',
+        'a=end-of-candidates',
+      ].join('\r\n') + '\r\n';
+    const realAnswer = compressSdp({ type: 'answer', sdp: answerSdp });
+    const realOffer = compressSdp({ type: 'offer', sdp: answerSdp.replace('active', 'actpass') });
+
+    const host = new HostController(createInitialRoom('Host'), {
+      storage,
+      peers: factory,
+      getBaseUrl: () => 'https://pgrm.github.io/confidence-board/',
+      nextOfferDelayMs: 0,
+    });
+    const roomId = host.getViewSnapshot().state.roomId;
+    await host.prepareLobbyJoinQr();
+    expect(host.getViewSnapshot().lobbyJoinQr.offerGeneration).toBe(1);
+    const hostPeer1 = peers[peers.length - 1]!;
+
+    const origCreate = factory.create;
+    factory.create = (cb) => {
+      const p = origCreate(cb) as FakePeer;
+      p.answerToken = realAnswer;
+      return p;
+    };
+
+    const p1 = new PlayerController(createDefaultPlayerSession(), { storage, peers: factory });
+    p1.setPendingOffer({ token: realOffer, roomId });
+    p1.updateSeatDraft(0, { name: 'Phone1' });
+    const r1 = await p1.joinUnified();
+    expect(await host.ingestReturnOrClientQr(r1!.value)).toBeNull();
+    hostPeer1.simulateOpen();
+    expect(host.getViewSnapshot().lobbyJoinQr.offerGeneration).toBe(2);
+    const hostPeer2 = peers[peers.length - 1]!;
+
+    const p2 = new PlayerController(createDefaultPlayerSession(), { storage, peers: factory });
+    p2.setPendingOffer({ token: realOffer, roomId });
+    p2.updateSeatDraft(0, { name: 'Phone2' });
+    const r2 = await p2.joinUnified();
+    expect(await host.ingestReturnOrClientQr(r2!.value)).toBeNull();
+    hostPeer2.simulateOpen();
+
+    // Refresh QR while both connected must NOT close either Phone 1 or Phone 2
+    await host.prepareLobbyJoinQr(true);
+    expect(hostPeer1.closed).toBe(false);
+    expect(hostPeer2.closed).toBe(false);
+
+    const dev1 = host.getViewSnapshot().state.players.find((p) => p.name === 'Phone1')!.deviceId;
+    const dev2 = host.getViewSnapshot().state.players.find((p) => p.name === 'Phone2')!.deviceId;
+    expect(host.getViewSnapshot().state.devices[dev1]?.connected).toBe(true);
+    expect(host.getViewSnapshot().state.devices[dev2]?.connected).toBe(true);
+
+    const sentBefore1 = hostPeer1.sent.length;
+    const sentBefore2 = hostPeer2.sent.length;
+    host.startGame();
+    expect(hostPeer1.sent.length).toBeGreaterThan(sentBefore1);
+    expect(hostPeer2.sent.length).toBeGreaterThan(sentBefore2);
+
+    // Disconnect Phone1 -> Host surfaces disconnectedDevices & warning banner
+    hostPeer1.simulateStatus('closed');
+    expect(host.getViewSnapshot().disconnectedDevices).toHaveLength(1);
+    expect(host.getViewSnapshot().disconnectedDevices[0]!.names).toBe('Phone1');
+    expect(host.getViewSnapshot().banner?.text).toContain('disconnected');
+
+    // Host edits Phone1's name/color and blocks duplicate color with Phone2
+    const p1Id = host.getViewSnapshot().state.players.find((p) => p.name === 'Phone1')!.id;
+    const p2Color = host.getViewSnapshot().state.players.find((p) => p.name === 'Phone2')!.color;
+    expect(host.updatePlayerProfile(p1Id, { color: p2Color })).toContain('taken');
+    expect(host.updatePlayerProfile(p1Id, { name: 'Phone1-Renamed', color: '#84cc16' })).toBeNull();
+    expect(host.getViewSnapshot().state.players.find((p) => p.id === p1Id)?.name).toBe('Phone1-Renamed');
+
+    // Offline player profile update returns an E1: UPDATE_PROFILE QR once registered & disconnected
+    expect(p1.ingestHostSyncQr(encodeRpcQr(buildHostSnapshot(host.getViewSnapshot().state)))).toBeNull();
+    const offlineUpdate = p1.updateOwnedProfiles([
+      { id: p1.getViewSnapshot().session.seats[0]!.id, name: 'Phone1-QR', color: '#0ea5e9' },
+    ]);
+    expect(offlineUpdate.error).toBeNull();
+    expect(offlineUpdate.qr?.value.startsWith('E1:')).toBe(true);
+
+    host.dispose();
+    p1.dispose();
+    p2.dispose();
+  });
+
+  it('keeps lobbyJoinQr unready during the default 1200ms next-offer delay after a C1 join', async () => {
+    vi.useFakeTimers();
+    try {
+      const storage = createMemoryStorage();
+      const { factory } = createFakePeerFactory();
+      const { compressSdp } = await import('../src/protocol/sdpCodec');
+      const answerSdp =
+        [
+          'v=0',
+          'o=- 1 2 IN IP4 127.0.0.1',
+          's=-',
+          't=0 0',
+          'a=group:BUNDLE 0',
+          'm=application 9 UDP/DTLS/SCTP webrtc-datachannel',
+          'c=IN IP4 0.0.0.0',
+          'a=ice-ufrag:AbCd1234',
+          'a=ice-pwd:EfGh5678IjKl9012MnOp3456',
+          'a=fingerprint:sha-256 00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF',
+          'a=setup:active',
+          'a=mid:0',
+          'a=sctp-port:5000',
+          'a=candidate:1 1 udp 2122260223 192.168.1.42 54321 typ host',
+          'a=end-of-candidates',
+        ].join('\r\n') + '\r\n';
+      const realAnswer = compressSdp({ type: 'answer', sdp: answerSdp });
+      const realOffer = compressSdp({ type: 'offer', sdp: answerSdp.replace('active', 'actpass') });
+
+      const origCreate = factory.create;
+      factory.create = (cb) => {
+        const p = origCreate(cb) as FakePeer;
+        p.answerToken = realAnswer;
+        return p;
+      };
+
+      // Omit nextOfferDelayMs to exercise default 1200ms queue window
+      const host = new HostController(createInitialRoom('Host'), {
+        storage,
+        peers: factory,
+        getBaseUrl: () => 'https://pgrm.github.io/confidence-board/',
+      });
+      const roomId = host.getViewSnapshot().state.roomId;
+      await host.prepareLobbyJoinQr();
+      expect(host.getViewSnapshot().lobbyJoinQr.ready).toBe(true);
+      expect(host.getViewSnapshot().lobbyJoinQr.offerGeneration).toBe(1);
+
+      const p1 = new PlayerController(createDefaultPlayerSession(), { storage, peers: factory });
+      p1.setPendingOffer({ token: realOffer, roomId });
+      p1.updateSeatDraft(0, { name: 'Phone1' });
+      const r1 = await p1.joinUnified();
+      expect(await host.ingestReturnOrClientQr(r1!.value)).toBeNull();
+
+      // Immediately after C1 ingest and at 1199ms, Join QR must stay unready (not expose Sync QR)
+      expect(host.getViewSnapshot().lobbyJoinQr.ready).toBe(false);
+      expect(host.getViewSnapshot().lobbyJoinQr.hasWebRtcOffer).toBe(false);
+      vi.advanceTimersByTime(1199);
+      expect(host.getViewSnapshot().lobbyJoinQr.ready).toBe(false);
+
+      // Once 1200ms elapses, replacement offer generates and becomes ready
+      await vi.advanceTimersByTimeAsync(1);
+      expect(host.getViewSnapshot().lobbyJoinQr.ready).toBe(true);
+      expect(host.getViewSnapshot().lobbyJoinQr.hasWebRtcOffer).toBe(true);
+      expect(host.getViewSnapshot().lobbyJoinQr.offerGeneration).toBe(2);
+
+      host.dispose();
+      p1.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('syncs profile name/color bidirectionally in Lobby and reconciles rejected UPDATE_PROFILE', async () => {
+    const storage1 = createMemoryStorage();
+    const storage2 = createMemoryStorage();
+    const { factory, peers } = createFakePeerFactory();
+    const { compressSdp } = await import('../src/protocol/sdpCodec');
+    const answerSdp =
+      [
+        'v=0',
+        'o=- 1 2 IN IP4 127.0.0.1',
+        's=-',
+        't=0 0',
+        'a=group:BUNDLE 0',
+        'm=application 9 UDP/DTLS/SCTP webrtc-datachannel',
+        'c=IN IP4 0.0.0.0',
+        'a=ice-ufrag:AbCd1234',
+        'a=ice-pwd:EfGh5678IjKl9012MnOp3456',
+        'a=fingerprint:sha-256 00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF',
+        'a=setup:active',
+        'a=mid:0',
+        'a=sctp-port:5000',
+        'a=candidate:1 1 udp 2122260223 192.168.1.42 54321 typ host',
+        'a=end-of-candidates',
+      ].join('\r\n') + '\r\n';
+    const realAnswer = compressSdp({ type: 'answer', sdp: answerSdp });
+    const realOffer = compressSdp({ type: 'offer', sdp: answerSdp.replace('active', 'actpass') });
+
+    const origCreate = factory.create;
+    factory.create = (cb) => {
+      const p = origCreate(cb) as FakePeer;
+      p.answerToken = realAnswer;
+      return p;
+    };
+
+    const host = new HostController(createInitialRoom('Host', '#38bdf8'), {
+      storage: createMemoryStorage(),
+      peers: factory,
+      getBaseUrl: () => 'https://pgrm.github.io/confidence-board/',
+      nextOfferDelayMs: 0,
+    });
+    const roomId = host.getViewSnapshot().state.roomId;
+    await host.prepareLobbyJoinQr();
+    const hostPeer1 = peers[peers.length - 1]!;
+
+    const p1 = new PlayerController(createDefaultPlayerSession(undefined, storage1), {
+      storage: storage1,
+      peers: factory,
+    });
+    p1.setPendingOffer({ token: realOffer, roomId });
+    p1.updateSeatDraft(0, { name: 'Alice', color: '#f59e0b' });
+    const r1 = await p1.joinUnified();
+    const p1ClientPeer = peers[peers.length - 1]!;
+    expect(await host.ingestReturnOrClientQr(r1!.value)).toBeNull();
+    hostPeer1.simulateOpen();
+    p1ClientPeer.simulateOpen();
+
+    // Wire bidirectional live DataChannel delivery
+    const flushSnapshots = (fromHost: FakePeer, toClient: FakePeer) => {
+      const last = fromHost.sent[fromHost.sent.length - 1];
+      if (last) toClient.simulateMessage(last as import('../src/engine/types').HostSnapshot);
+    };
+    const hostPeer2 = peers[peers.length - 1]!;
+
+    // Phone 2 joins with Alice's color -> Host auto-adjusts & Phone 2 Lobby reflects assigned color
+    const p2 = new PlayerController(createDefaultPlayerSession(undefined, storage2), {
+      storage: storage2,
+      peers: factory,
+    });
+    p2.setPendingOffer({ token: realOffer, roomId });
+    p2.updateSeatDraft(0, { name: 'Bob', color: '#f59e0b' });
+    const r2 = await p2.joinUnified();
+    const p2ClientPeer = peers[peers.length - 1]!;
+    expect(await host.ingestReturnOrClientQr(r2!.value)).toBeNull();
+    hostPeer2.simulateOpen();
+    p2ClientPeer.simulateOpen();
+    flushSnapshots(hostPeer2, p2ClientPeer);
+    flushSnapshots(hostPeer1, p1ClientPeer);
+
+    const hostBob = host.getViewSnapshot().state.players.find((p) => p.name === 'Bob')!;
+    expect(hostBob.color.toLowerCase()).not.toBe('#f59e0b');
+    expect(p2.getViewSnapshot().ownedSeats[0]!.color).toBe(hostBob.color);
+
+    // Host edits Bob's name & color in Lobby -> Bob's Lobby ownedSeats & session.seats update immediately
+    expect(host.updatePlayerProfile(hostBob.id, { name: 'Bobby', color: '#84cc16' })).toBeNull();
+    flushSnapshots(hostPeer2, p2ClientPeer);
+    flushSnapshots(hostPeer1, p1ClientPeer);
+    expect(p2.getViewSnapshot().ownedSeats[0]!.name).toBe('Bobby');
+    expect(p2.getViewSnapshot().ownedSeats[0]!.color).toBe('#84cc16');
+    expect(p2.getViewSnapshot().session.seats[0]!.name).toBe('Bobby');
+
+    // Phone 1 sends stale conflicting UPDATE_PROFILE -> Host rejects & sends authoritative snapshot back
+    const aliceId = p1.getViewSnapshot().ownedSeats[0]!.id;
+    const prevSent = hostPeer1.sent.length;
+    hostPeer1.simulateMessage({
+      v: 1,
+      roomId,
+      deviceId: p1.getViewSnapshot().session.deviceId,
+      seq: 99,
+      authToken: p1.getViewSnapshot().session.authToken,
+      type: 'UPDATE_PROFILE',
+      players: [{ id: aliceId, name: 'AliceBad', color: '#84cc16' }],
+    });
+    expect(hostPeer1.sent.length).toBeGreaterThan(prevSent);
+    // Simulate optimistic local color drift on p1 (stale snapshot) before receiving Host's authoritative same-rev snapshot
+    const curP1 = p1.getViewSnapshot().session;
+    p1ClientPeer.simulateMessage({
+      ...curP1.snapshot!,
+      players: curP1.snapshot!.players.map((pl) =>
+        pl.id === aliceId ? { ...pl, name: 'AliceBad', color: '#84cc16' } : pl,
+      ),
+    });
+    expect(p1.getViewSnapshot().ownedSeats[0]!.name).toBe('AliceBad');
+    p1ClientPeer.simulateMessage(
+      hostPeer1.sent[hostPeer1.sent.length - 1] as import('../src/engine/types').HostSnapshot,
+    );
+    expect(p1.getViewSnapshot().ownedSeats[0]!.name).toBe('Alice');
+    expect(p1.getViewSnapshot().ownedSeats[0]!.color).toBe('#f59e0b');
+    expect(p1.getViewSnapshot().banner?.kind).toBe('warn');
+
+    // If send() fails while connection still reports open, fallback QR uses kind: 'rpc' (not auto-closed join_return)
+    const origSend = p1ClientPeer.send.bind(p1ClientPeer);
+    let fallbackRes: ReturnType<typeof p1.updateOwnedProfiles>;
+    p1ClientPeer.send = () => false;
+    try {
+      fallbackRes = p1.updateOwnedProfiles([{ id: aliceId, name: 'Alice2', color: '#a78bfa' }]);
+    } finally {
+      p1ClientPeer.send = origSend;
+    }
+    expect(fallbackRes.error).toBeNull();
+    expect(fallbackRes.qr?.kind).toBe('rpc');
+
+    host.dispose();
+    p1.dispose();
+    p2.dispose();
+  });
+
+  it('detects stale Join QR scans instantly via ou tag without consuming Join QR #2', async () => {
+    const { compressSdp, extractSdpUfrag, decompressSdp } = await import('../src/protocol/sdpCodec');
+    const { clearDiagnostics, getLatestDiagnosis } = await import('../src/protocol/diagnostics');
+    const storage1 = createMemoryStorage();
+    const storage2 = createMemoryStorage();
+    const storageHost = createMemoryStorage();
+    const { factory, peers } = createFakePeerFactory();
+
+    const fp = '00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF';
+    const makeSdp = (setup: string, ufrag: string) =>
+      [
+        'v=0',
+        'o=- 1 2 IN IP4 127.0.0.1',
+        's=-',
+        't=0 0',
+        'a=group:BUNDLE 0',
+        'm=application 9 UDP/DTLS/SCTP webrtc-datachannel',
+        'c=IN IP4 0.0.0.0',
+        `a=ice-ufrag:${ufrag}`,
+        'a=ice-pwd:EfGh5678IjKl9012MnOp3456',
+        `a=fingerprint:sha-256 ${fp}`,
+        `a=setup:${setup}`,
+        'a=mid:0',
+        'a=sctp-port:5000',
+        'a=candidate:1 1 udp 2122260223 192.168.1.42 54321 typ host',
+        'a=end-of-candidates',
+      ].join('\r\n') + '\r\n';
+
+    const offer1 = compressSdp({ type: 'offer', sdp: makeSdp('actpass', 'OfferOne1') });
+    const offer2 = compressSdp({ type: 'offer', sdp: makeSdp('actpass', 'OfferTwo2') });
+    const hostOffers = [offer1, offer2];
+    let hostOfferIdx = 0;
+
+    const hostFactory: PeerFactory = {
+      isSupported: () => true,
+      create: (cb) => {
+        const p = factory.create(cb) as FakePeer;
+        const tok = hostOffers[hostOfferIdx++] ?? offer2;
+        p.offerToken = tok;
+        return p;
+      },
+    };
+    const makePlayerFactory = (ansUfrag: string): { factory: PeerFactory; peers: FakePeer[] } => {
+      const localPeers: FakePeer[] = [];
+      return {
+        peers: localPeers,
+        factory: {
+          isSupported: () => true,
+          create: (cb) => {
+            const p = new FakePeer(cb);
+            p.acceptOfferAndCreateAnswer = async (tok: string) => {
+              const u = extractSdpUfrag(decompressSdp(tok).sdp ?? '') ?? undefined;
+              return compressSdp({ type: 'answer', sdp: makeSdp('active', ansUfrag) }, u);
+            };
+            localPeers.push(p);
+            return p;
+          },
+        },
+      };
+    };
+
+    clearDiagnostics();
+    const host = new HostController(createInitialRoom('Host'), {
+      storage: storageHost,
+      peers: hostFactory,
+      nextOfferDelayMs: 0,
+      getBaseUrl: () => 'https://pgrm.github.io/confidence-board/',
+    });
+    const roomId = host.getViewSnapshot().state.roomId;
+    await host.prepareLobbyJoinQr();
+    expect(host.getViewSnapshot().lobbyJoinQr.offerGeneration).toBe(1);
+    const hostPeer1 = peers[0]!;
+
+    // Both Phone1 and Phone2 scan Join QR #1 before Host scans either back
+    const p1f = makePlayerFactory('AnsOne111');
+    const p2f = makePlayerFactory('AnsTwo222');
+    const p1 = new PlayerController(createDefaultPlayerSession(), { storage: storage1, peers: p1f.factory });
+    const p2 = new PlayerController(createDefaultPlayerSession(), { storage: storage2, peers: p2f.factory });
+    p1.setPendingOffer({ token: offer1, roomId });
+    p1.updateSeatDraft(0, { name: 'Phone1' });
+    const r1 = await p1.joinUnified();
+
+    p2.setPendingOffer({ token: offer1, roomId });
+    p2.updateSeatDraft(0, { name: 'Phone2' });
+    const r2 = await p2.joinUnified();
+
+    // Phone1 scans back first -> consumes Join QR #1, connects live, Host rotates to Join QR #2
+    expect(await host.ingestReturnOrClientQr(r1!.value)).toBeNull();
+    hostPeer1.simulateOpen();
+    await Promise.resolve();
+    const hostPeer2 = peers[1]!;
+    expect(host.getViewSnapshot().lobbyJoinQr.offerGeneration).toBe(2);
+    expect(host.getViewSnapshot().lobbyJoinQr.ready).toBe(true);
+    expect(hostPeer2.closed).toBe(false);
+
+    // Phone2 sends stale Return QR from Join QR #1 -> instant OFFER_EXPIRED_OR_USED, Join QR #2 preserved!
+    expect(await host.ingestReturnOrClientQr(r2!.value)).toBeNull();
+    expect(getLatestDiagnosis()?.code).toBe('OFFER_EXPIRED_OR_USED');
+    expect(host.getViewSnapshot().banner?.text).toContain('Join QR #1');
+    expect(host.getViewSnapshot().banner?.text).toContain('Phone1');
+    expect(host.getViewSnapshot().banner?.text).toContain('Connect Wi-Fi');
+    expect(host.getViewSnapshot().banner?.text).toContain('Join QR #2');
+    expect(host.getViewSnapshot().lobbyJoinQr.offerGeneration).toBe(2);
+    expect(host.getViewSnapshot().lobbyJoinQr.ready).toBe(true);
+    expect(hostPeer2.closed).toBe(false);
+    expect(host.getViewSnapshot().state.players.some((pl) => pl.name === 'Phone2')).toBe(true);
+
+    // Direct acceptPairingAnswer also rejects stale Answer without closing Join QR #2
+    const staleAnsOnly = compressSdp({ type: 'answer', sdp: makeSdp('active', 'AnsStale') }, 'OfferOne1');
+    const directErr = await host.acceptPairingAnswer(staleAnsOnly);
+    expect(directErr).toContain('Join QR #1');
+    expect(hostPeer2.closed).toBe(false);
+
+    // Phone2 now scans Join QR #2, sends JOIN_DEVICE over the open WebRTC channel, and connects live while Phone1 stays connected
+    expect(await p2.acceptOfferQr(offer2)).toBeNull();
+    const freshAns2 = p2.getViewSnapshot().answerQrToken!;
+    expect(await host.acceptPairingAnswer(freshAns2)).toBeNull();
+    hostPeer2.simulateOpen();
+    const p2Sess = p2.getViewSnapshot().session;
+    hostPeer2.simulateMessage({
+      v: 1,
+      roomId,
+      deviceId: p2Sess.deviceId,
+      seq: 2,
+      authToken: p2Sess.authToken,
+      type: 'JOIN_DEVICE',
+      transport: 'webrtc',
+      label: 'Phone2',
+      players: p2Sess.seats,
+    });
+    expect(hostPeer1.closed).toBe(false);
+    expect(hostPeer1.isOpen).toBe(true);
+    expect(hostPeer2.isOpen).toBe(true);
+    const dev1 = host.getViewSnapshot().state.players.find((pl) => pl.name === 'Phone1')!.deviceId;
+    const dev2 = host.getViewSnapshot().state.players.find((pl) => pl.name === 'Phone2')!.deviceId;
+    expect(host.getViewSnapshot().state.devices[dev1]!.transport).toBe('webrtc');
+    expect(host.getViewSnapshot().state.devices[dev1]!.connected).toBe(true);
+    expect(host.getViewSnapshot().state.devices[dev2]!.transport).toBe('webrtc');
+    expect(host.getViewSnapshot().state.devices[dev2]!.connected).toBe(true);
+
+    host.dispose();
+    p1.dispose();
+    p2.dispose();
+  });
+
+  it('regenerates pre-registration Join/Return QR on profile edit and keeps profile QR separate from pick QR', async () => {
+    const { compressSdp } = await import('../src/protocol/sdpCodec');
+    const { decodeCombinedReturnQr, decodeRpcQr, isClientRpc } = await import('../src/protocol/qrCodec');
+    const fp = '00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF';
+    const makeSdp = (setup: string, ufrag: string) =>
+      [
+        'v=0',
+        'o=- 1 2 IN IP4 127.0.0.1',
+        's=-',
+        't=0 0',
+        'a=group:BUNDLE 0',
+        'm=application 9 UDP/DTLS/SCTP webrtc-datachannel',
+        'c=IN IP4 0.0.0.0',
+        `a=ice-ufrag:${ufrag}`,
+        'a=ice-pwd:EfGh5678IjKl9012MnOp3456',
+        `a=fingerprint:sha-256 ${fp}`,
+        `a=setup:${setup}`,
+        'a=mid:0',
+        'a=sctp-port:5000',
+        'a=candidate:1 1 udp 2122260223 192.168.1.42 54321 typ host',
+        'a=end-of-candidates',
+      ].join('\r\n') + '\r\n';
+    const offerToken = compressSdp({ type: 'offer', sdp: makeSdp('actpass', 'PreRegOff1') });
+    const answerToken = compressSdp({ type: 'answer', sdp: makeSdp('active', 'PreRegAns1') }, 'PreRegOff1');
+
+    // 1. Pre-registration edit after joinUnified() regenerates C1: combined Return QR preserving answerToken
+    const storage1 = createMemoryStorage();
+    const { factory } = createFakePeerFactory();
+    const origCreate = factory.create;
+    factory.create = (cb) => {
+      const p = origCreate(cb) as FakePeer;
+      p.answerToken = answerToken;
+      return p;
+    };
+    const p1 = new PlayerController(createDefaultPlayerSession(), { storage: storage1, peers: factory });
+    p1.setPendingOffer({ token: offerToken, roomId: 'ROOM99' });
+    p1.updateSeatDraft(0, { name: 'Orig', color: '#f59e0b' });
+    const joinQr = await p1.joinUnified();
+    expect(joinQr?.value.startsWith('C1:')).toBe(true);
+    const seatId = p1.getViewSnapshot().ownedSeats[0]!.id;
+
+    const editRes = p1.updateOwnedProfiles([{ id: seatId, name: 'Renamed', color: '#a78bfa' }]);
+    expect(editRes.error).toBeNull();
+    expect(editRes.qr?.kind).toBe('join_return');
+    const decodedC1 = decodeCombinedReturnQr(editRes.qr!.value);
+    expect(decodedC1).not.toBeNull();
+    expect(decodedC1!.answerToken).toBe(answerToken);
+    expect(decodedC1!.joinRpc.type).toBe('JOIN_DEVICE');
+    expect(decodedC1!.joinRpc.profileUpdate).toBe(true);
+    expect(decodedC1!.joinRpc.players[0]).toMatchObject({ id: seatId, name: 'Renamed', color: '#a78bfa' });
+    expect(p1.getViewSnapshot().lastBatchQr?.value).toBe(editRes.qr!.value);
+    expect(p1.getViewSnapshot().lastProfileQr).toBeNull();
+    p1.dispose();
+
+    // 2. Pre-registration edit after offline joinViaQr() emits updated E1: JOIN_DEVICE QR
+    const storage2 = createMemoryStorage();
+    const p2 = new PlayerController(createDefaultPlayerSession(), { storage: storage2, peers: factory });
+    p2.setRoomId('ROOM88');
+    p2.updateSeatDraft(0, { name: 'OfflineA', color: '#f59e0b' });
+    p2.joinViaQr();
+    const p2Seat = p2.getViewSnapshot().ownedSeats[0]!.id;
+    const p2Edit = p2.updateOwnedProfiles([{ id: p2Seat, name: 'OfflineB', color: '#10b981' }]);
+    expect(p2Edit.error).toBeNull();
+    expect(p2Edit.qr?.kind).toBe('join_return');
+    const decodedJoin = decodeRpcQr(p2Edit.qr!.value);
+    expect(isClientRpc(decodedJoin)).toBe(true);
+    if (isClientRpc(decodedJoin) && decodedJoin.type === 'JOIN_DEVICE') {
+      expect(decodedJoin.profileUpdate).toBe(true);
+      expect(decodedJoin.players[0]).toMatchObject({ id: p2Seat, name: 'OfflineB', color: '#10b981' });
+    } else {
+      throw new Error('Expected JOIN_DEVICE RPC');
+    }
+    p2.dispose();
+
+    // 3. After registration & locking a bet, profile edit populates lastProfileQr without overwriting lastBatchQr
+    const storage3 = createMemoryStorage();
+    let room = createInitialRoom('Host');
+    const p3 = new PlayerController(createDefaultPlayerSession(), { storage: storage3, peers: factory });
+    p3.setRoomId(room.roomId);
+    p3.updateSeatDraft(0, { name: 'Carol', color: '#f59e0b' });
+    const p3Sess = p3.getViewSnapshot().session;
+    p3.joinViaQr();
+    room = applyClientRpc(room, {
+      v: 1,
+      roomId: room.roomId,
+      deviceId: p3Sess.deviceId,
+      seq: 1,
+      authToken: p3Sess.authToken,
+      type: 'JOIN_DEVICE',
+      transport: 'qr',
+      label: 'Carol',
+      players: p3Sess.seats,
+    }).state;
+    room = startGame(room);
+    room = selectRoundMode(room, 'true_false');
+    expect(p3.ingestHostSyncQr(encodeRpcQr(buildHostSnapshot(room)))).toBeNull();
+
+    const p3Seat = p3.getViewSnapshot().ownedSeats[0]!.id;
+    const betQr = p3.recordBet({ playerId: p3Seat, choice: 'TRUE', token: 5 });
+    expect(betQr).not.toBeNull();
+    const betQrValue = p3.getViewSnapshot().lastBatchQr!.value;
+
+    const profRes = p3.updateOwnedProfiles([{ id: p3Seat, name: 'Carolina', color: '#10b981' }]);
+    expect(profRes.error).toBeNull();
+    expect(profRes.qr?.kind).toBe('rpc');
+    expect(p3.getViewSnapshot().lastProfileQr?.value).toBe(profRes.qr!.value);
+    expect(p3.getViewSnapshot().lastBatchQr?.value).toBe(betQrValue);
+
+    // Unrelated snapshot (still showing Carol/#f59e0b) must RETAIN lastProfileQr
+    const unrelatedSnap = buildHostSnapshot(room);
+    expect(p3.ingestHostSyncQr(encodeRpcQr(unrelatedSnap))).toBeNull();
+    expect(p3.getViewSnapshot().lastProfileQr?.value).toBe(profRes.qr!.value);
+
+    // Snapshot confirming Carolina/#10b981 clears lastProfileQr
+    const decodedProf = decodeRpcQr(profRes.qr!.value);
+    if (!isClientRpc(decodedProf)) throw new Error('Expected ClientRpc');
+    const confirmedRoom = applyClientRpc(room, decodedProf).state;
+    expect(p3.ingestHostSyncQr(encodeRpcQr(buildHostSnapshot(confirmedRoom)))).toBeNull();
+    expect(p3.getViewSnapshot().lastProfileQr).toBeNull();
+    p3.dispose();
+
+    // 4. Shared 2-seat single-seat update sends ONLY that seat and blocks sibling color collision
+    const storage4 = createMemoryStorage();
+    let sharedRoom = createInitialRoom('Host');
+    const p4 = new PlayerController(createDefaultPlayerSession(), { storage: storage4, peers: factory });
+    p4.setRoomId(sharedRoom.roomId);
+    p4.updateSeatDraft(0, { name: 'One', color: '#f59e0b' });
+    p4.addSeatDraft();
+    p4.updateSeatDraft(1, { name: 'Two', color: '#10b981' });
+    const joinQr4 = p4.joinViaQr();
+    expect(joinQr4).not.toBeNull();
+    const decodedJoin4 = decodeRpcQr(joinQr4!.value);
+    if (!isClientRpc(decodedJoin4)) throw new Error('Expected ClientRpc');
+    const joinRes4 = applyClientRpc(sharedRoom, decodedJoin4);
+    expect(joinRes4.accepted).toBe(true);
+    sharedRoom = joinRes4.state;
+    expect(p4.ingestHostSyncQr(encodeRpcQr(buildHostSnapshot(sharedRoom)))).toBeNull();
+    const s1 = p4.getViewSnapshot().ownedSeats[0]!.id;
+    expect(p4.updateOwnedProfiles([{ id: s1, name: 'OneX', color: '#10b981' }]).error).toContain('Two');
+    const singleOk = p4.updateOwnedProfiles([{ id: s1, name: 'OneX', color: '#a78bfa' }]);
+    expect(singleOk.error).toBeNull();
+    const decodedSingle = decodeRpcQr(singleOk.qr!.value);
+    if (isClientRpc(decodedSingle) && decodedSingle.type === 'UPDATE_PROFILE') {
+      expect(decodedSingle.players).toEqual([{ id: s1, name: 'OneX', color: '#a78bfa' }]);
+    } else {
+      throw new Error('Expected UPDATE_PROFILE RPC');
+    }
+    p4.dispose();
+  });
+
+  it('merges unconfirmed offline multi-seat profile edits, checks pending colors, and regenerates on partial seat takeover', () => {
+    const storage = createMemoryStorage();
+    const { factory } = createFakePeerFactory();
+    let room = createInitialRoom('Host');
+    const p = new PlayerController(createDefaultPlayerSession(), { storage, peers: factory });
+    p.setRoomId(room.roomId);
+    p.updateSeatDraft(0, { name: 'One', color: '#f59e0b' });
+    p.addSeatDraft();
+    p.updateSeatDraft(1, { name: 'Two', color: '#10b981' });
+    const joinQr = p.joinViaQr()!;
+    const decodedJoin = decodeRpcQr(joinQr.value);
+    if (!isClientRpc(decodedJoin)) throw new Error('Expected JOIN_DEVICE');
+    room = applyClientRpc(room, decodedJoin).state;
+    expect(p.ingestHostSyncQr(encodeRpcQr(buildHostSnapshot(room)))).toBeNull();
+    const [s1, s2] = p.getViewSnapshot().ownedSeats.map((s) => s.id) as [string, string];
+
+    // Edit One -> OneA/#a78bfa (leave QR unscanned)
+    const edit1 = p.updateOwnedProfiles([{ id: s1, name: 'OneA', color: '#a78bfa' }]);
+    expect(edit1.error).toBeNull();
+    // Unrelated Host sync reverts local display snapshot, but pending #a78bfa stays reserved
+    expect(p.ingestHostSyncQr(encodeRpcQr(buildHostSnapshot(room)))).toBeNull();
+    expect(p.updateOwnedProfiles([{ id: s2, name: 'TwoB', color: '#a78bfa' }]).error).toContain(
+      'OneA',
+    );
+
+    // Edit Two -> TwoB/#eab308; lastProfileQr must contain BOTH OneA and TwoB
+    const edit2 = p.updateOwnedProfiles([{ id: s2, name: 'TwoB', color: '#eab308' }]);
+    expect(edit2.error).toBeNull();
+    const mergedRpc = decodeRpcQr(p.getViewSnapshot().lastProfileQr!.value);
+    if (isClientRpc(mergedRpc) && mergedRpc.type === 'UPDATE_PROFILE') {
+      expect(mergedRpc.players).toEqual([
+        { id: s1, name: 'OneA', color: '#a78bfa' },
+        { id: s2, name: 'TwoB', color: '#eab308' },
+      ]);
+      const applied = applyClientRpc(room, mergedRpc);
+      expect(applied.accepted).toBe(true);
+      room = applied.state;
+      expect(p.ingestHostSyncQr(encodeRpcQr(buildHostSnapshot(room)))).toBeNull();
+      expect(p.getViewSnapshot().lastProfileQr).toBeNull();
+    } else {
+      throw new Error('Expected merged UPDATE_PROFILE RPC');
+    }
+
+    // Partial seat takeover while both seats have unscanned pending edits regenerates QR for surviving seat ONLY
+    expect(p.updateOwnedProfiles([{ id: s1, name: 'OneC', color: '#a78bfa' }]).error).toBeNull();
+    expect(p.updateOwnedProfiles([{ id: s2, name: 'TwoC', color: '#eab308' }]).error).toBeNull();
+    const takenOver = takeOverPlayerOnHost(room, s1);
+    expect(p.ingestHostSyncQr(encodeRpcQr(buildHostSnapshot(takenOver)))).toBeNull();
+    const regenQr = p.getViewSnapshot().lastProfileQr;
+    expect(regenQr).not.toBeNull();
+    const decodedRegen = decodeRpcQr(regenQr!.value);
+    if (isClientRpc(decodedRegen) && decodedRegen.type === 'UPDATE_PROFILE') {
+      expect(decodedRegen.players).toEqual([{ id: s2, name: 'TwoC', color: '#eab308' }]);
+      // Applying regenerated QR followed by another edit must use a strictly newer seq (K_LEsTY)
+      const appliedRegen = applyClientRpc(takenOver, decodedRegen);
+      expect(appliedRegen.accepted).toBe(true);
+      const nextEdit = p.updateOwnedProfiles([{ id: s2, name: 'TwoD', color: '#f43f5e' }]);
+      expect(nextEdit.error).toBeNull();
+      const decodedNext = decodeRpcQr(nextEdit.qr!.value);
+      if (isClientRpc(decodedNext) && decodedNext.type === 'UPDATE_PROFILE') {
+        expect(decodedNext.seq).toBeGreaterThan(decodedRegen.seq);
+        const appliedNext = applyClientRpc(appliedRegen.state, decodedNext);
+        expect(appliedNext.accepted).toBe(true);
+        expect(appliedNext.duplicate).toBeUndefined();
+        expect(appliedNext.state.players.find((pl) => pl.id === s2)).toMatchObject({
+          name: 'TwoD',
+          color: '#f43f5e',
+        });
+      } else {
+        throw new Error('Expected follow-up UPDATE_PROFILE RPC');
+      }
+      expect(p.ingestHostSyncQr(encodeRpcQr(buildHostSnapshot(appliedRegen.state)))).toBeNull();
+    } else {
+      throw new Error('Expected regenerated UPDATE_PROFILE RPC');
+    }
+    p.dispose();
+
+    // K_LEsTS + K_LEsTV: individual confirmed target pruning & validating retained targets against Host colors
+    const storage2 = createMemoryStorage();
+    let room2 = createInitialRoom('Host', '#38bdf8');
+    const p2 = new PlayerController(createDefaultPlayerSession(), { storage: storage2, peers: factory });
+    p2.setRoomId(room2.roomId);
+    p2.updateSeatDraft(0, { name: 'A', color: '#f59e0b' });
+    p2.addSeatDraft();
+    p2.updateSeatDraft(1, { name: 'B', color: '#10b981' });
+    const j2 = decodeRpcQr(p2.joinViaQr()!.value);
+    if (!isClientRpc(j2)) throw new Error('Expected JOIN_DEVICE');
+    room2 = applyClientRpc(room2, j2).state;
+    expect(p2.ingestHostSyncQr(encodeRpcQr(buildHostSnapshot(room2)))).toBeNull();
+    const [aId, bId] = p2.getViewSnapshot().ownedSeats.map((s) => s.id) as [string, string];
+
+    // Queue pending edits for A (#a78bfa) and B (#eab308)
+    expect(p2.updateOwnedProfiles([{ id: aId, name: 'ANew', color: '#a78bfa' }]).error).toBeNull();
+    expect(p2.updateOwnedProfiles([{ id: bId, name: 'BNew', color: '#eab308' }]).error).toBeNull();
+    // Host confirms A independently -> syncing prunes A and regenerates lastProfileQr with ONLY B
+    const hostConfirmedA = {
+      ...room2,
+      rev: room2.rev + 1,
+      players: room2.players.map((pl) =>
+        pl.id === aId ? { ...pl, name: 'ANew', color: '#a78bfa' } : pl,
+      ),
+    };
+    expect(p2.ingestHostSyncQr(encodeRpcQr(buildHostSnapshot(hostConfirmedA)))).toBeNull();
+    const bOnlyQr = decodeRpcQr(p2.getViewSnapshot().lastProfileQr!.value);
+    if (isClientRpc(bOnlyQr) && bOnlyQr.type === 'UPDATE_PROFILE') {
+      expect(bOnlyQr.players).toEqual([{ id: bId, name: 'BNew', color: '#eab308' }]);
+    } else {
+      throw new Error('Expected B-only UPDATE_PROFILE QR after A confirmed');
+    }
+
+    // Host assigns B's pending #eab308 to Host before B's edit arrives -> next edit to A must reject stale pending B color
+    const hostTookYellow = {
+      ...hostConfirmedA,
+      rev: hostConfirmedA.rev + 1,
+      players: hostConfirmedA.players.map((pl) =>
+        pl.id === hostConfirmedA.players[0]!.id ? { ...pl, color: '#eab308' } : pl,
+      ),
+    };
+    expect(p2.ingestHostSyncQr(encodeRpcQr(buildHostSnapshot(hostTookYellow)))).toBeNull();
+    const conflictRes = p2.updateOwnedProfiles([{ id: aId, name: 'ANew2', color: '#06b6d4' }]);
+    expect(conflictRes.error).toContain('BNew');
+    expect(conflictRes.qr).toBeUndefined();
+    p2.dispose();
+  });
+
+  it('delivers pending pre-registration profile edit with profileUpdate=true when connecting via acceptOfferQr', async () => {
+    const { compressSdp } = await import('../src/protocol/sdpCodec');
+    const fp = '00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF';
+    const makeOffer = (ufrag: string) =>
+      compressSdp({
+        type: 'offer',
+        sdp:
+          [
+            'v=0',
+            'o=- 1 2 IN IP4 127.0.0.1',
+            's=-',
+            't=0 0',
+            'a=group:BUNDLE 0',
+            'm=application 9 UDP/DTLS/SCTP webrtc-datachannel',
+            'c=IN IP4 0.0.0.0',
+            `a=ice-ufrag:${ufrag}`,
+            'a=ice-pwd:EfGh5678IjKl9012MnOp3456',
+            `a=fingerprint:sha-256 ${fp}`,
+            'a=setup:actpass',
+            'a=mid:0',
+            'a=sctp-port:5000',
+            'a=candidate:1 1 udp 2122260223 192.168.1.42 54321 typ host',
+            'a=end-of-candidates',
+          ].join('\r\n') + '\r\n',
+      });
+
+    const storage = createMemoryStorage();
+    const { peers, factory } = createFakePeerFactory();
+    let room = createInitialRoom('Host');
+    const p = new PlayerController(createDefaultPlayerSession(), { storage, peers: factory });
+    p.setRoomId(room.roomId);
+    p.updateSeatDraft(0, { name: 'Before', color: '#f59e0b' });
+    const joinQr = p.joinViaQr()!;
+    const decodedJoin = decodeRpcQr(joinQr.value);
+    if (!isClientRpc(decodedJoin)) throw new Error('Expected JOIN_DEVICE');
+    room = applyClientRpc(room, decodedJoin).state;
+    room = startGame(room);
+
+    const seatId = p.getViewSnapshot().ownedSeats[0]!.id;
+    const editRes = p.updateOwnedProfiles([{ id: seatId, name: 'Edited', color: '#a78bfa' }]);
+    expect(editRes.qr?.kind).toBe('join_return');
+
+    // Connect over Live Wi-Fi via acceptOfferQr() -> sent JOIN_DEVICE must carry profileUpdate: true
+    expect(await p.acceptOfferQr(makeOffer('OfferLive1'), room.roomId)).toBeNull();
+    peers[0]!.simulateOpen();
+    const firstJoin = peers[0]!.sent[0] as { type: string; profileUpdate?: boolean; players: Array<{ name: string; color: string }> };
+    expect(firstJoin.type).toBe('JOIN_DEVICE');
+    expect(firstJoin.profileUpdate).toBe(true);
+    expect(firstJoin.players[0]).toMatchObject({ name: 'Edited', color: '#a78bfa' });
+    const applied = applyClientRpc(room, firstJoin as Parameters<typeof applyClientRpc>[1]);
+    expect(applied.accepted).toBe(true);
+    room = applied.state;
+    peers[0]!.simulateMessage(buildHostSnapshot(room));
+    expect(p.getViewSnapshot().ownedSeats[0]).toMatchObject({ name: 'Edited', color: '#a78bfa' });
+
+    // Subsequent ordinary WebRTC reconnect must NOT set profileUpdate
+    peers[0]!.simulateStatus('closed');
+    expect(await p.acceptOfferQr(makeOffer('OfferLive2'), room.roomId)).toBeNull();
+    peers[1]!.simulateOpen();
+    const reconnectJoin = peers[1]!.sent[0] as { type: string; profileUpdate?: boolean };
+    expect(reconnectJoin.type).toBe('JOIN_DEVICE');
+    expect(reconnectJoin.profileUpdate).toBeUndefined();
+    p.dispose();
+  });
+
+  it('retains profile update retry QR after live WebRTC enqueue until Host snapshot confirms it', async () => {
+    const { compressSdp } = await import('../src/protocol/sdpCodec');
+    const fp = '00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF';
+    const offerToken = compressSdp({
+      type: 'offer',
+      sdp:
+        [
+          'v=0',
+          'o=- 1 2 IN IP4 127.0.0.1',
+          's=-',
+          't=0 0',
+          'a=group:BUNDLE 0',
+          'm=application 9 UDP/DTLS/SCTP webrtc-datachannel',
+          'c=IN IP4 0.0.0.0',
+          'a=ice-ufrag:RetryUfrag1',
+          'a=ice-pwd:EfGh5678IjKl9012MnOp3456',
+          `a=fingerprint:sha-256 ${fp}`,
+          'a=setup:actpass',
+          'a=mid:0',
+          'a=sctp-port:5000',
+          'a=candidate:1 1 udp 2122260223 192.168.1.42 54321 typ host',
+          'a=end-of-candidates',
+        ].join('\r\n') + '\r\n',
+    });
+
+    const storage = createMemoryStorage();
+    const { peers, factory } = createFakePeerFactory();
+    let room = createInitialRoom('Host');
+    const p = new PlayerController(createDefaultPlayerSession(), { storage, peers: factory });
+    p.setRoomId(room.roomId);
+    p.updateSeatDraft(0, { name: 'Before', color: '#f59e0b' });
+    expect(await p.acceptOfferQr(offerToken, room.roomId)).toBeNull();
+    peers[0]!.simulateOpen();
+    const joinMsg = peers[0]!.sent[0] as Parameters<typeof applyClientRpc>[1];
+    const joined = applyClientRpc(room, joinMsg);
+    expect(joined.accepted).toBe(true);
+    room = joined.state;
+    peers[0]!.simulateMessage(buildHostSnapshot(room));
+
+    const seatId = p.getViewSnapshot().ownedSeats[0]!.id;
+    // Live send succeeds locally (enqueued) but Host never receives it
+    const res = p.updateOwnedProfiles([{ id: seatId, name: 'After', color: '#a78bfa' }]);
+    expect(res.error).toBeNull();
+    expect(res.qr).toBeUndefined();
+    const sentRpc = peers[0]!.sent[1];
+    const retryQr = p.getViewSnapshot().lastProfileQr;
+    expect(retryQr).not.toBeNull();
+    expect(retryQr?.kind).toBe('rpc');
+    const decodedRetry = decodeRpcQr(retryQr!.value);
+    expect(decodedRetry).toEqual(sentRpc);
+
+    // Drop connection and sync stale/same-rev Host snapshot showing old profile -> retry QR stays retained
+    peers[0]!.simulateStatus('closed');
+    expect(p.ingestHostSyncQr(encodeRpcQr(buildHostSnapshot(room)))).toBeNull();
+    expect(p.getViewSnapshot().lastProfileQr?.value).toBe(retryQr!.value);
+
+    // Apply retained retry QR on Host and ingest confirming snapshot -> clears retry QR and updates seat
+    if (!isClientRpc(decodedRetry)) throw new Error('Expected UPDATE_PROFILE RPC');
+    const confirmed = applyClientRpc(room, decodedRetry);
+    expect(confirmed.accepted).toBe(true);
+    room = confirmed.state;
+    expect(p.ingestHostSyncQr(encodeRpcQr(buildHostSnapshot(room)))).toBeNull();
+    expect(p.getViewSnapshot().lastProfileQr).toBeNull();
+    expect(p.getViewSnapshot().ownedSeats[0]).toMatchObject({ name: 'After', color: '#a78bfa' });
+    p.dispose();
+  });
+
+  it('AsyncAttemptGuard invalidates superseded generations and tracks disposal', () => {
+    const g = new AsyncAttemptGuard();
+    const g1 = g.begin();
+    expect(g.isCurrent(g1)).toBe(true);
+    const g2 = g.begin();
+    expect(g.isCurrent(g1)).toBe(false);
+    expect(g.isCurrent(g2)).toBe(true);
+    g.invalidate();
+    expect(g.isCurrent(g2)).toBe(false);
+    const g3 = g.begin();
+    g.deactivate();
+    expect(g.isDisposed()).toBe(true);
+    expect(g.isCurrent(g3)).toBe(false);
+    g.activate();
+    expect(g.isDisposed()).toBe(false);
+    expect(g.isCurrent(g3)).toBe(false);
+  });
+
+  it('caps HostPeerPool pendingSlots to prevent unbounded WebRTC peer accumulation', async () => {
     const storage = createMemoryStorage();
     const createdPeers: FakePeer[] = [];
     const factory: PeerFactory = {
@@ -1431,7 +2311,16 @@ describe('PlayerController deep module', () => {
       },
     };
     const host = new HostController(createInitialRoom('Host'), { storage, peers: factory });
-    const internal = host as unknown as { pendingSlots: Map<string, { slotId: string; peer: PeerLike; boundDeviceId: string | null; offerToken: string; step: 'show_offer' }> };
+    const internal = (
+      host as unknown as {
+        peerPool: {
+          pendingSlots: Map<
+            string,
+            { slotId: string; peer: PeerLike; boundDeviceId: string | null; offerToken: string; step: 'show_offer' }
+          >;
+        };
+      }
+    ).peerPool;
     for (let i = 0; i < 18; i++) {
       const p = new FakePeer({});
       createdPeers.push(p);
@@ -1463,12 +2352,16 @@ describe('PlayerController deep module', () => {
       },
     };
     const host = new HostController(createInitialRoom('Host'), { storage, peers: factory });
-    const internal = host as unknown as {
-      pendingSlots: Map<
-        string,
-        { slotId: string; peer: PeerLike; boundDeviceId: string | null; offerToken: string; step: 'show_offer' }
-      >;
-    };
+    const internal = (
+      host as unknown as {
+        peerPool: {
+          pendingSlots: Map<
+            string,
+            { slotId: string; peer: PeerLike; boundDeviceId: string | null; offerToken: string; step: 'show_offer' }
+          >;
+        };
+      }
+    ).peerPool;
 
     // Case 1: bound slot is oldest, unbound slot is newer -> unbound slot is evicted first
     const boundPeer = new FakePeer({});

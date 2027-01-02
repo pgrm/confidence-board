@@ -37,6 +37,10 @@ export const PLAYER_COLORS = [
   '#fb923c', // orange
   '#2dd4bf', // teal
   '#e879f9', // fuchsia
+  '#84cc16', // lime
+  '#ef4444', // red
+  '#6366f1', // indigo
+  '#eab308', // yellow
 ] as const;
 
 export const VALID_ROUND_MODES: readonly RoundMode[] = [
@@ -244,6 +248,8 @@ export interface JoinDeviceRpc {
   transport: RemoteTransportKind;
   label: string;
   players: JoinDevicePlayerInput[];
+  /** Set true only when JOIN_DEVICE carries an intentional profile edit rather than reconnect metadata. */
+  profileUpdate?: boolean;
 }
 
 export interface SubmitEstimatesRpc {
@@ -270,7 +276,21 @@ export interface SubmitBetsRpc {
   entries: BetEntry[];
 }
 
-export type ClientRpc = JoinDeviceRpc | SubmitEstimatesRpc | SubmitBetsRpc;
+export interface UpdateProfileRpc {
+  v: 1;
+  roomId: string;
+  deviceId: string;
+  seq: number;
+  authToken?: string;
+  type: 'UPDATE_PROFILE';
+  players: Array<{ id: string; name: string; color: string }>;
+}
+
+export type ClientRpc =
+  | JoinDeviceRpc
+  | UpdateProfileRpc
+  | SubmitEstimatesRpc
+  | SubmitBetsRpc;
 
 export interface SnapshotPlayer {
   id: string;
@@ -289,8 +309,8 @@ export interface SnapshotReveal {
 
 /**
  * Authoritative Host -> Client snapshot.
- * Strictly masks estimates during `estimate` and bets during `bet`
- * (exposing only `lockedPlayerIds`). Never leaks `deviceSecrets`.
+ * Strictly masks estimates during `estimate` and confidence token values during `bet`
+ * (exposing `lockedPlayerIds` and, during `bet` only, `lockedChoices`). Never leaks `deviceSecrets`.
  */
 export interface HostSnapshot {
   v: 1;
@@ -305,6 +325,7 @@ export interface HostSnapshot {
   readerPlayerId: string | null;
   players: SnapshotPlayer[];
   lockedPlayerIds: string[];
+  lockedChoices?: Record<string, string>;
   numberLine: NumberLineState | null;
   reveal: SnapshotReveal | null;
 }
@@ -328,29 +349,29 @@ function seqKeyTier(
   activeDevices: Record<string, unknown>,
   currentRound: number,
 ): number {
-  const [deviceId, roundStr] = key.split(':');
+  const [deviceId, roundOrSeat, rpcType] = key.split(':');
   if (!hasOwn(activeDevices, deviceId!)) return 0;
-  if (currentRound > 0 && roundStr === String(currentRound)) return 3;
-  if (roundStr === '0') return 2;
+  if (rpcType === 'PROFILE_WRITE' || roundOrSeat === '0') return 2;
+  if (currentRound > 0 && roundOrSeat === String(currentRound)) return 3;
   return 1;
 }
 
 /**
  * Caps processedSeqs to MAX_PROCESSED_SEQS while protecting current-round
- * watermarks and active-device JOIN_DEVICE replay keys ahead of inactive
- * devices and past rounds (oldest-first within each tier).
+ * watermarks and active-device JOIN_DEVICE / PROFILE_WRITE replay keys ahead
+ * of inactive devices and past rounds (oldest-first within each tier).
  */
 export function pruneProcessedSeqs(
   processedSeqs: Record<string, number>,
   activeDevices: Record<string, unknown>,
   currentRound: number,
-  protectedKey?: string,
+  protectedKeys?: ReadonlySet<string>,
 ): Record<string, number> {
   const next: Record<string, number> = Object.create(null);
   const priorKeys: string[] = [];
   for (const [k, v] of Object.entries(processedSeqs)) {
     next[k] = v;
-    if (k !== protectedKey) priorKeys.push(k);
+    if (!protectedKeys?.has(k)) priorKeys.push(k);
   }
   const excess = Object.keys(next).length - MAX_PROCESSED_SEQS;
   if (excess > 0) {
