@@ -1,32 +1,41 @@
-import { useState } from 'react';
-import { PLAYER_COLORS } from '../../engine/types';
+import { useEffect, useState } from 'react';
+import { normalizeColor, pickUniqueColor } from '../../engine/helpers';
 import { ColorSwatchPicker } from '../shared/ColorSwatchPicker';
 
 interface AddLocalSeatFormProps {
   placeholder?: string;
   label?: string;
-  defaultColorIndex?: number;
+  takenColors?: readonly string[];
+  takenOwners?: Record<string, string>;
   onAdd: (name: string, color: string) => boolean;
 }
 
 export function AddLocalSeatForm({
   placeholder = 'Player name',
   label,
-  defaultColorIndex = 1,
+  takenColors = [],
+  takenOwners = {},
   onAdd,
 }: AddLocalSeatFormProps) {
   const [name, setName] = useState('');
-  const [color, setColor] = useState<string>(
-    PLAYER_COLORS[defaultColorIndex % PLAYER_COLORS.length]!,
+  const [color, setColor] = useState<string>(() =>
+    pickUniqueColor(new Set(takenColors.map(normalizeColor))),
   );
+
+  useEffect(() => {
+    const used = new Set(takenColors.map(normalizeColor));
+    if (used.has(normalizeColor(color))) {
+      setColor(pickUniqueColor(used));
+    }
+  }, [takenColors, color]);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!name.trim()) return;
     if (onAdd(name, color)) {
       setName('');
-      const idx = PLAYER_COLORS.indexOf(color as (typeof PLAYER_COLORS)[number]);
-      setColor(PLAYER_COLORS[(idx + 1) % PLAYER_COLORS.length]!);
+      const nextUsed = new Set([...takenColors, color].map(normalizeColor));
+      setColor(pickUniqueColor(nextUsed));
     }
   };
 
@@ -49,7 +58,14 @@ export function AddLocalSeatForm({
           + Add
         </button>
       </div>
-      <ColorSwatchPicker selected={color} onChange={setColor} ariaPrefix="New seat color" />
+      <span className="tiny" style={{ fontWeight: 600 }}>Color</span>
+      <ColorSwatchPicker
+        selected={color}
+        onChange={setColor}
+        ariaPrefix="New seat color"
+        disabledColors={takenColors}
+        disabledOwners={takenOwners}
+      />
     </form>
   );
 }

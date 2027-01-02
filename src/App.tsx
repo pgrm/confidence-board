@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { createDisplayOnlyRoom, createInitialRoom } from './engine/reducer';
 import type { RoomState } from './engine/types';
+import { forceRefreshLatestVersion, getRunningAppVersion, watchServiceWorkerUpdates } from './protocol/appUpdate';
 import { loadUserPreferences, saveUserPreferences } from './protocol/preferences';
 import { decodeRpcQr, isHostSnapshot } from './protocol/qrCodec';
 import { ROOM_CODE_RE, parseQrLinkOrToken } from './protocol/qrLink';
@@ -21,6 +22,7 @@ import { createDefaultPlayerSession } from './session/playerController';
 import { HostView } from './ui/HostView';
 import { PlayerView, type IncomingPlayerInvite } from './ui/PlayerView';
 import { AlertBanner } from './ui/shared/AlertBanner';
+import { AppHeader } from './ui/shared/AppHeader';
 import { ColorSwatchPicker } from './ui/shared/ColorSwatchPicker';
 import { DiagnosticsModal } from './ui/shared/DiagnosticsModal';
 import { HowToPlayModal } from './ui/shared/HowToPlayModal';
@@ -212,6 +214,11 @@ export function App() {
   const [hostColor, setHostColor] = useState<string>(initialPrefs.hostColor);
   const [guideOpen, setGuideOpen] = useState(false);
   const [diagOpen, setDiagOpen] = useState(false);
+  const [updateAvailable, setUpdateAvailable] = useState(false);
+  const [confirmForceRefresh, setConfirmForceRefresh] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [refreshError, setRefreshError] = useState<string | null>(null);
+  const appVersion = getRunningAppVersion();
   const [livePlayerRoomId, setLivePlayerRoomId] = useState<string | null>(null);
   const [theme, setTheme] = useState<ThemePreference>(() => loadThemePreference());
   const [swReady, setSwReady] = useState<boolean>(() =>
@@ -311,14 +318,28 @@ export function App() {
     const onOffline = () => setOffline(true);
     window.addEventListener('online', onOnline);
     window.addEventListener('offline', onOffline);
-    if (!previewPr && navigator.serviceWorker) {
-      navigator.serviceWorker.ready.then(() => setSwReady(true)).catch(() => {});
+    let stopUpdateWatch = () => {};
+    if (!previewPr) {
+      if (navigator.serviceWorker) {
+        navigator.serviceWorker.ready.then(() => setSwReady(true)).catch(() => {});
+      }
+      stopUpdateWatch = watchServiceWorkerUpdates(() => setUpdateAvailable(true));
     }
     return () => {
+      stopUpdateWatch();
       window.removeEventListener('online', onOnline);
       window.removeEventListener('offline', onOffline);
     };
   }, [previewPr]);
+
+  const handleForceRefresh = () => {
+    setRefreshError(null);
+    setRefreshing(true);
+    void forceRefreshLatestVersion().catch((err) => {
+      setRefreshing(false);
+      setRefreshError(err instanceof Error ? err.message : 'Unable to reach server — keeping cached app.');
+    });
+  };
 
   const returnHome = () => {
     setIncomingInvite(null);
@@ -405,57 +426,16 @@ export function App() {
 
   return (
     <div className={`app-shell ${isTableDisplay ? 'app-shell-table' : ''}`}>
-      <header className="top-bar">
-        <div className="brand">
-          <span className="brand-mark">10</span>
-          <span>Confidence Board</span>
-        </div>
-        <div className="row" style={{ gap: 6, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
-          {previewPr ? (
-            <span
-              className="pill pill-warn"
-              title={
-                previewSha
-                  ? `Preview build for PR #${previewPr} (${previewSha})`
-                  : `Preview build for PR #${previewPr}`
-              }
-            >
-              {offline ? `Offline · PR #${previewPr}` : `PR #${previewPr}`}
-            </span>
-          ) : (
-            <span className={`pill ${offline ? 'pill-warn' : swReady ? 'pill-success' : ''}`}>
-              {offline ? 'Offline' : swReady ? 'Offline Ready' : 'Online'}
-            </span>
-          )}
-          <button
-            type="button"
-            className="btn-sm"
-            onClick={() => setGuideOpen(true)}
-            aria-label="How to Play"
-            title="How to Play"
-          >
-            ? Guide
-          </button>
-          <button
-            type="button"
-            className="btn-sm"
-            onClick={() => setDiagOpen(true)}
-            aria-label="Open Diagnostics"
-            title="Diagnostics & Bug Report"
-          >
-            🩺
-          </button>
-          <button
-            type="button"
-            className="btn-sm"
-            onClick={cycleTheme}
-            aria-label="Toggle color theme"
-            title="Cycle theme (System / Light / Dark)"
-          >
-            {theme === 'light' ? '☀️' : theme === 'dark' ? '🌙' : '◐'}
-          </button>
-        </div>
-      </header>
+      <AppHeader
+        offline={offline} swReady={swReady} previewPr={previewPr} previewSha={previewSha}
+        appVersion={appVersion} updateAvailable={updateAvailable}
+        confirmForceRefresh={confirmForceRefresh} refreshing={refreshing} refreshError={refreshError}
+        theme={theme} onOpenGuide={() => setGuideOpen(true)} onOpenDiagnostics={() => setDiagOpen(true)}
+        onToggleConfirmRefresh={() => { setRefreshError(null); setConfirmForceRefresh((v) => !v); }}
+        onForceRefresh={handleForceRefresh}
+        onCancelRefresh={() => { setRefreshError(null); setConfirmForceRefresh(false); }}
+        onCycleTheme={cycleTheme}
+      />
 
       {inviteError && (
         <AlertBanner
@@ -619,11 +599,17 @@ export function App() {
                   onChange={(e) => setHostName(e.target.value)}
                 />
               </label>
-              <ColorSwatchPicker
-                selected={hostColor}
-                onChange={setHostColor}
-                ariaPrefix="Host color"
-              />
+              <div className="field" style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                <span className="tiny" style={{ fontWeight: 600 }}>Your color</span>
+                <ColorSwatchPicker
+                  selected={hostColor}
+                  onChange={(c) => {
+                    setHostColor(c);
+                    saveUserPreferences({ hostColor: c });
+                  }}
+                  ariaPrefix="Host color"
+                />
+              </div>
               <button type="submit" className="btn-primary btn-block">
                 Create Table (Host)
               </button>

@@ -33,6 +33,8 @@ interface CompactSdp {
   sp?: number;
   /** SCTP max-message-size */
   mm?: number;
+  /** Offer ice-ufrag echoed in Answers to detect stale Join QR scans instantly */
+  ou?: string;
   /** UDP host / mDNS candidates (without leading 'a=candidate:') */
   c: string[];
 }
@@ -193,7 +195,32 @@ export function inspectSdpCandidates(sdp: string): CandidateStats {
   return stats;
 }
 
-export function compressSdp(desc: RTCSessionDescriptionInit): string {
+export function extractSdpUfrag(sdp: string): string | null {
+  if (typeof sdp !== 'string') return null;
+  const ufrag = sdp.match(/^a=ice-ufrag:([^\r\n]+)$/m)?.[1]?.trim() ?? '';
+  return ICE_CHAR_RE.test(ufrag) ? ufrag : null;
+}
+
+export function extractAnswerOfferTag(encoded: string): string | null {
+  if (typeof encoded !== 'string') return null;
+  if (isOversizedQrLink(encoded)) return null;
+  const trimmed = encoded.trim();
+  if (!trimmed.startsWith(SDP_QR_PREFIX) || trimmed.length > MAX_SDP_QR_LENGTH) return null;
+  try {
+    const parsed: unknown = JSON.parse(
+      decodeUtf8Fatal(base64UrlToBytes(trimmed.slice(SDP_QR_PREFIX.length), MAX_SDP_QR_LENGTH)),
+    );
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const compact = parsed as Record<string, unknown>;
+    if (compact['t'] !== 'a') return null;
+    const ou = compact['ou'];
+    return typeof ou === 'string' && ICE_CHAR_RE.test(ou) ? ou : null;
+  } catch {
+    return null;
+  }
+}
+
+export function compressSdp(desc: RTCSessionDescriptionInit, offerUfrag?: string): string {
   const sdp = desc.sdp ?? '';
   const type = desc.type === 'answer' ? 'a' : 'o';
 
@@ -256,6 +283,9 @@ export function compressSdp(desc: RTCSessionDescriptionInit): string {
       compact.mm = Math.min(mm, MAX_SCTP_MESSAGE_SIZE);
     }
   }
+  if (type === 'a' && offerUfrag && ICE_CHAR_RE.test(offerUfrag)) {
+    compact.ou = offerUfrag;
+  }
 
   const bytes = encodeUtf8(JSON.stringify(compact));
   return `${SDP_QR_PREFIX}${bytesToBase64Url(bytes)}`;
@@ -299,10 +329,14 @@ export function decompressSdp(encoded: string): RTCSessionDescriptionInit {
   const m = compact['m'];
   const sp = compact['sp'];
   const mm = compact['mm'];
+  const ou = compact['ou'];
   const c = compact['c'];
 
   if (t !== 'o' && t !== 'a') {
     throw new Error('Invalid SDP type in pairing QR.');
+  }
+  if (ou !== undefined && (t !== 'a' || typeof ou !== 'string' || !ICE_CHAR_RE.test(ou))) {
+    throw new Error('Invalid offer tag in pairing QR.');
   }
   if (typeof u !== 'string' || !ICE_CHAR_RE.test(u)) {
     throw new Error('Invalid ICE ufrag in pairing QR.');

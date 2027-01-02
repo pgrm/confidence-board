@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import QRCode from 'qrcode';
+import { normalizeColor } from '../../engine/helpers';
 import type { RoomState } from '../../engine/types';
+import { PlayerProfileEditor } from '../shared/PlayerProfileEditor';
 import { AddLocalSeatForm } from './AddLocalSeatForm';
 import { TableLeaderboardCard } from './TableLeaderboardCard';
 
@@ -11,12 +13,16 @@ interface HostLobbyProps {
     hasWebRtcOffer: boolean;
     ready: boolean;
     error: string | null;
+    offerGeneration?: number;
+    upgradingNames?: string | null;
   };
   onRefreshJoinQr: () => void;
   onEnlargeJoinQr: () => void;
   onScanReturnQr: () => void;
   onShowSyncQr: () => void;
   onAddLocalPlayer: (name: string, color: string) => boolean;
+  onEditPlayer: (playerId: string, patch: { name: string; color: string }) => string | null;
+  onReconnectDevice: (targetLabel: string) => void;
   onRemovePlayer: (playerId: string) => void;
   onApplyTokens: (csv: string) => boolean;
   onStartGame: () => void;
@@ -31,6 +37,8 @@ export function HostLobby({
   onScanReturnQr,
   onShowSyncQr,
   onAddLocalPlayer,
+  onEditPlayer,
+  onReconnectDevice,
   onRemovePlayer,
   onApplyTokens,
   onStartGame,
@@ -38,6 +46,7 @@ export function HostLobby({
 }: HostLobbyProps) {
   const [customTokensText, setCustomTokensText] = useState(state.config.tokenValues.join(','));
   const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle');
+  const [editingPlayerId, setEditingPlayerId] = useState<string | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const displayOnly = Boolean(state.displayOnly);
@@ -121,19 +130,32 @@ export function HostLobby({
           </div>
         )}
 
-        <div className="row" style={{ justifyContent: 'center', flexWrap: 'wrap' }}>
-          <span className={`pill ${joinQr.hasWebRtcOffer ? 'pill-success' : 'pill-warn'}`}>
-            {joinQr.hasWebRtcOffer
-              ? 'Live Wi-Fi + Offline QR Ready'
-              : joinQr.ready
-                ? 'Offline QR Mode'
-                : 'Preparing Wi-Fi...'}
-          </span>
-          {joinQr.error && onOpenDiagnostics && (
-            <button type="button" className="btn-sm" onClick={onOpenDiagnostics}>
-              Why no Wi-Fi?
-            </button>
-          )}
+        <div role="status" className="stack" style={{ gap: 6, alignItems: 'center' }}>
+          <div className="row" style={{ justifyContent: 'center', flexWrap: 'wrap' }}>
+            <span className={`pill ${joinQr.hasWebRtcOffer ? 'pill-success' : 'pill-warn'}`}>
+              {joinQr.hasWebRtcOffer
+                ? `Join QR #${joinQr.offerGeneration ?? 1} · 1 Phone at a Time`
+                : joinQr.upgradingNames
+                  ? `Connecting ${joinQr.upgradingNames}...`
+                  : joinQr.ready
+                    ? 'Offline QR Mode'
+                    : 'Preparing Wi-Fi...'}
+            </span>
+            {joinQr.error && onOpenDiagnostics && (
+              <button type="button" className="btn-sm" onClick={onOpenDiagnostics}>
+                Why no Wi-Fi?
+              </button>
+            )}
+          </div>
+          <p className="tiny" style={{ margin: 0 }}>
+            {joinQr.upgradingNames
+              ? `Upgrading ${joinQr.upgradingNames} in the background — next Join QR appears automatically.`
+              : joinQr.hasWebRtcOffer
+                ? `1 phone per QR — wait for Join QR #${(joinQr.offerGeneration ?? 1) + 1} before the next friend scans.`
+                : joinQr.ready
+                  ? 'Offline QR backup — friends can scan and join right away.'
+                  : 'Preparing Live Wi-Fi Join QR...'}
+          </p>
         </div>
 
         <button type="button" className="btn-primary btn-block" onClick={onScanReturnQr}>
@@ -179,14 +201,38 @@ export function HostLobby({
           {state.players.map((p) => {
             const dev = state.devices[p.deviceId];
             const isHostSeat = p.deviceId === state.hostDeviceId;
+            const isWifiOffline = !isHostSeat && dev?.transport === 'webrtc' && !dev.connected;
             const canRemove =
               displayOnly || !isHostSeat || (isHostSeat && state.players.length > 1);
+            const otherColors = state.players.filter((x) => x.id !== p.id).map((x) => x.color);
+            const otherOwners = Object.fromEntries(
+              state.players
+                .filter((x) => x.id !== p.id)
+                .map((x) => [normalizeColor(x.color), x.name]),
+            );
+            if (editingPlayerId === p.id) {
+              return (
+                <PlayerProfileEditor
+                  key={`${p.id}:${p.name}:${p.color}`}
+                  title={`Edit ${p.name}`}
+                  initialName={p.name}
+                  initialColor={p.color}
+                  disabledColors={otherColors}
+                  disabledOwners={otherOwners}
+                  onSave={(patch) => onEditPlayer(p.id, patch)}
+                  onCancel={() => setEditingPlayerId(null)}
+                />
+              );
+            }
             return (
-              <div key={p.id} className="player-row">
+              <div key={p.id} className="player-row" style={{ flexWrap: 'wrap' }}>
                 <div className="row">
                   <span className="seat-dot" style={{ background: p.color }} />
                   <div>
-                    <strong>{p.name}</strong>
+                    <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+                      <strong>{p.name}</strong>
+                      {isWifiOffline && <span className="pill pill-danger">Wi-Fi Offline</span>}
+                    </div>
                     <div className="tiny">
                       {isHostSeat
                         ? displayOnly
@@ -202,16 +248,35 @@ export function HostLobby({
                     </div>
                   </div>
                 </div>
-                {canRemove && (
+                <div className="row" style={{ gap: 6 }}>
+                  {isWifiOffline && (
+                    <button
+                      type="button"
+                      className="btn-sm btn-primary"
+                      onClick={() => onReconnectDevice(p.name)}
+                    >
+                      Reconnect
+                    </button>
+                  )}
                   <button
                     type="button"
-                    className="btn-sm btn-danger"
-                    onClick={() => onRemovePlayer(p.id)}
-                    aria-label={`Remove ${p.name}`}
+                    className="btn-sm"
+                    onClick={() => setEditingPlayerId(p.id)}
+                    aria-label={`Edit ${p.name} name and color`}
                   >
-                    ✕
+                    ✏️ Name / Color
                   </button>
-                )}
+                  {canRemove && (
+                    <button
+                      type="button"
+                      className="btn-sm btn-danger"
+                      onClick={() => onRemovePlayer(p.id)}
+                      aria-label={`Remove ${p.name}`}
+                    >
+                      ✕
+                    </button>
+                  )}
+                </div>
               </div>
             );
           })}
@@ -220,7 +285,10 @@ export function HostLobby({
         {!displayOnly && (
           <AddLocalSeatForm
             placeholder="Add local player on Host phone..."
-            defaultColorIndex={state.players.length}
+            takenColors={state.players.map((p) => p.color)}
+            takenOwners={Object.fromEntries(
+              state.players.map((p) => [normalizeColor(p.color), p.name]),
+            )}
             onAdd={onAddLocalPlayer}
           />
         )}

@@ -9,13 +9,21 @@ import {
   buildHostSnapshot,
   createDisplayOnlyRoom,
   createInitialRoom,
+  selectRoundMode,
+  setDeviceConnected,
   startGame,
+  submitHostLocalBets,
 } from '../src/engine/reducer';
+import * as appUpdate from '../src/protocol/appUpdate';
 import { encodeRpcQr } from '../src/protocol/qrCodec';
 import { buildOfferQrLink, buildSyncQrLink } from '../src/protocol/qrLink';
 import { compressSdp } from '../src/protocol/sdpCodec';
 import { saveHostState, savePlayerSession } from '../src/protocol/storage';
-import { createDefaultPlayerSession } from '../src/session/playerController';
+import { PlayerController, createDefaultPlayerSession } from '../src/session/playerController';
+import * as sessionHooks from '../src/session/hooks';
+import { HostController } from '../src/session/hostController';
+import { HostView } from '../src/ui/HostView';
+import { PlayerView } from '../src/ui/PlayerView';
 import { QrScanModal } from '../src/ui/QrModal';
 import { AlertBanner } from '../src/ui/shared/AlertBanner';
 import { DiagnosticsModal } from '../src/ui/shared/DiagnosticsModal';
@@ -258,8 +266,12 @@ describe('UI integration flows', () => {
         screen.queryByPlaceholderText('Add local player on Host phone...'),
       ).not.toBeInTheDocument();
 
-      const awakeBtn = screen.getByRole('button', { name: 'Keep Awake: Off' });
+      const awakeBtn = await screen.findByRole('button', { name: 'Keep Awake: On' });
+      expect(awakeBtn).toHaveAttribute('aria-pressed', 'true');
       await user.click(awakeBtn);
+      const offBtn = await screen.findByRole('button', { name: 'Keep Awake: Off' });
+      expect(offBtn).toHaveAttribute('aria-pressed', 'false');
+      await user.click(offBtn);
       expect(await screen.findByRole('button', { name: 'Keep Awake: On' })).toHaveAttribute(
         'aria-pressed',
         'true',
@@ -824,5 +836,671 @@ describe('UI integration flows', () => {
     expect(screen.getByText(/Final Standings/)).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Leave Table' }));
     expect(screen.getByRole('button', { name: 'Create Table (Host)' })).toBeInTheDocument();
+  });
+
+  it('auto-enables Wake Lock when WebRTC connects on Host and warns before disabling', async () => {
+    const user = userEvent.setup();
+    const requestMock = vi.fn(async () => ({
+      released: false,
+      release: async () => {},
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    }));
+    Object.defineProperty(navigator, 'wakeLock', {
+      configurable: true,
+      value: { request: requestMock },
+    });
+
+    let room = createInitialRoom('Alice');
+    room = applyClientRpc(room, {
+      v: 1,
+      roomId: room.roomId,
+      deviceId: 'd_bob',
+      seq: 1,
+      authToken: 'secret_bob_1234',
+      type: 'JOIN_DEVICE',
+      transport: 'webrtc',
+      label: 'Bob Phone',
+      players: [{ id: 'p_bob', name: 'Bob', color: '#f59e0b' }],
+    }).state;
+    const ctrl = new HostController(room);
+    const liveView = {
+      ...ctrl.getViewSnapshot(),
+      state: {
+        ...ctrl.getViewSnapshot().state,
+        devices: {
+          ...ctrl.getViewSnapshot().state.devices,
+          d_bob: {
+            ...ctrl.getViewSnapshot().state.devices['d_bob']!,
+            connected: true,
+          },
+        },
+      },
+    };
+    const spy = vi.spyOn(sessionHooks, 'useHostController').mockReturnValue({
+      controller: ctrl,
+      view: liveView,
+    });
+
+    try {
+      render(<HostView initialState={room} onExit={() => {}} />);
+      const onBtn = await screen.findByRole('button', { name: 'Keep Awake: On' });
+      expect(onBtn).toHaveAttribute('aria-pressed', 'true');
+
+      // Clicking Keep Awake: On while WebRTC peer is connected must warn before disabling
+      await user.click(onBtn);
+      expect(
+        screen.getByText(/Turning off Keep Awake lets this device lock/),
+      ).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Keep Awake: On' })).toHaveAttribute(
+        'aria-pressed',
+        'true',
+      );
+
+      // Keep Awake On cancels warning
+      await user.click(screen.getByRole('button', { name: 'Keep Awake On' }));
+      expect(
+        screen.queryByText(/Turning off Keep Awake lets this device lock/),
+      ).not.toBeInTheDocument();
+
+      // Disable Anyway actually disables Wake Lock
+      await user.click(screen.getByRole('button', { name: 'Keep Awake: On' }));
+      await user.click(screen.getByRole('button', { name: 'Disable Anyway' }));
+      expect(await screen.findByRole('button', { name: 'Keep Awake: Off' })).toHaveAttribute(
+        'aria-pressed',
+        'false',
+      );
+    } finally {
+      spy.mockRestore();
+      ctrl.dispose();
+      Reflect.deleteProperty(navigator, 'wakeLock');
+    }
+  });
+
+  it('auto-enables Wake Lock on PlayerView when WebRTC opens and warns before disabling', async () => {
+    const user = userEvent.setup();
+    const requestMock = vi.fn(async () => ({
+      released: false,
+      release: async () => {},
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    }));
+    Object.defineProperty(navigator, 'wakeLock', {
+      configurable: true,
+      value: { request: requestMock },
+    });
+
+    const sess = createDefaultPlayerSession();
+    sess.roomId = 'ROOM1A';
+    sess.joined = true;
+    sess.transport = 'webrtc';
+    const ctrl = new PlayerController(sess);
+    const liveView = {
+      ...ctrl.getViewSnapshot(),
+      rtcStatus: 'open' as const,
+      isRtcOpen: true,
+      needsReconnect: false,
+    };
+    const spy = vi.spyOn(sessionHooks, 'usePlayerController').mockReturnValue({
+      controller: ctrl,
+      view: liveView,
+    });
+
+    try {
+      render(<PlayerView initialSession={sess} onExit={() => {}} />);
+      const onBtn = await screen.findByRole('button', { name: 'Keep Awake: On' });
+      expect(onBtn).toHaveAttribute('aria-pressed', 'true');
+
+      await user.click(onBtn);
+      expect(
+        screen.getByText(/Turning off Keep Awake lets your phone lock/),
+      ).toBeInTheDocument();
+      await user.click(screen.getByRole('button', { name: 'Keep Awake On' }));
+      expect(
+        screen.queryByText(/Turning off Keep Awake lets your phone lock/),
+      ).not.toBeInTheDocument();
+
+      await user.click(screen.getByRole('button', { name: 'Keep Awake: On' }));
+      await user.click(screen.getByRole('button', { name: 'Disable Anyway' }));
+      expect(await screen.findByRole('button', { name: 'Keep Awake: Off' })).toHaveAttribute(
+        'aria-pressed',
+        'false',
+      );
+    } finally {
+      spy.mockRestore();
+      ctrl.dispose();
+      Reflect.deleteProperty(navigator, 'wakeLock');
+    }
+  });
+
+  it('shows Connect Wi-Fi only in Offline QR mode and force-refreshes app while preserving hash and localStorage', async () => {
+    const user = userEvent.setup();
+    const { forceRefreshLatestVersion } = await import('../src/protocol/appUpdate');
+
+    // 1. PlayerConnectionBar shows Connect Wi-Fi when !isRtcOpen and hides it when isRtcOpen
+    const offlineSess = createDefaultPlayerSession();
+    offlineSess.roomId = 'WIFI01';
+    offlineSess.joined = true;
+    offlineSess.transport = 'qr';
+    const offlineCtrl = new PlayerController(offlineSess);
+    const offSpy = vi.spyOn(sessionHooks, 'usePlayerController').mockReturnValue({
+      controller: offlineCtrl,
+      view: { ...offlineCtrl.getViewSnapshot(), rtcStatus: 'idle', isRtcOpen: false, needsReconnect: false },
+    });
+    try {
+      const r1 = render(<PlayerView initialSession={offlineSess} onExit={() => {}} />);
+      expect(screen.getByRole('button', { name: /Connect Wi-Fi/ })).toBeInTheDocument();
+      r1.unmount();
+
+      offSpy.mockReturnValue({
+        controller: offlineCtrl,
+        view: { ...offlineCtrl.getViewSnapshot(), rtcStatus: 'open', isRtcOpen: true, needsReconnect: false },
+      });
+      const r2 = render(<PlayerView initialSession={offlineSess} onExit={() => {}} />);
+      expect(screen.queryByRole('button', { name: /Connect Wi-Fi/ })).not.toBeInTheDocument();
+      r2.unmount();
+    } finally {
+      offSpy.mockRestore();
+      offlineCtrl.dispose();
+    }
+
+    // 2. Top-bar Force Refresh button shows confirmation with running version and Cancel
+    const r3 = render(<App />);
+    const refreshBtn = screen.getByRole('button', { name: 'Force refresh latest version' });
+    await user.click(refreshBtn);
+    const region = screen.getByRole('region', { name: 'Force Refresh Confirmation' });
+    expect(region).toHaveTextContent(/clear app cache and force reload/i);
+    expect(within(region).getByRole('button', { name: /Force Refresh Now/ })).toBeInTheDocument();
+    await user.click(within(region).getByRole('button', { name: 'Cancel' }));
+    expect(screen.queryByRole('region', { name: 'Force Refresh Confirmation' })).not.toBeInTheDocument();
+    r3.unmount();
+
+    // 3. forceRefreshLatestVersion probes reachability, unregisters only this app's SW, deletes only its caches, keeps localStorage & hash
+    localStorage.setItem('cb_keep_me', 'yes');
+    const appScope = 'https://pgrm.github.io/confidence-board/';
+    const appCache = `workbox-precache-v2-${appScope}`;
+    const otherCache = 'workbox-precache-v2-https://pgrm.github.io/other-app/';
+    const unregister = vi.fn(async () => true);
+    const getRegistration = vi.fn(async () => ({ scope: appScope, unregister }));
+    const cacheDelete = vi.fn(async () => true);
+    const cacheKeys = vi.fn(async () => [appCache, otherCache]);
+    const replaceSpy = vi.fn();
+    const fetchSpy = vi.fn(async () => ({ ok: true, status: 200 }));
+
+    const origSwDesc = Object.getOwnPropertyDescriptor(navigator, 'serviceWorker');
+    const origOnLineDesc = Object.getOwnPropertyDescriptor(navigator, 'onLine');
+    const origCaches = (globalThis as { caches?: unknown }).caches;
+    const origFetch = (globalThis as { fetch?: unknown }).fetch;
+    const origLocation = window.location;
+    Object.defineProperty(navigator, 'onLine', { configurable: true, value: true });
+    Object.defineProperty(navigator, 'serviceWorker', {
+      configurable: true,
+      value: { getRegistration },
+    });
+    Object.defineProperty(globalThis, 'caches', {
+      configurable: true,
+      value: { keys: cacheKeys, delete: cacheDelete },
+    });
+    Object.defineProperty(globalThis, 'fetch', {
+      configurable: true,
+      value: fetchSpy,
+    });
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: {
+        href: 'https://pgrm.github.io/confidence-board/#r=ABC123&w=W1:TEST',
+        replace: replaceSpy,
+      },
+    });
+    try {
+      // Offline keeps SW & caches intact
+      Object.defineProperty(navigator, 'onLine', { configurable: true, value: false });
+      await expect(forceRefreshLatestVersion()).rejects.toThrow(/Offline/i);
+      expect(unregister).not.toHaveBeenCalled();
+      expect(cacheDelete).not.toHaveBeenCalled();
+      expect(replaceSpy).not.toHaveBeenCalled();
+
+      // Failed fetch (HTTP 503) keeps SW & caches intact
+      Object.defineProperty(navigator, 'onLine', { configurable: true, value: true });
+      fetchSpy.mockResolvedValueOnce({ ok: false, status: 503 });
+      await expect(forceRefreshLatestVersion()).rejects.toThrow(/503/);
+      expect(unregister).not.toHaveBeenCalled();
+      expect(cacheDelete).not.toHaveBeenCalled();
+      expect(replaceSpy).not.toHaveBeenCalled();
+
+      // Online + fetch OK unregisters only this app's SW and deletes only its cache
+      await forceRefreshLatestVersion();
+      expect(getRegistration).toHaveBeenCalledTimes(1);
+      expect(unregister).toHaveBeenCalledTimes(1);
+      expect(cacheKeys).toHaveBeenCalledTimes(1);
+      expect(cacheDelete).toHaveBeenCalledTimes(1);
+      expect(cacheDelete).toHaveBeenCalledWith(appCache);
+      expect(cacheDelete).not.toHaveBeenCalledWith(otherCache);
+      expect(localStorage.getItem('cb_keep_me')).toBe('yes');
+      expect(replaceSpy).toHaveBeenCalledTimes(1);
+      const nextUrl = String(replaceSpy.mock.calls[0]![0]);
+      expect(nextUrl).toMatch(/[?&]_v=\d+/);
+      expect(nextUrl).toContain('#r=ABC123&w=W1:TEST');
+    } finally {
+      if (origSwDesc) Object.defineProperty(navigator, 'serviceWorker', origSwDesc);
+      else Reflect.deleteProperty(navigator, 'serviceWorker');
+      if (origOnLineDesc) Object.defineProperty(navigator, 'onLine', origOnLineDesc);
+      else Reflect.deleteProperty(navigator, 'onLine');
+      if (origCaches !== undefined) {
+        Object.defineProperty(globalThis, 'caches', { configurable: true, value: origCaches });
+      } else {
+        Reflect.deleteProperty(globalThis, 'caches');
+      }
+      if (origFetch !== undefined) {
+        Object.defineProperty(globalThis, 'fetch', { configurable: true, value: origFetch });
+      } else {
+        Reflect.deleteProperty(globalThis, 'fetch');
+      }
+      Object.defineProperty(window, 'location', { configurable: true, value: origLocation });
+      localStorage.removeItem('cb_keep_me');
+    }
+  });
+
+  it('routes Offer QRs scanned inside Scan Host Sync QR modal and watches SW updates safely', async () => {
+    const user = userEvent.setup();
+    const { watchServiceWorkerUpdates } = await import('../src/protocol/appUpdate');
+
+    // 1. Scanning an Offer QR inside Scan Host Sync QR modal delegates to acceptOfferQr
+    const sess = createDefaultPlayerSession();
+    sess.roomId = 'SYNC99';
+    sess.joined = true;
+    sess.transport = 'qr';
+    const ctrl = new PlayerController(sess);
+    const acceptOfferSpy = vi.spyOn(ctrl, 'acceptOfferQr').mockResolvedValue(null);
+    const hookSpy = vi.spyOn(sessionHooks, 'usePlayerController').mockReturnValue({
+      controller: ctrl,
+      view: { ...ctrl.getViewSnapshot(), rtcStatus: 'idle', isRtcOpen: false, needsReconnect: false },
+    });
+    const offerToken = compressSdp({ type: 'offer', sdp: SAMPLE_OFFER_SDP });
+    try {
+      render(<PlayerView initialSession={sess} onExit={() => {}} />);
+      await user.click(screen.getByRole('button', { name: 'Scan Sync QR' }));
+      const dialog = screen.getByRole('dialog');
+      expect(within(dialog).getByText('Scan Host Sync QR')).toBeInTheDocument();
+      const input = await within(dialog).findByPlaceholderText(
+        /Paste C1:\.\.\., E1:\.\.\., W1:\.\.\./,
+      );
+      await user.click(input);
+      await user.paste(offerToken);
+      await user.click(within(dialog).getByRole('button', { name: 'Submit Code' }));
+      expect(acceptOfferSpy).toHaveBeenCalledWith(offerToken);
+    } finally {
+      hookSpy.mockRestore();
+      acceptOfferSpy.mockRestore();
+      ctrl.dispose();
+    }
+
+    // 2. watchServiceWorkerUpdates ignores first install (controller === null)
+    const origSwDesc = Object.getOwnPropertyDescriptor(navigator, 'serviceWorker');
+    try {
+      const makeSw = (controller: object | null) => {
+        const listeners = new Map<string, Set<EventListener>>();
+        const regListeners = new Map<string, Set<EventListener>>();
+        const installingListeners = new Map<string, Set<EventListener>>();
+        const installing = {
+          state: 'installing',
+          addEventListener: vi.fn((t: string, fn: EventListener) => {
+            if (!installingListeners.has(t)) installingListeners.set(t, new Set());
+            installingListeners.get(t)!.add(fn);
+          }),
+          removeEventListener: vi.fn((t: string, fn: EventListener) => {
+            installingListeners.get(t)?.delete(fn);
+          }),
+        };
+        const reg = {
+          scope: new URL('./', window.location.href).href,
+          waiting: null,
+          installing,
+          update: vi.fn(async () => {}),
+          addEventListener: vi.fn((t: string, fn: EventListener) => {
+            if (!regListeners.has(t)) regListeners.set(t, new Set());
+            regListeners.get(t)!.add(fn);
+          }),
+          removeEventListener: vi.fn((t: string, fn: EventListener) => {
+            regListeners.get(t)?.delete(fn);
+          }),
+        };
+        const sw = {
+          controller,
+          getRegistration: vi.fn(async () => reg),
+          getRegistrations: vi.fn(async () => [reg]),
+          addEventListener: vi.fn((t: string, fn: EventListener) => {
+            if (!listeners.has(t)) listeners.set(t, new Set());
+            listeners.get(t)!.add(fn);
+          }),
+          removeEventListener: vi.fn((t: string, fn: EventListener) => {
+            listeners.get(t)?.delete(fn);
+          }),
+        };
+        return { sw, reg, installing, listeners, regListeners, installingListeners };
+      };
+
+      const firstInstall = makeSw(null);
+      Object.defineProperty(navigator, 'serviceWorker', { configurable: true, value: firstInstall.sw });
+      const onFirst = vi.fn();
+      const stopFirst = watchServiceWorkerUpdates(onFirst);
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      // Initial claim is suppressed, but flips hasController = true so later updates notify
+      for (const fn of firstInstall.listeners.get('controllerchange') ?? []) fn(new Event('controllerchange'));
+      expect(onFirst).not.toHaveBeenCalled();
+      for (const fn of firstInstall.regListeners.get('updatefound') ?? []) fn(new Event('updatefound'));
+      firstInstall.installing.state = 'installed';
+      for (const fn of firstInstall.installingListeners.get('statechange') ?? []) fn(new Event('statechange'));
+      expect(onFirst).toHaveBeenCalledTimes(1);
+      stopFirst();
+
+      const returning = makeSw({});
+      Object.defineProperty(navigator, 'serviceWorker', { configurable: true, value: returning.sw });
+      const onReturn = vi.fn();
+      const stopReturn = watchServiceWorkerUpdates(onReturn);
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      for (const fn of returning.regListeners.get('updatefound') ?? []) fn(new Event('updatefound'));
+      returning.installing.state = 'installed';
+      for (const fn of returning.installingListeners.get('statechange') ?? []) fn(new Event('statechange'));
+      expect(onReturn).toHaveBeenCalledTimes(1);
+      expect(returning.installing.removeEventListener).toHaveBeenCalled();
+      stopReturn();
+      expect(returning.sw.removeEventListener).toHaveBeenCalledWith('controllerchange', expect.any(Function));
+      expect(returning.reg.removeEventListener).toHaveBeenCalledWith('updatefound', expect.any(Function));
+    } finally {
+      if (origSwDesc) Object.defineProperty(navigator, 'serviceWorker', origSwDesc);
+      else Reflect.deleteProperty(navigator, 'serviceWorker');
+    }
+  });
+
+  it('shows masked locked choices, edits owned profile, and switches to Offline QR from reconnect banner in PlayerView', async () => {
+    const user = userEvent.setup();
+    let host = createInitialRoom('Alice');
+    const sess = createDefaultPlayerSession();
+    sess.roomId = host.roomId;
+    sess.joined = true;
+    sess.transport = 'webrtc';
+    sess.seats = [{ id: 'p_bob', name: 'Bob', color: '#f59e0b' }];
+    host = applyClientRpc(host, {
+      v: 1,
+      roomId: host.roomId,
+      deviceId: sess.deviceId,
+      seq: 1,
+      authToken: sess.authToken,
+      type: 'JOIN_DEVICE',
+      transport: 'webrtc',
+      label: 'Bob Phone',
+      players: [{ id: 'p_bob', name: 'Bob', color: '#f59e0b' }],
+    }).state;
+    host = startGame(host);
+    host = selectRoundMode(host, 'true_false');
+    host = submitHostLocalBets(host, [
+      { playerId: host.players[0]!.id, choice: 'TRUE', token: 10 },
+    ]);
+    sess.snapshot = buildHostSnapshot(host);
+    expect(sess.snapshot.lockedChoices).toEqual({ [host.players[0]!.id]: 'TRUE' });
+
+    const ctrl = new PlayerController(sess);
+    const updateSpy = vi.spyOn(ctrl, 'updateOwnedProfiles').mockReturnValue({ error: null });
+    const switchSpy = vi.spyOn(ctrl, 'switchTransport').mockImplementation(() => {});
+    const hookSpy = vi.spyOn(sessionHooks, 'usePlayerController').mockReturnValue({
+      controller: ctrl,
+      view: {
+        ...ctrl.getViewSnapshot(),
+        rtcStatus: 'disconnected',
+        isRtcOpen: false,
+        needsReconnect: true,
+      },
+    });
+
+    try {
+      render(<PlayerView initialSession={sess} onExit={() => {}} />);
+
+      const lockedStrip = screen.getByText('Table picks (token values hidden)').closest<HTMLElement>('.card-subtle')!;
+      expect(lockedStrip).toHaveTextContent('Alice: True · 🔒');
+      expect(lockedStrip).not.toHaveTextContent('10');
+
+      // Reconnect banner shows Reconnect Wi-Fi and suppresses duplicate Connect Wi-Fi button
+      expect(screen.getByRole('button', { name: 'Reconnect Wi-Fi' })).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: /Connect Wi-Fi/ })).not.toBeInTheDocument();
+
+      // Inline profile edit invokes updateOwnedProfiles
+      await user.click(screen.getByRole('button', { name: 'Edit name and color' }));
+      const nameInput = screen.getByLabelText('Player name');
+      await user.clear(nameInput);
+      await user.type(nameInput, 'Bobby');
+      await user.click(screen.getByRole('button', { name: 'Save' }));
+      expect(updateSpy).toHaveBeenCalledWith([{ id: 'p_bob', name: 'Bobby', color: '#f59e0b' }]);
+      expect(screen.queryByLabelText('Player name')).not.toBeInTheDocument();
+
+      await user.click(screen.getByRole('button', { name: 'Use Offline QR' }));
+      expect(switchSpy).toHaveBeenCalledWith('qr');
+    } finally {
+      hookSpy.mockRestore();
+      updateSpy.mockRestore();
+      switchSpy.mockRestore();
+      ctrl.dispose();
+    }
+  });
+
+  it('shows HostDisconnectBanner, edits lobby player inline, opens Seats drawer, and switches disconnected device to QR', async () => {
+    const user = userEvent.setup();
+    let room = createInitialRoom('Alice');
+    room = applyClientRpc(room, {
+      v: 1,
+      roomId: room.roomId,
+      deviceId: 'd_bob',
+      seq: 1,
+      authToken: 'secret_bob_1234',
+      type: 'JOIN_DEVICE',
+      transport: 'webrtc',
+      label: 'Bob Phone',
+      players: [{ id: 'p_bob', name: 'Bob', color: '#f59e0b' }],
+    }).state;
+    room = setDeviceConnected(room, 'd_bob', false);
+
+    render(<HostView initialState={room} onExit={() => {}} />);
+
+    expect(screen.getByText('1 Phone Disconnected')).toBeInTheDocument();
+
+    // Inline lobby profile edit
+    await user.click(screen.getByRole('button', { name: 'Edit Bob name and color' }));
+    const input = screen.getByLabelText('Player name');
+    await user.clear(input);
+    await user.type(input, 'Robert');
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+    expect(screen.getAllByText('Robert').length).toBeGreaterThan(0);
+
+    // Open & close Seats drawer
+    await user.click(screen.getByRole('button', { name: /Seats & Sync/ }));
+    expect(screen.getByText('Seats, Failover & Sync')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Close' }));
+    expect(screen.queryByText('Seats, Failover & Sync')).not.toBeInTheDocument();
+
+    // Switch disconnected device to Offline QR -> banner disappears
+    await user.click(screen.getByRole('button', { name: 'Switch to Offline QR' }));
+    expect(screen.queryByText('1 Phone Disconnected')).not.toBeInTheDocument();
+  });
+
+  it('confirms Force Refresh App and Reset Saved Defaults in DiagnosticsModal, and renders SW update banner in App', async () => {
+    const user = userEvent.setup();
+    const onDefaultsReset = vi.fn();
+
+    const diag = render(
+      <DiagnosticsModal open onDefaultsReset={onDefaultsReset} onClose={() => {}} />,
+    );
+    await user.click(screen.getByRole('button', { name: '↻ Force Refresh App' }));
+    expect(screen.getByRole('button', { name: 'Confirm Refresh' })).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(screen.getByRole('button', { name: '↻ Force Refresh App' })).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Reset Saved Defaults' }));
+    await user.click(screen.getByRole('button', { name: 'Confirm Reset' }));
+    expect(onDefaultsReset).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('button', { name: 'Defaults Cleared ✓' })).toBeInTheDocument();
+    diag.unmount();
+
+    const swSpy = vi
+      .spyOn(appUpdate, 'watchServiceWorkerUpdates')
+      .mockImplementation((onUpdateReady) => {
+        onUpdateReady();
+        return () => {};
+      });
+    try {
+      render(<App />);
+      expect(
+        screen.getByText('A newer version of Confidence Board is ready.'),
+      ).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: '↻ Refresh Now' })).toBeInTheDocument();
+    } finally {
+      swSpy.mockRestore();
+    }
+  });
+
+  it('restores saved wakeLockEnabled preference on normal Host and Offline QR Player, and hides stale picks after local round advance', async () => {
+    const user = userEvent.setup();
+    const { saveUserPreferences } = await import('../src/protocol/preferences');
+    saveUserPreferences({ wakeLockEnabled: true });
+
+    const origWakeLockDesc = Object.getOwnPropertyDescriptor(navigator, 'wakeLock');
+    const requestMock = vi.fn(async () => ({
+      released: false,
+      release: async () => {},
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    }));
+    Object.defineProperty(navigator, 'wakeLock', {
+      configurable: true,
+      value: { request: requestMock },
+    });
+
+    try {
+      // 1. Normal Host (not displayOnly) restores saved Keep Awake preference
+      const hostView = render(<HostView initialState={createInitialRoom('Alice')} onExit={() => {}} />);
+      expect(await screen.findByRole('button', { name: 'Keep Awake: On' })).toHaveAttribute(
+        'aria-pressed',
+        'true',
+      );
+      hostView.unmount();
+
+      // 2. Offline QR Player restores saved Keep Awake AND hides stale round-1 picks after advancing locally to R2
+      let host = createInitialRoom('Alice');
+      const sess = createDefaultPlayerSession();
+      sess.roomId = host.roomId;
+      sess.joined = true;
+      sess.transport = 'qr';
+      sess.seats = [{ id: 'p_bob', name: 'Bob', color: '#f59e0b' }];
+      host = applyClientRpc(host, {
+        v: 1,
+        roomId: host.roomId,
+        deviceId: sess.deviceId,
+        seq: 1,
+        authToken: sess.authToken,
+        type: 'JOIN_DEVICE',
+        transport: 'qr',
+        label: 'Bob Phone',
+        players: [{ id: 'p_bob', name: 'Bob', color: '#f59e0b' }],
+      }).state;
+      host = startGame(host);
+      host = selectRoundMode(host, 'true_false');
+      host = submitHostLocalBets(host, [
+        { playerId: host.players[0]!.id, choice: 'TRUE', token: 10 },
+      ]);
+      sess.snapshot = buildHostSnapshot(host);
+
+      const playerView = render(<PlayerView initialSession={sess} onExit={() => {}} />);
+      expect(await screen.findByRole('button', { name: 'Keep Awake: On' })).toHaveAttribute(
+        'aria-pressed',
+        'true',
+      );
+      expect(screen.getByText('Table picks (token values hidden)')).toBeInTheDocument();
+
+      await user.click(screen.getByRole('button', { name: /Advance Local Round Counter/ }));
+      expect(screen.queryByText('Table picks (token values hidden)')).not.toBeInTheDocument();
+      playerView.unmount();
+    } finally {
+      if (origWakeLockDesc) Object.defineProperty(navigator, 'wakeLock', origWakeLockDesc);
+      else Reflect.deleteProperty(navigator, 'wakeLock');
+      localStorage.clear();
+    }
+  });
+
+  it('edits shared-phone seats one at a time and shows separate Profile Update QR button', async () => {
+    const user = userEvent.setup();
+    let host = createInitialRoom('Host');
+    const sess = createDefaultPlayerSession();
+    sess.roomId = host.roomId;
+    sess.joined = true;
+    sess.transport = 'qr';
+    sess.seats = [
+      { id: 'p_alice', name: 'Alice', color: '#f59e0b' },
+      { id: 'p_bob', name: 'Bob', color: '#10b981' },
+    ];
+    host = applyClientRpc(host, {
+      v: 1,
+      roomId: host.roomId,
+      deviceId: sess.deviceId,
+      seq: 1,
+      authToken: sess.authToken,
+      type: 'JOIN_DEVICE',
+      transport: 'qr',
+      label: 'Alice + Bob Phone',
+      players: sess.seats,
+    }).state;
+    sess.snapshot = buildHostSnapshot(host);
+
+    const ctrl = new PlayerController(sess);
+    const updateSpy = vi.spyOn(ctrl, 'updateOwnedProfiles').mockReturnValue({ error: null });
+    const hookSpy = vi.spyOn(sessionHooks, 'usePlayerController').mockReturnValue({
+      controller: ctrl,
+      view: {
+        ...ctrl.getViewSnapshot(),
+        lastBatchQr: { title: 'Bet QR', subtitle: 'Pick', value: 'E1:BET', kind: 'rpc' },
+        lastProfileQr: { title: 'Profile QR', subtitle: 'Prof', value: 'E1:PROF', kind: 'rpc' },
+      },
+    });
+
+    try {
+      render(<PlayerView initialSession={sess} onExit={() => {}} />);
+
+      expect(screen.getByRole('button', { name: 'Show Last Locked-In QR Again' })).toBeInTheDocument();
+      await user.click(screen.getByRole('button', { name: 'Show Last Profile Update QR Again' }));
+      const profDialog = screen.getByRole('dialog');
+      expect(within(profDialog).getByText('Profile QR')).toBeInTheDocument();
+      expect(profDialog.querySelector('textarea[readonly]')).toHaveValue('E1:PROF');
+      await user.click(within(profDialog).getAllByRole('button', { name: 'Close' })[0]!);
+
+      // Open profile panel -> shows seat picker (never mounts two sibling editors at once)
+      await user.click(screen.getByRole('button', { name: 'Edit name and color' }));
+      expect(screen.getByRole('button', { name: 'Edit Alice' })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Edit Bob' })).toBeInTheDocument();
+      expect(screen.queryAllByLabelText('Player name')).toHaveLength(0);
+
+      // Edit Alice and save -> returns cleanly to picker with Bob ready
+      await user.click(screen.getByRole('button', { name: 'Edit Alice' }));
+      expect(screen.getAllByLabelText('Player name')).toHaveLength(1);
+      const aliceInput = screen.getByLabelText('Player name');
+      await user.clear(aliceInput);
+      await user.type(aliceInput, 'Alicia');
+      await user.click(screen.getByRole('button', { name: 'Save' }));
+      expect(updateSpy).toHaveBeenCalledWith([
+        { id: 'p_alice', name: 'Alicia', color: '#f59e0b' },
+      ]);
+      expect(screen.getByRole('button', { name: 'Edit Bob' })).toBeInTheDocument();
+
+      // Edit Bob cleanly
+      await user.click(screen.getByRole('button', { name: 'Edit Bob' }));
+      expect(screen.getByLabelText('Player name')).toHaveValue('Bob');
+      await user.click(screen.getByRole('button', { name: 'Cancel' }));
+      expect(screen.getByRole('button', { name: 'Edit Alice' })).toBeInTheDocument();
+    } finally {
+      hookSpy.mockRestore();
+      updateSpy.mockRestore();
+      ctrl.dispose();
+    }
   });
 });

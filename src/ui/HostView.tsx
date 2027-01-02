@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { formatChoiceLabel } from '../engine/helpers';
 import { parseSmartNumber } from '../engine/numberParser';
 import {
   ROUND_MODE_LABELS,
@@ -9,6 +10,7 @@ import { loadUserPreferences, saveUserPreferences } from '../protocol/preference
 import { useHostController } from '../session/hooks';
 import { PlayerBetTray, PlayerEstimateTray } from './PlayerTray';
 import { QrDisplayModal, QrScanModal } from './QrModal';
+import { HostDisconnectBanner } from './host/HostDisconnectBanner';
 import { HostHeader } from './host/HostHeader';
 import { HostLobby } from './host/HostLobby';
 import { HostLockChecklist } from './host/HostLockChecklist';
@@ -21,6 +23,7 @@ import { ModeChoiceGrid } from './shared/ModeChoiceGrid';
 import { NumberLineBoard } from './shared/NumberLineBoard';
 import { SeatInputSection } from './shared/SeatInputSection';
 import { StandingsCard } from './shared/StandingsCard';
+import { WakeLockConfirmAlert } from './shared/WakeLockConfirmAlert';
 import { useWakeLock } from './shared/useWakeLock';
 
 interface HostViewProps {
@@ -34,7 +37,7 @@ export function HostView({ initialState, onOpenDiagnostics, onExit }: HostViewPr
   const { state, hostLocalPlayers, readerPlayer, lockedCount, allPlayersLocked, sortedStandings } =
     view;
   const displayOnly = Boolean(state.displayOnly);
-  const wakeLock = useWakeLock(displayOnly);
+  const wakeLock = useWakeLock(true);
 
   const [scanRpcOpen, setScanRpcOpen] = useState(false);
   const [syncQr, setSyncQr] = useState<{ title: string; subtitle?: string; value: string } | null>(
@@ -42,20 +45,40 @@ export function HostView({ initialState, onOpenDiagnostics, onExit }: HostViewPr
   );
   const [enlargedJoinOpen, setEnlargedJoinOpen] = useState(false);
   const [midGameRepairOpen, setMidGameRepairOpen] = useState(false);
+  const [reconnectTargetLabel, setReconnectTargetLabel] = useState<string | null>(null);
   const [confirmEndTable, setConfirmEndTable] = useState(false);
+  const [confirmDisableWakeLock, setConfirmDisableWakeLock] = useState(false);
   const [seatsDrawerOpen, setSeatsDrawerOpen] = useState(false);
   const [correctAnswerInput, setCorrectAnswerInput] = useState('');
   const [correctNumberRaw, setCorrectNumberRaw] = useState('');
   const [confirmEmptyReveal, setConfirmEmptyReveal] = useState(false);
+  const prevHasLiveWebRtcRef = useRef(false);
 
-  // Restore saved Wake Lock preference in Table Display mode
+  const hasLiveWebRtc = Object.values(state.devices).some(
+    (d) => !d.isHost && d.transport === 'webrtc' && d.connected,
+  );
+
+  // Restore saved Wake Lock preference across reloads
   useEffect(() => {
-    if (!displayOnly || !wakeLock.supported) return;
-    if (loadUserPreferences().wakeLockEnabled && !wakeLock.enabled) {
-      wakeLock.toggle();
+    if (!wakeLock.supported) return;
+    if (loadUserPreferences().wakeLockEnabled) {
+      wakeLock.setEnabled(true);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [displayOnly]);
+  }, []);
+
+  // Auto-enable Wake Lock whenever a Live Wi-Fi WebRTC peer connects
+  useEffect(() => {
+    const becameLive = hasLiveWebRtc && !prevHasLiveWebRtcRef.current;
+    prevHasLiveWebRtcRef.current = hasLiveWebRtc;
+    if (becameLive && wakeLock.supported) {
+      wakeLock.setEnabled(true);
+    }
+    if (!hasLiveWebRtc) {
+      setConfirmDisableWakeLock(false);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hasLiveWebRtc, wakeLock.supported, wakeLock.setEnabled]);
 
   // Auto-prepare the single unified Lobby Join QR whenever entering Lobby
   useEffect(() => {
@@ -73,9 +96,39 @@ export function HostView({ initialState, onOpenDiagnostics, onExit }: HostViewPr
   }, [state.round, state.phase, state.activeRound.mode]);
 
   const handleToggleWakeLock = () => {
+    if (wakeLock.enabled && hasLiveWebRtc) {
+      setConfirmDisableWakeLock(true);
+      return;
+    }
+    setConfirmDisableWakeLock(false);
     const nextEnabled = !wakeLock.enabled;
     saveUserPreferences({ wakeLockEnabled: nextEnabled });
-    wakeLock.toggle();
+    wakeLock.setEnabled(nextEnabled);
+  };
+
+  const offlinePlayerIds = new Set(
+    view.disconnectedDevices.flatMap((d) => d.playerIds),
+  );
+
+  const openGuidedReconnect = (targetLabel?: string) => {
+    setSeatsDrawerOpen(false);
+    setReconnectTargetLabel(targetLabel ?? null);
+    setMidGameRepairOpen(true);
+    if (state.phase === 'lobby' && view.lobbyJoinQr.hasWebRtcOffer) {
+      return;
+    }
+    void controller.startWebRtcPairing();
+  };
+
+  const handleEditPlayerProfile = (
+    playerId: string,
+    patch: { name: string; color: string },
+  ): string | null => {
+    const err = controller.updatePlayerProfile(playerId, patch);
+    if (!err && !displayOnly && hostLocalPlayers[0]?.id === playerId) {
+      saveUserPreferences({ hostName: patch.name, hostColor: patch.color });
+    }
+    return err;
   };
 
   const openSyncQr = (title = 'Table State-Sync QR', subtitle?: string) => {
@@ -126,8 +179,28 @@ export function HostView({ initialState, onOpenDiagnostics, onExit }: HostViewPr
         phase={state.phase}
         readerPlayer={readerPlayer}
         displayOnly={displayOnly}
+        disconnectedCount={view.disconnectedDevices.length}
         wakeLock={{ ...wakeLock, toggle: handleToggleWakeLock }}
         onToggleDrawer={() => setSeatsDrawerOpen((v) => !v)}
+      />
+
+      {confirmDisableWakeLock && wakeLock.enabled && hasLiveWebRtc && (
+        <WakeLockConfirmAlert
+          message="Turning off Keep Awake lets this device lock, which disconnects connected Live Wi-Fi players."
+          onKeepOn={() => setConfirmDisableWakeLock(false)}
+          onDisableAnyway={() => {
+            saveUserPreferences({ wakeLockEnabled: false });
+            wakeLock.setEnabled(false);
+            setConfirmDisableWakeLock(false);
+          }}
+        />
+      )}
+
+      <HostDisconnectBanner
+        disconnectedDevices={view.disconnectedDevices}
+        onReconnect={(dev) => openGuidedReconnect(dev.names)}
+        onSwitchToQr={(deviceId) => controller.setDeviceTransport(deviceId, 'qr')}
+        onScanQr={() => setScanRpcOpen(true)}
       />
 
       <AlertBanner
@@ -144,11 +217,8 @@ export function HostView({ initialState, onOpenDiagnostics, onExit }: HostViewPr
           onTakeOverPlayer={(id) => controller.takeOverPlayer(id)}
           onRemoveLocalPlayer={(id) => controller.removeLocalPlayer(id)}
           onAddLocalPlayer={(name, color) => controller.addLocalPlayer(name, color)}
-          onPairWebRtc={() => {
-            setSeatsDrawerOpen(false);
-            setMidGameRepairOpen(true);
-            void controller.startWebRtcPairing();
-          }}
+          onEditPlayer={handleEditPlayerProfile}
+          onPairWebRtc={(label) => openGuidedReconnect(label)}
           onShowSyncQr={() => openSyncQr('State-Sync QR')}
           onResetGame={() => {
             controller.resetAndClear();
@@ -171,6 +241,8 @@ export function HostView({ initialState, onOpenDiagnostics, onExit }: HostViewPr
             )
           }
           onAddLocalPlayer={(name, color) => controller.addLocalPlayer(name, color)}
+          onEditPlayer={handleEditPlayerProfile}
+          onReconnectDevice={(label) => openGuidedReconnect(label)}
           onRemovePlayer={(id) => controller.removePlayerInLobby(id)}
           onApplyTokens={(csv) => {
             const ok = controller.updateTokensFromText(csv);
@@ -233,6 +305,8 @@ export function HostView({ initialState, onOpenDiagnostics, onExit }: HostViewPr
                 isLocked={(pid) =>
                   Object.prototype.hasOwnProperty.call(state.activeRound.estimates, pid)
                 }
+                offlinePlayerIds={offlinePlayerIds}
+                onReconnectPlayer={(p) => openGuidedReconnect(p.name)}
               />
               <div className="grid-2">
                 <button type="button" onClick={() => setScanRpcOpen(true)}>
@@ -260,31 +334,25 @@ export function HostView({ initialState, onOpenDiagnostics, onExit }: HostViewPr
                 }))}
                 actionLabel="Local seats on Host phone:"
                 renderSingle={(seat) => (
-                  <PlayerEstimateTray
-                    playerName={seat.name}
-                    initialRaw={
-                      state.activeRound.estimates[seat.id]
-                        ? String(state.activeRound.estimates[seat.id]!.value)
-                        : ''
-                    }
-                    onSubmit={(value, display) =>
-                      controller.submitLocalEstimates([{ playerId: seat.id, value, display }])
-                    }
-                  />
-                )}
-                renderMulti={(seat, onDone) => (
-                  <PlayerEstimateTray
-                    playerName={seat.name}
-                    initialRaw={
-                      state.activeRound.estimates[seat.id]
-                        ? String(state.activeRound.estimates[seat.id]!.value)
-                        : ''
-                    }
-                    onSubmit={(value, display) => {
-                      controller.submitLocalEstimates([{ playerId: seat.id, value, display }]);
-                      onDone();
-                    }}
-                  />
+                    <PlayerEstimateTray
+                      playerName={seat.name}
+                      isLocked={Object.prototype.hasOwnProperty.call(state.activeRound.estimates, seat.id)}
+                      autoHideOnLock
+                      initialRaw={state.activeRound.estimates[seat.id] ? String(state.activeRound.estimates[seat.id]!.value) : ''}
+                      onSubmit={(value, display) => controller.submitLocalEstimates([{ playerId: seat.id, value, display }])}
+                    />
+                  )}
+                  renderMulti={(seat, onDone) => (
+                    <PlayerEstimateTray
+                      playerName={seat.name}
+                      isLocked={Object.prototype.hasOwnProperty.call(state.activeRound.estimates, seat.id)}
+                      autoHideOnLock={false}
+                      initialRaw={state.activeRound.estimates[seat.id] ? String(state.activeRound.estimates[seat.id]!.value) : ''}
+                      onSubmit={(value, display) => {
+                        controller.submitLocalEstimates([{ playerId: seat.id, value, display }]);
+                        onDone();
+                      }}
+                    />
                 )}
               />
             )}
@@ -322,11 +390,18 @@ export function HostView({ initialState, onOpenDiagnostics, onExit }: HostViewPr
             <div className="card">
               <HostLockChecklist
                 title={`${ROUND_MODE_LABELS[state.activeRound.mode]} — Bets`}
-                subtitle="Choices and token values stay hidden until you reveal the answer."
+                subtitle="Choices are visible once locked in; confidence token values stay hidden until Reveal."
                 players={state.players}
                 lockedCount={lockedCount}
                 allPlayersLocked={allPlayersLocked}
                 isLocked={(pid) => Object.prototype.hasOwnProperty.call(state.activeRound.bets, pid)}
+                getLockedChoice={(pid) =>
+                  state.activeRound.bets[pid]
+                    ? formatChoiceLabel(state.activeRound.mode, state.activeRound.bets[pid]!.choice, state.activeRound.numberLine)
+                    : null
+                }
+                offlinePlayerIds={offlinePlayerIds}
+                onReconnectPlayer={(p) => openGuidedReconnect(p.name)}
               />
               <button type="button" className="btn-block" onClick={() => setScanRpcOpen(true)}>
                 📷 Scan Player QR (Batched or Single)
@@ -412,9 +487,9 @@ export function HostView({ initialState, onOpenDiagnostics, onExit }: HostViewPr
                       playerCount={state.players.length}
                       initialChoice={existing?.choice ?? ''}
                       initialToken={existing?.token ?? null}
-                      onSubmit={(choice, token) =>
-                        controller.submitLocalBets([{ playerId: p.id, choice, token }])
-                      }
+                      isLocked={Boolean(existing)}
+                      autoHideOnLock
+                      onSubmit={(choice, token) => controller.submitLocalBets([{ playerId: p.id, choice, token }])}
                     />
                   );
                 }}
@@ -431,6 +506,8 @@ export function HostView({ initialState, onOpenDiagnostics, onExit }: HostViewPr
                       playerCount={state.players.length}
                       initialChoice={existing?.choice ?? ''}
                       initialToken={existing?.token ?? null}
+                      isLocked={Boolean(existing)}
+                      autoHideOnLock={false}
                       onSubmit={(choice, token) => {
                         controller.submitLocalBets([{ playerId: p.id, choice, token }]);
                         onDone();
@@ -545,23 +622,42 @@ export function HostView({ initialState, onOpenDiagnostics, onExit }: HostViewPr
         }}
       />
 
-      {/* Mid-game re-pair modal (explicitly opened from Seats & Sync drawer) */}
+      {/* Guided Reconnect modal (works in Lobby or mid-game) */}
       <QrDisplayModal
         open={
           midGameRepairOpen &&
-          state.phase !== 'lobby' &&
-          view.pairingStep === 'show_offer' &&
-          Boolean(view.pendingPairing?.offerQrValue)
+          ((state.phase === 'lobby' &&
+            view.lobbyJoinQr.hasWebRtcOffer &&
+            Boolean(view.lobbyJoinQr.value)) ||
+            (view.pairingStep === 'show_offer' && Boolean(view.pendingPairing?.offerQrValue)))
         }
-        title="Re-pair Live Wi-Fi (1/2)"
-        subtitle="Have the player scan this QR with their phone camera (or in-app), then tap Step 2 below."
-        value={view.pendingPairing?.offerQrValue ?? ''}
+        title={
+          reconnectTargetLabel
+            ? `Reconnect ${reconnectTargetLabel} (Step 1 of 2)`
+            : 'Reconnect Live Wi-Fi (Step 1 of 2)'
+        }
+        subtitle={`1. On ${reconnectTargetLabel ?? "the player"}'s phone, tap Reconnect Wi-Fi (or scan with camera). 2. Their phone shows an Answer QR. 3. Tap Step 2 below to scan it.`}
+        value={
+          state.phase === 'lobby' && view.lobbyJoinQr.hasWebRtcOffer
+            ? view.lobbyJoinQr.value
+            : view.pendingPairing?.offerQrValue ?? ''
+        }
         onClose={() => {
           setMidGameRepairOpen(false);
-          controller.cancelWebRtcPairing();
+          setReconnectTargetLabel(null);
+          if (state.phase !== 'lobby') {
+            controller.cancelWebRtcPairing();
+          }
         }}
         primaryActionLabel="Step 2: Scan Answer QR"
-        onPrimaryAction={() => controller.openAnswerScanner()}
+        onPrimaryAction={() => {
+          if (state.phase === 'lobby') {
+            setMidGameRepairOpen(false);
+            setScanRpcOpen(true);
+          } else {
+            controller.openAnswerScanner();
+          }
+        }}
       />
 
       <QrScanModal

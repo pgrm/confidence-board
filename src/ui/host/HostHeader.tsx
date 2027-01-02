@@ -10,6 +10,7 @@ interface HostHeaderProps {
   phase: string;
   readerPlayer: Player | null;
   displayOnly?: boolean;
+  disconnectedCount?: number;
   wakeLock?: WakeLockState;
   onToggleDrawer: () => void;
 }
@@ -23,6 +24,7 @@ export function HostHeader({
   phase,
   readerPlayer,
   displayOnly = false,
+  disconnectedCount = 0,
   wakeLock,
   onToggleDrawer,
 }: HostHeaderProps) {
@@ -47,7 +49,7 @@ export function HostHeader({
               Round {round}/{totalRounds}
             </span>
           )}
-          {displayOnly && wakeLock?.supported && (
+          {wakeLock?.supported && (
             <button
               type="button"
               className={`btn-sm ${
@@ -63,8 +65,12 @@ export function HostHeader({
                   : 'Keep Awake: Off'}
             </button>
           )}
-          <button type="button" className="btn-sm" onClick={onToggleDrawer}>
-            Seats & Sync
+          <button
+            type="button"
+            className={`btn-sm ${disconnectedCount > 0 ? 'btn-danger' : ''}`}
+            onClick={onToggleDrawer}
+          >
+            Seats &amp; Sync{disconnectedCount > 0 ? ` · ${disconnectedCount} offline` : ''}
           </button>
         </div>
       </div>

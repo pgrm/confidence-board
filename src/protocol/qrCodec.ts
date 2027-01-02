@@ -121,6 +121,17 @@ function packMessage(msg: ClientRpc | HostSnapshot): unknown {
         msg.label,
         msg.players.map((p) => (p.id ? [p.name, p.color, p.id] : [p.name, p.color])),
         auth,
+        ...(msg.profileUpdate ? [1] : []),
+      ];
+    }
+    if (msg.type === 'UPDATE_PROFILE') {
+      return [
+        'u',
+        msg.roomId,
+        msg.deviceId,
+        msg.seq,
+        msg.players.map((p) => [p.id, p.name, p.color]),
+        auth,
       ];
     }
     if (msg.type === 'SUBMIT_ESTIMATES') {
@@ -218,10 +229,20 @@ function packMessage(msg: ClientRpc | HostSnapshot): unknown {
       msg.players.some((p) => (msg.tableWins![p.id] ?? 0) > 0),
   );
   const gameNumber = msg.gameNumber && msg.gameNumber > 1 ? msg.gameNumber : undefined;
-  if (gameNumber !== undefined || hasWins) {
+  const hasLockedChoices =
+    msg.phase === 'bet' &&
+    Boolean(msg.lockedChoices) &&
+    msg.lockedPlayerIds.length > 0 &&
+    msg.lockedPlayerIds.some((pid) => Boolean(msg.lockedChoices?.[pid]));
+  if (gameNumber !== undefined || hasWins || hasLockedChoices) {
     baseTuple.push(gameNumber ?? 1);
     if (hasWins && msg.tableWins) {
       baseTuple.push(msg.players.map((p) => msg.tableWins![p.id] ?? 0));
+    } else if (hasLockedChoices) {
+      baseTuple.push(null);
+    }
+    if (hasLockedChoices && msg.lockedChoices) {
+      baseTuple.push(msg.lockedPlayerIds.map((pid) => msg.lockedChoices![pid] ?? ''));
     }
   }
   return baseTuple;
@@ -234,8 +255,8 @@ function unpackMessage(raw: unknown): ClientRpc | HostSnapshot {
   const kind = raw[0];
 
   if (kind === 'j') {
-    if (raw.length < 7 || raw.length > 8) throw new Error('Invalid JOIN_DEVICE tuple.');
-    const [, roomId, deviceId, seq, t, label, players, authRaw] = raw;
+    if (raw.length < 7 || raw.length > 9) throw new Error('Invalid JOIN_DEVICE tuple.');
+    const [, roomId, deviceId, seq, t, label, players, authRaw, profileUpdateRaw] = raw;
     if (typeof roomId !== 'string' || !roomId || roomId.length > 12) {
       throw new Error('Invalid roomId in JOIN_DEVICE.');
     }
@@ -251,6 +272,9 @@ function unpackMessage(raw: unknown): ClientRpc | HostSnapshot {
     const authToken = authRaw === undefined || authRaw === '' ? undefined : authRaw;
     if (authToken !== undefined && (typeof authToken !== 'string' || authToken.length > 64)) {
       throw new Error('Invalid authToken in JOIN_DEVICE.');
+    }
+    if (profileUpdateRaw !== undefined && profileUpdateRaw !== 0 && profileUpdateRaw !== 1) {
+      throw new Error('Invalid profileUpdate flag in JOIN_DEVICE.');
     }
 
     const transport: RemoteTransportKind = t === 'w' ? 'webrtc' : 'qr';
@@ -279,6 +303,46 @@ function unpackMessage(raw: unknown): ClientRpc | HostSnapshot {
           return { name, color, id };
         }
         return { name, color };
+      }),
+      ...(profileUpdateRaw === 1 ? { profileUpdate: true } : {}),
+    };
+  }
+
+  if (kind === 'u') {
+    if (raw.length < 5 || raw.length > 6) throw new Error('Invalid UPDATE_PROFILE tuple.');
+    const [, roomId, deviceId, seq, players, authRaw] = raw;
+    if (typeof roomId !== 'string' || !roomId || roomId.length > 12) {
+      throw new Error('Invalid roomId in UPDATE_PROFILE.');
+    }
+    if (!isSafeId(deviceId)) throw new Error('Invalid deviceId in UPDATE_PROFILE.');
+    if (!isSafeInt(seq, 1)) throw new Error('Invalid seq in UPDATE_PROFILE.');
+    if (!Array.isArray(players) || players.length === 0 || players.length > MAX_SEATS_PER_DEVICE) {
+      throw new Error('Invalid players array in UPDATE_PROFILE.');
+    }
+    const authToken = authRaw === undefined || authRaw === '' ? undefined : authRaw;
+    if (authToken !== undefined && (typeof authToken !== 'string' || authToken.length > 64)) {
+      throw new Error('Invalid authToken in UPDATE_PROFILE.');
+    }
+    return {
+      v: 1,
+      roomId,
+      deviceId,
+      seq,
+      ...(authToken ? { authToken } : {}),
+      type: 'UPDATE_PROFILE',
+      players: players.map((p) => {
+        if (!Array.isArray(p) || p.length !== 3) {
+          throw new Error('Invalid player tuple in UPDATE_PROFILE.');
+        }
+        const [id, name, color] = p;
+        if (!isSafeId(id)) throw new Error('Invalid player id in UPDATE_PROFILE.');
+        if (typeof name !== 'string' || !name.trim() || name.length > MAX_NAME_LENGTH) {
+          throw new Error('Invalid player name in UPDATE_PROFILE.');
+        }
+        if (typeof color !== 'string' || !HEX_COLOR_PATTERN.test(color)) {
+          throw new Error('Invalid player color in UPDATE_PROFILE.');
+        }
+        return { id, name, color };
       }),
     };
   }
@@ -376,7 +440,7 @@ function unpackMessage(raw: unknown): ClientRpc | HostSnapshot {
   }
 
   if (kind === 's') {
-    if (raw.length < 12 || raw.length > 14) throw new Error('Invalid HostSnapshot tuple.');
+    if (raw.length < 12 || raw.length > 15) throw new Error('Invalid HostSnapshot tuple.');
     const [
       ,
       roomId,
@@ -392,6 +456,7 @@ function unpackMessage(raw: unknown): ClientRpc | HostSnapshot {
       revRaw,
       gameNumRaw,
       tableWinsRaw,
+      lockedChoicesRaw,
     ] = raw;
 
     if (typeof roomId !== 'string' || !roomId || roomId.length > 12) {
@@ -578,7 +643,7 @@ function unpackMessage(raw: unknown): ClientRpc | HostSnapshot {
     }
 
     let tableWins: Record<string, number> | undefined;
-    if (tableWinsRaw !== undefined) {
+    if (tableWinsRaw !== undefined && tableWinsRaw !== null) {
       if (!Array.isArray(tableWinsRaw) || tableWinsRaw.length !== players.length) {
         throw new Error('Invalid tableWins in snapshot.');
       }
@@ -589,6 +654,23 @@ function unpackMessage(raw: unknown): ClientRpc | HostSnapshot {
         if (w > 0) winsMap[players[i]!.id] = w;
       }
       if (Object.keys(winsMap).length > 0) tableWins = winsMap;
+    }
+
+    const lockedPlayerIds = lockedIdxs.map(idxToId).filter(Boolean);
+    let lockedChoices: Record<string, string> | undefined;
+    if (lockedChoicesRaw !== undefined && lockedChoicesRaw !== null) {
+      if (!Array.isArray(lockedChoicesRaw) || lockedChoicesRaw.length !== lockedPlayerIds.length) {
+        throw new Error('Invalid lockedChoices in snapshot.');
+      }
+      const choiceMap: Record<string, string> = {};
+      for (let i = 0; i < lockedPlayerIds.length; i++) {
+        const c = lockedChoicesRaw[i];
+        if (typeof c !== 'string' || c.length > 16) {
+          throw new Error('Invalid choice string in lockedChoices.');
+        }
+        if (c) choiceMap[lockedPlayerIds[i]!] = c;
+      }
+      if (Object.keys(choiceMap).length > 0) lockedChoices = choiceMap;
     }
 
     return {
@@ -603,7 +685,8 @@ function unpackMessage(raw: unknown): ClientRpc | HostSnapshot {
       config,
       readerPlayerId: readerIdx === -1 ? null : idxToId(readerIdx) || null,
       players,
-      lockedPlayerIds: lockedIdxs.map(idxToId).filter(Boolean),
+      lockedPlayerIds,
+      ...(lockedChoices !== undefined ? { lockedChoices } : {}),
       numberLine,
       reveal,
     };
@@ -774,6 +857,23 @@ export function isHostSnapshot(msg: unknown): msg is HostSnapshot {
 
   const locked = msg['lockedPlayerIds'];
   if (!Array.isArray(locked) || !locked.every((id) => isSafeId(id))) return false;
+  if (msg['lockedChoices'] !== undefined) {
+    if (msg['phase'] !== 'bet' || !isPlainObj(msg['lockedChoices'])) return false;
+    const lockedSet = new Set(locked);
+    const entries = Object.entries(msg['lockedChoices']);
+    if (entries.length > MAX_PLAYERS_PER_ROOM) return false;
+    for (const [pid, c] of entries) {
+      if (
+        !isSafeId(pid) ||
+        !lockedSet.has(pid) ||
+        typeof c !== 'string' ||
+        c.length === 0 ||
+        c.length > 16
+      ) {
+        return false;
+      }
+    }
+  }
 
   const nl = msg['numberLine'];
   if (nl !== null) {
@@ -861,6 +961,9 @@ export function isClientRpc(msg: unknown): msg is ClientRpc {
   if (type === 'JOIN_DEVICE') {
     if (msg['transport'] !== 'webrtc' && msg['transport'] !== 'qr') return false;
     if (typeof msg['label'] !== 'string' || msg['label'].length > 64) return false;
+    if (msg['profileUpdate'] !== undefined && typeof msg['profileUpdate'] !== 'boolean') {
+      return false;
+    }
     const players = msg['players'];
     if (!Array.isArray(players) || players.length === 0 || players.length > MAX_SEATS_PER_DEVICE) {
       return false;
@@ -873,6 +976,23 @@ export function isClientRpc(msg: unknown): msg is ClientRpc {
         typeof p['color'] === 'string' &&
         HEX_COLOR_PATTERN.test(p['color']) &&
         (p['id'] === undefined || isSafeId(p['id'])),
+    );
+  }
+
+  if (type === 'UPDATE_PROFILE') {
+    const players = msg['players'];
+    if (!Array.isArray(players) || players.length === 0 || players.length > MAX_SEATS_PER_DEVICE) {
+      return false;
+    }
+    return players.every(
+      (p) =>
+        isPlainObj(p) &&
+        isSafeId(p['id']) &&
+        typeof p['name'] === 'string' &&
+        p['name'].trim().length > 0 &&
+        p['name'].length <= MAX_NAME_LENGTH &&
+        typeof p['color'] === 'string' &&
+        HEX_COLOR_PATTERN.test(p['color']),
     );
   }
 

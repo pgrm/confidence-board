@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createInitialRoom, buildHostSnapshot } from '../src/engine/reducer';
 import { compressSdp } from '../src/protocol/qrCodec';
+import { extractAnswerOfferTag } from '../src/protocol/sdpCodec';
 import { LocalWebRtcPeer, isWebRtcSupported } from '../src/protocol/webrtc';
 
 const SAMPLE_FP = 'AA:'.repeat(31) + 'AA';
@@ -249,5 +250,278 @@ describe('LocalWebRtcPeer direct lifecycle tests', () => {
     ch.throwOnSend = true;
     expect(peer.send(snap)).toBe(false);
     peer.close();
+  });
+
+  it('absorbs transient ICE disconnects within grace window, recovers on PONG/reconnect, and handles PING/PONG heartbeats', () => {
+    vi.useFakeTimers();
+    try {
+      installMockRtc();
+      const statuses: string[] = [];
+      const onMessage = vi.fn();
+      const onWarning = vi.fn();
+      const peer = new LocalWebRtcPeer(
+        {
+          onStatus: (s) => statuses.push(s),
+          onMessage,
+          onWarning,
+        },
+        undefined,
+        { disconnectGraceMs: 4000, heartbeatIntervalMs: 5000 },
+      );
+      const pc = MockRTCPeerConnection.instances[0]!;
+      const ch = new MockDataChannel('confidence-rpc');
+      ch.readyState = 'open';
+      pc.ondatachannel?.({ channel: ch });
+      ch.onopen?.();
+      expect(statuses).toEqual(['open']);
+
+      // Heartbeat sends PING every 5s
+      vi.advanceTimersByTime(5000);
+      expect(ch.sent.some((s) => JSON.parse(s).type === 'PING')).toBe(true);
+
+      // Incoming PING replies PONG silently (no onMessage / onWarning)
+      const prevSent = ch.sent.length;
+      ch.onmessage?.({ data: JSON.stringify({ v: 1, type: 'PING' }) });
+      expect(JSON.parse(ch.sent[prevSent]!)).toEqual({ v: 1, type: 'PONG' });
+      expect(onMessage).not.toHaveBeenCalled();
+      expect(onWarning).not.toHaveBeenCalled();
+
+      // Transient ICE blip recovering within 4s NEVER emits disconnected
+      pc.iceConnectionState = 'disconnected';
+      pc.oniceconnectionstatechange?.();
+      vi.advanceTimersByTime(2500);
+      expect(statuses).not.toContain('disconnected');
+      pc.iceConnectionState = 'connected';
+      pc.oniceconnectionstatechange?.();
+      vi.advanceTimersByTime(3000);
+      expect(statuses).not.toContain('disconnected');
+
+      // Second disconnect gets a fresh 4s grace window (timer was reset on reconnect)
+      pc.iceConnectionState = 'disconnected';
+      pc.oniceconnectionstatechange?.();
+      vi.advanceTimersByTime(3000);
+      expect(statuses).not.toContain('disconnected');
+      vi.advanceTimersByTime(1000);
+      expect(statuses).toContain('disconnected');
+      ch.onmessage?.({ data: JSON.stringify({ v: 1, type: 'PONG' }) });
+      expect(statuses[statuses.length - 1]).toBe('open');
+
+      // disconnected -> failed cancels pending grace timer (never emits disconnected afterward)
+      const countBeforeFail = statuses.length;
+      pc.iceConnectionState = 'disconnected';
+      pc.oniceconnectionstatechange?.();
+      vi.advanceTimersByTime(1000);
+      pc.iceConnectionState = 'failed';
+      pc.oniceconnectionstatechange?.();
+      vi.advanceTimersByTime(5000);
+      expect(statuses.slice(countBeforeFail)).toEqual(['failed']);
+
+      // ICE closed emits closed and stops heartbeat timer
+      const countAtIceClose = ch.sent.length;
+      pc.iceConnectionState = 'closed';
+      pc.oniceconnectionstatechange?.();
+      expect(statuses[statuses.length - 1]).toBe('closed');
+      vi.advanceTimersByTime(15000);
+      expect(ch.sent.length).toBe(countAtIceClose);
+
+      peer.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('probes with PING on visibility restore and clears stale open state if DataChannel closed while locked', () => {
+    installMockRtc();
+    const statuses: string[] = [];
+    const peer = new LocalWebRtcPeer({
+      onStatus: (s) => statuses.push(s),
+    });
+    const pc = MockRTCPeerConnection.instances[0]!;
+    const ch = new MockDataChannel('confidence-rpc');
+    ch.readyState = 'open';
+    pc.ondatachannel?.({ channel: ch });
+    ch.onopen?.();
+    expect(statuses).toEqual(['open']);
+
+    const sentBefore = ch.sent.length;
+    Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(ch.sent.length).toBe(sentBefore + 1);
+    expect(JSON.parse(ch.sent[sentBefore]!)).toEqual({ v: 1, type: 'PING' });
+
+    // If DataChannel died silently while phone was locked, unlock clears stale open immediately
+    ch.readyState = 'closed';
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(statuses[statuses.length - 1]).toBe('closed');
+    peer.close();
+  });
+
+  it('restarts silence timer (heartbeat + grace) on PING/PONG/app frames while native state is disconnected', () => {
+    vi.useFakeTimers();
+    try {
+      installMockRtc();
+      const statuses: string[] = [];
+      const peer = new LocalWebRtcPeer(
+        { onStatus: (s) => statuses.push(s) },
+        undefined,
+        { disconnectGraceMs: 4000, heartbeatIntervalMs: 5000 },
+      );
+      const pc = MockRTCPeerConnection.instances[0]!;
+      const ch = new MockDataChannel('confidence-rpc');
+      ch.readyState = 'open';
+      pc.ondatachannel?.({ channel: ch });
+      ch.onopen?.();
+      expect(statuses).toEqual(['open']);
+
+      const snap = JSON.stringify(buildHostSnapshot(createInitialRoom('Alice')));
+      const cases = [
+        JSON.stringify({ v: 1, type: 'PING' }),
+        JSON.stringify({ v: 1, type: 'PONG' }),
+        snap,
+      ];
+
+      for (const payload of cases) {
+        pc.iceConnectionState = 'disconnected';
+        pc.oniceconnectionstatechange?.();
+        vi.advanceTimersByTime(1000);
+        // Frame arrives while still disconnected -> resets timer to 5000 + 4000 = 9000ms
+        ch.onmessage?.({ data: payload });
+        // Stays open across a full 5000ms heartbeat interval (no flapping)
+        vi.advanceTimersByTime(5000);
+        expect(statuses[statuses.length - 1]).toBe('open');
+        // Silence exceeding 9000ms transitions to disconnected
+        vi.advanceTimersByTime(4000);
+        expect(statuses[statuses.length - 1]).toBe('disconnected');
+        // Recover for next frame type check
+        pc.iceConnectionState = 'connected';
+        pc.oniceconnectionstatechange?.();
+        expect(statuses[statuses.length - 1]).toBe('open');
+      }
+
+      // Native failed event still propagates immediately during the silence window
+      pc.iceConnectionState = 'disconnected';
+      pc.oniceconnectionstatechange?.();
+      ch.onmessage?.({ data: JSON.stringify({ v: 1, type: 'PONG' }) });
+      pc.iceConnectionState = 'failed';
+      pc.oniceconnectionstatechange?.();
+      expect(statuses[statuses.length - 1]).toBe('failed');
+
+      peer.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('stores getOfferUfrag on offerer and echoes ou tag in acceptOfferAndCreateAnswer', async () => {
+    installMockRtc();
+    const offerPeer = new LocalWebRtcPeer();
+    const answerPeer = new LocalWebRtcPeer();
+    try {
+      const offerPc = MockRTCPeerConnection.instances[0]!;
+      const answerPc = MockRTCPeerConnection.instances[1]!;
+
+      const offerPromise = offerPeer.createOfferToken();
+      await Promise.resolve();
+      await Promise.resolve();
+      offerPc.dispatch('icecandidate', { candidate: null });
+      const offerToken = await offerPromise;
+      expect(offerPeer.getOfferUfrag()).toBe('AbCd');
+
+      const answerPromise = answerPeer.acceptOfferAndCreateAnswer(offerToken);
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      answerPc.dispatch('icecandidate', { candidate: null });
+      const answerToken = await answerPromise;
+      expect(extractAnswerOfferTag(answerToken)).toBe('AbCd');
+    } finally {
+      offerPeer.close();
+      answerPeer.close();
+    }
+  });
+
+  it('handles visibilitychange send throw, failed ICE, and disconnected ICE with closed channel', () => {
+    installMockRtc();
+    const origVisDesc = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+    const statuses: string[] = [];
+    const peer = new LocalWebRtcPeer({
+      onStatus: (s) => statuses.push(s),
+    });
+    try {
+      const pc = MockRTCPeerConnection.instances[0]!;
+      const ch = new MockDataChannel('confidence-rpc');
+      ch.readyState = 'open';
+      pc.ondatachannel?.({ channel: ch });
+      ch.onopen?.();
+      expect(statuses).toEqual(['open']);
+
+      Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
+
+      // Sending PING throws on unlock -> transitions immediately to disconnected
+      ch.throwOnSend = true;
+      document.dispatchEvent(new Event('visibilitychange'));
+
+      // ICE failed on unlock -> transitions immediately to failed
+      ch.throwOnSend = false;
+      ch.readyState = 'closed';
+      pc.iceConnectionState = 'failed';
+      document.dispatchEvent(new Event('visibilitychange'));
+
+      // ICE disconnected with non-open channel -> transitions immediately to disconnected
+      pc.iceConnectionState = 'disconnected';
+      document.dispatchEvent(new Event('visibilitychange'));
+
+      expect(statuses).toEqual(['open', 'disconnected', 'failed', 'disconnected']);
+    } finally {
+      peer.close();
+      if (origVisDesc) {
+        Object.defineProperty(document, 'visibilityState', origVisDesc);
+      } else {
+        Reflect.deleteProperty(document, 'visibilityState');
+      }
+    }
+  });
+
+  it('keeps heartbeat pings running after a transient visibility probe send throw and PONG recovery', () => {
+    vi.useFakeTimers();
+    const origVisDesc = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+    installMockRtc();
+    const statuses: string[] = [];
+    const peer = new LocalWebRtcPeer(
+      { onStatus: (s) => statuses.push(s) },
+      undefined,
+      { disconnectGraceMs: 4000, heartbeatIntervalMs: 5000 },
+    );
+    try {
+      const pc = MockRTCPeerConnection.instances[0]!;
+      const ch = new MockDataChannel('confidence-rpc');
+      ch.readyState = 'open';
+      pc.ondatachannel?.({ channel: ch });
+      ch.onopen?.();
+      expect(statuses).toEqual(['open']);
+
+      Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
+      ch.throwOnSend = true;
+      document.dispatchEvent(new Event('visibilitychange'));
+      expect(statuses).toEqual(['open', 'disconnected']);
+
+      // Channel recovers via inbound PONG -> periodic PING resumes on next interval
+      ch.throwOnSend = false;
+      ch.onmessage?.({ data: JSON.stringify({ v: 1, type: 'PONG' }) });
+      expect(statuses).toEqual(['open', 'disconnected', 'open']);
+
+      const sentBefore = ch.sent.length;
+      vi.advanceTimersByTime(5000);
+      expect(ch.sent.slice(sentBefore).some((s) => JSON.parse(s).type === 'PING')).toBe(true);
+    } finally {
+      peer.close();
+      if (origVisDesc) {
+        Object.defineProperty(document, 'visibilityState', origVisDesc);
+      } else {
+        Reflect.deleteProperty(document, 'visibilityState');
+      }
+      vi.useRealTimers();
+    }
   });
 });

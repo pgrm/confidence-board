@@ -18,6 +18,7 @@ export interface WakeLockState {
   enabled: boolean;
   active: boolean;
   toggle: () => void;
+  setEnabled: (next: boolean) => void;
 }
 
 function isWakeLockSupported(): boolean {
@@ -154,5 +155,13 @@ export function useWakeLock(allowed = true): WakeLockState {
     setEnabled((prev) => !prev);
   }, [supported, allowed]);
 
-  return { supported, enabled, active, toggle };
+  const setEnabledValue = useCallback(
+    (next: boolean) => {
+      if (!supported || !allowed) return;
+      setEnabled(next);
+    },
+    [supported, allowed],
+  );
+
+  return { supported, enabled, active, toggle, setEnabled: setEnabledValue };
 }
