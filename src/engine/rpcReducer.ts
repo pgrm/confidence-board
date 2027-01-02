@@ -14,6 +14,7 @@ import {
   hasOwn,
   isSafeId,
   isValidAuthToken,
+  pruneProcessedSeqs,
   truncateCodePoints,
   type ClientRpc,
   type Device,
@@ -23,6 +24,23 @@ import {
 } from './types';
 
 const fallbackRandomId = randomId;
+
+function mergeProcessedSeqs(
+  processedSeqs: Record<string, number>,
+  updates: Record<string, number>,
+  activeDevices: Record<string, unknown>,
+  currentRound: number,
+): Record<string, number> {
+  const updatedKeys = new Set(Object.keys(updates));
+  const next: Record<string, number> = Object.create(null);
+  for (const [k, v] of Object.entries(processedSeqs)) {
+    if (!updatedKeys.has(k)) next[k] = v;
+  }
+  for (const [k, v] of Object.entries(updates)) {
+    next[k] = v;
+  }
+  return pruneProcessedSeqs(next, activeDevices, currentRound, updatedKeys);
+}
 
 /**
  * Transport-agnostic client RPC reducer shared by Live Wi-Fi (WebRTC) and Offline QR.
@@ -141,10 +159,7 @@ export function applyClientRpc(
         };
       }
       const isProfileUpdate = rpc.profileUpdate === true;
-      const nextProcessedSeqs: Record<string, number> = {
-        ...state.processedSeqs,
-        [dedupeKey]: rpc.seq,
-      };
+      const seqUpdates: Record<string, number> = { [dedupeKey]: rpc.seq };
       let nextPlayers = state.players;
       let anySeatProfileApplied = false;
       if (isProfileUpdate) {
@@ -171,7 +186,7 @@ export function applyClientRpc(
           const incoming = incomingById.get(p.id);
           if (!incoming) return p;
           anySeatProfileApplied = true;
-          nextProcessedSeqs[`${rpc.deviceId}:${p.id}:PROFILE_WRITE`] = rpc.seq;
+          seqUpdates[`${rpc.deviceId}:${p.id}:PROFILE_WRITE`] = rpc.seq;
           const preferred =
             typeof incoming.color === 'string' && HEX_COLOR_PATTERN.test(incoming.color)
               ? incoming.color
@@ -206,7 +221,12 @@ export function applyClientRpc(
             },
           },
           players: nextPlayers,
-          processedSeqs: nextProcessedSeqs,
+          processedSeqs: mergeProcessedSeqs(
+            state.processedSeqs,
+            seqUpdates,
+            state.devices,
+            state.round,
+          ),
         }),
         accepted: true,
       };
@@ -233,10 +253,7 @@ export function applyClientRpc(
     }
 
     const isProfileUpdate = rpc.profileUpdate === true;
-    const nextProcessedSeqs: Record<string, number> = {
-      ...state.processedSeqs,
-      [dedupeKey]: rpc.seq,
-    };
+    const seqUpdates: Record<string, number> = { [dedupeKey]: rpc.seq };
     const isFreshProfileWrite = (pid: string): boolean => {
       const seatKey = `${rpc.deviceId}:${pid}:PROFILE_WRITE`;
       const lastProfileSeq = hasOwn(state.processedSeqs, seatKey)
@@ -264,7 +281,7 @@ export function applyClientRpc(
       }
       if (prior) {
         anySeatProfileApplied = true;
-        nextProcessedSeqs[`${rpc.deviceId}:${prior.id}:PROFILE_WRITE`] = rpc.seq;
+        seqUpdates[`${rpc.deviceId}:${prior.id}:PROFILE_WRITE`] = rpc.seq;
       }
       const preferred =
         typeof input.color === 'string' && HEX_COLOR_PATTERN.test(input.color)
@@ -305,13 +322,19 @@ export function applyClientRpc(
       nextSecrets[rpc.deviceId] = rpc.authToken;
     }
 
+    const nextDevices = { ...state.devices, [rpc.deviceId]: nextDevice };
     return {
       state: bumpRev({
         ...state,
-        devices: { ...state.devices, [rpc.deviceId]: nextDevice },
+        devices: nextDevices,
         deviceSecrets: nextSecrets,
         players: [...otherPlayers, ...nextOwned],
-        processedSeqs: nextProcessedSeqs,
+        processedSeqs: mergeProcessedSeqs(
+          state.processedSeqs,
+          seqUpdates,
+          nextDevices,
+          state.round,
+        ),
       }),
       accepted: true,
     };
@@ -356,10 +379,7 @@ export function applyClientRpc(
     }
 
     const activeUpdates = new Map<string, { name: string; color: string }>();
-    const nextProcessedSeqs: Record<string, number> = {
-      ...state.processedSeqs,
-      [dedupeKey]: rpc.seq,
-    };
+    const seqUpdates: Record<string, number> = { [dedupeKey]: rpc.seq };
     for (const [pid, patch] of updates.entries()) {
       const seatKey = `${rpc.deviceId}:${pid}:PROFILE_WRITE`;
       const lastProfileSeq = hasOwn(state.processedSeqs, seatKey)
@@ -367,7 +387,7 @@ export function applyClientRpc(
         : 0;
       if (rpc.seq > lastProfileSeq) {
         activeUpdates.set(pid, patch);
-        nextProcessedSeqs[seatKey] = rpc.seq;
+        seqUpdates[seatKey] = rpc.seq;
       }
     }
 
@@ -400,7 +420,12 @@ export function applyClientRpc(
           const patch = activeUpdates.get(p.id);
           return patch ? { ...p, name: patch.name, color: patch.color } : p;
         }),
-        processedSeqs: nextProcessedSeqs,
+        processedSeqs: mergeProcessedSeqs(
+          state.processedSeqs,
+          seqUpdates,
+          state.devices,
+          state.round,
+        ),
       }),
       accepted: true,
     };
@@ -480,7 +505,12 @@ export function applyClientRpc(
           ...state.activeRound,
           estimates: nextEstimates,
         },
-        processedSeqs: { ...state.processedSeqs, [dedupeKey]: rpc.seq },
+        processedSeqs: mergeProcessedSeqs(
+          state.processedSeqs,
+          { [dedupeKey]: rpc.seq },
+          state.devices,
+          state.round,
+        ),
       }),
       accepted: true,
     };
@@ -552,7 +582,12 @@ export function applyClientRpc(
           ...state.activeRound,
           bets: nextBets,
         },
-        processedSeqs: { ...state.processedSeqs, [dedupeKey]: rpc.seq },
+        processedSeqs: mergeProcessedSeqs(
+          state.processedSeqs,
+          { [dedupeKey]: rpc.seq },
+          state.devices,
+          state.round,
+        ),
       }),
       accepted: true,
     };

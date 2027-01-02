@@ -33,6 +33,6 @@ Push to `main` to build, verify (unit + Chromium E2E), and publish `dist/` to th
 
 ### PR Previews
 
-Open same-repo PRs (excluding bots and forks) automatically deploy to `/pr-preview/pr-<N>/` on `gh-pages` after the full `ci.yml` verify job passes, post a sticky comment with the live URL and short commit SHA, and are cleaned up on PR close by `.github/workflows/pr-preview-cleanup.yml`. Preview builds disable the Service Worker, isolate game/session `localStorage` keys per PR (`pr<N>:`), share theme preference, and display a `PR #<N>` pill in the top bar.
+Open same-repo PRs authored by `pgrm` (excluding bots and forks) automatically deploy to `/pr-preview/pr-<N>/` on `gh-pages` after the full `ci.yml` verify job passes, post a sticky comment with the live URL and short commit SHA, and are cleaned up on PR close by `.github/workflows/pr-preview-cleanup.yml`. Preview builds disable the Service Worker, isolate game/session `localStorage` keys per PR (`pr<N>:`), share theme preference, and display a `PR #<N>` pill in the top bar.
 
 **One-time GitHub setup:** After the first `gh-pages` push, set **Settings → Pages → Build and deployment → Source** to **Deploy from a branch** (`gh-pages`, `/ (root)`).

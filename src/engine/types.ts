@@ -23,6 +23,7 @@ export const MAX_SEATS_PER_DEVICE = 6;
 export const MAX_PLAYERS_PER_ROOM = 24;
 export const MAX_NAME_LENGTH = 32;
 export const MAX_TOKEN_VALUE = 1e12;
+export const MAX_PROCESSED_SEQS = 256;
 export const SAFE_ID_PATTERN = /^[a-zA-Z0-9_-]{1,32}$/;
 export const AUTH_TOKEN_PATTERN = /^\S{8,64}$/;
 export const HEX_COLOR_PATTERN = /^#[0-9a-fA-F]{6}$/;
@@ -341,6 +342,48 @@ export const FRIENDSHIP_OVERRIDE_MESSAGE =
 
 export function hasOwn(obj: object, key: string): boolean {
   return Object.prototype.hasOwnProperty.call(obj, key);
+}
+
+function seqKeyTier(
+  key: string,
+  activeDevices: Record<string, unknown>,
+  currentRound: number,
+): number {
+  const [deviceId, roundOrSeat, rpcType] = key.split(':');
+  const isActive = hasOwn(activeDevices, deviceId!);
+  if (rpcType === 'PROFILE_WRITE' || roundOrSeat === '0') return isActive ? 2 : 1;
+  if (isActive && currentRound > 0 && roundOrSeat === String(currentRound)) return 3;
+  return 0;
+}
+
+/**
+ * Caps processedSeqs to MAX_PROCESSED_SEQS while protecting current-round
+ * watermarks and active-device JOIN_DEVICE / PROFILE_WRITE replay keys ahead
+ * of removed-device room-level keys and past rounds (oldest-first within each tier).
+ */
+export function pruneProcessedSeqs(
+  processedSeqs: Record<string, number>,
+  activeDevices: Record<string, unknown>,
+  currentRound: number,
+  protectedKeys?: ReadonlySet<string>,
+): Record<string, number> {
+  const next: Record<string, number> = Object.create(null);
+  const priorKeys: string[] = [];
+  for (const [k, v] of Object.entries(processedSeqs)) {
+    next[k] = v;
+    if (!protectedKeys?.has(k)) priorKeys.push(k);
+  }
+  const excess = Object.keys(next).length - MAX_PROCESSED_SEQS;
+  if (excess > 0) {
+    const evictOrder = priorKeys
+      .map((k, idx) => ({ k, idx, tier: seqKeyTier(k, activeDevices, currentRound) }))
+      .sort((a, b) => a.tier - b.tier || a.idx - b.idx);
+    const evictCount = Math.min(excess, evictOrder.length);
+    for (let i = 0; i < evictCount; i++) {
+      delete next[evictOrder[i]!.k];
+    }
+  }
+  return next;
 }
 
 export function isSafeId(id: unknown): id is string {

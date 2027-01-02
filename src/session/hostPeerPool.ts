@@ -17,6 +17,7 @@ export interface PendingSlot {
 
 const UNBOUND_HANDSHAKE_TIMEOUT_MS = 12000;
 const DEFAULT_NEXT_OFFER_DELAY_MS = 1200;
+export const MAX_PENDING_SLOTS = 16;
 
 export interface HostPeerPoolHooks {
   getStatePhase: () => string;
@@ -519,6 +520,18 @@ export class HostPeerPool {
     }
 
     slot.peer = peer;
+    while (this.pendingSlots.size >= MAX_PENDING_SLOTS) {
+      let evictId: string | null = null;
+      let fallbackBoundId: string | null = null;
+      for (const [id, existing] of this.pendingSlots.entries()) {
+        if (!existing.boundDeviceId) {
+          evictId = id;
+          break;
+        }
+        fallbackBoundId ??= id;
+      }
+      this.cleanupPendingSlot((evictId ?? fallbackBoundId)!, 'pending_cap_evicted');
+    }
     this.pendingSlots.set(slotId, slot);
     this.activePairingSlotId = slotId;
 

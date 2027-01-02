@@ -321,4 +321,20 @@ describe('gh-pages-sync script', () => {
       runSync(['--mode', 'cleanup', '--pr', '1', '--branch', '-bad', '--repo-dir', workDir]),
     ).toThrow();
   });
+
+  it('rejects symlinks and .git entries inside build artifact source directories', () => {
+    const { root, workDir, makeBundle } = setupTestRepo();
+    const withGit = makeBundle('with-git', { 'index.html': 'ok', '.git/config': 'bad' });
+    expect(() =>
+      runSync(['--mode', 'preview', '--pr', '7', '--source', withGit, '--repo-dir', workDir]),
+    ).toThrow(/\.git/);
+
+    const secretFile = path.join(root, 'secret.txt');
+    fs.writeFileSync(secretFile, 'do-not-publish');
+    const withLink = makeBundle('with-link', { 'index.html': 'ok' });
+    fs.symlinkSync(secretFile, path.join(withLink, 'leak.txt'));
+    expect(() =>
+      runSync(['--mode', 'preview', '--pr', '8', '--source', withLink, '--repo-dir', workDir]),
+    ).toThrow(/symlink/i);
+  });
 });

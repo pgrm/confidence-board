@@ -1,10 +1,12 @@
 import {
   HEX_COLOR_PATTERN,
   MAX_NAME_LENGTH,
+  MAX_PROCESSED_SEQS,
   MAX_SEATS_PER_DEVICE,
   VALID_PHASES,
   VALID_ROUND_MODES,
   isSafeId,
+  pruneProcessedSeqs,
   type HostSnapshot,
   type RemoteTransportKind,
   type RoomState,
@@ -18,6 +20,7 @@ const BASE_THEME_KEY = 'cb_theme_v1';
 
 const PREVIEW_PR_RE = /^[1-9]\d*$/;
 const PREVIEW_SHA_RE = /^[0-9a-f]{7,40}$/i;
+const MAX_LEGACY_PROCESSED_SEQS = 4096;
 
 export function parsePreviewPrNumber(raw?: string | null): string | null {
   if (typeof raw !== 'string') return null;
@@ -136,7 +139,7 @@ function isValidConfig(v: unknown): boolean {
   );
 }
 
-export function isValidRoomState(v: unknown): v is RoomState {
+function validateRoomState(v: unknown, maxProcessedSeqs: number): v is RoomState {
   if (!isPlainObject(v)) return false;
   if (v['v'] !== 1) return false;
   if (typeof v['roomId'] !== 'string' || !v['roomId']) return false;
@@ -228,7 +231,18 @@ export function isValidRoomState(v: unknown): v is RoomState {
   if (!isPlainObject(ar['estimates']) || !isPlainObject(ar['bets'])) return false;
   if (!Array.isArray(v['history'])) return false;
   if (!isPlainObject(v['processedSeqs'])) return false;
+  const seqValues = Object.values(v['processedSeqs']);
+  if (
+    seqValues.length > maxProcessedSeqs ||
+    !seqValues.every((n) => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0)
+  ) {
+    return false;
+  }
   return true;
+}
+
+export function isValidRoomState(v: unknown): v is RoomState {
+  return validateRoomState(v, MAX_PROCESSED_SEQS);
 }
 
 export function isValidSnapshot(v: unknown): v is HostSnapshot {
@@ -311,10 +325,15 @@ export function loadHostStateResult(adapter: StorageAdapter = browserStorageAdap
   if (!raw) return { value: null, corruptCleared: false };
   try {
     const parsed: unknown = JSON.parse(raw);
-    if (isValidRoomState(parsed)) {
+    if (validateRoomState(parsed, MAX_LEGACY_PROCESSED_SEQS)) {
+      const needsSeqMigration = Object.keys(parsed.processedSeqs).length > MAX_PROCESSED_SEQS;
+      const processedSeqs = needsSeqMigration
+        ? pruneProcessedSeqs(parsed.processedSeqs, parsed.devices, parsed.round)
+        : parsed.processedSeqs;
       // Backfill fields added after initial MVP schema
       const normalized: RoomState = {
         ...parsed,
+        processedSeqs,
         displayOnly: Boolean(parsed.displayOnly),
         gameNumber:
           typeof parsed.gameNumber === 'number' &&
@@ -331,6 +350,13 @@ export function loadHostStateResult(adapter: StorageAdapter = browserStorageAdap
             : Math.max(0, parsed.round - 1),
         deviceSecrets: isPlainObject(parsed.deviceSecrets) ? parsed.deviceSecrets : {},
       };
+      if (needsSeqMigration) {
+        try {
+          saveHostState(normalized, adapter);
+        } catch {
+          // Keep the migrated room recoverable in memory if storage is read-only or full
+        }
+      }
       return { value: normalized, corruptCleared: false };
     }
   } catch {

@@ -218,7 +218,7 @@ describe('diagnostics & root-cause classifier', () => {
       checkOrigin('http://localhost:5173', 'http://loopback');
       checkOrigin('https://192.168.1.5:8443', 'https://192.168.x.x');
       checkOrigin('https://phone.local', 'https://mdns:.local');
-      checkOrigin('https://box.little-micro.ts.net', 'https://[tailnet]');
+      checkOrigin('https://box.example-tailnet.ts.net', 'https://[tailnet]');
       checkOrigin('https://pgrm.github.io', 'https://pgrm.github.io');
       checkOrigin('not-a-valid-url', 'none');
     } finally {
