@@ -350,16 +350,16 @@ function seqKeyTier(
   currentRound: number,
 ): number {
   const [deviceId, roundOrSeat, rpcType] = key.split(':');
-  if (!hasOwn(activeDevices, deviceId!)) return 0;
-  if (rpcType === 'PROFILE_WRITE' || roundOrSeat === '0') return 2;
-  if (currentRound > 0 && roundOrSeat === String(currentRound)) return 3;
-  return 1;
+  const isActive = hasOwn(activeDevices, deviceId!);
+  if (rpcType === 'PROFILE_WRITE' || roundOrSeat === '0') return isActive ? 2 : 1;
+  if (isActive && currentRound > 0 && roundOrSeat === String(currentRound)) return 3;
+  return 0;
 }
 
 /**
  * Caps processedSeqs to MAX_PROCESSED_SEQS while protecting current-round
  * watermarks and active-device JOIN_DEVICE / PROFILE_WRITE replay keys ahead
- * of inactive devices and past rounds (oldest-first within each tier).
+ * of removed-device room-level keys and past rounds (oldest-first within each tier).
  */
 export function pruneProcessedSeqs(
   processedSeqs: Record<string, number>,
@@ -378,7 +378,8 @@ export function pruneProcessedSeqs(
     const evictOrder = priorKeys
       .map((k, idx) => ({ k, idx, tier: seqKeyTier(k, activeDevices, currentRound) }))
       .sort((a, b) => a.tier - b.tier || a.idx - b.idx);
-    for (let i = 0; i < excess; i++) {
+    const evictCount = Math.min(excess, evictOrder.length);
+    for (let i = 0; i < evictCount; i++) {
       delete next[evictOrder[i]!.k];
     }
   }

@@ -1282,4 +1282,83 @@ describe('room reducer & RPC engine', () => {
     expect(tooHuge.corruptCleared).toBe(true);
     expect(mem.has('cb_host_state_v1')).toBe(false);
   });
+
+  it('evicts obsolete past-round keys before removed-device JOIN_DEVICE keys so old Join QRs cannot restore removed seats', () => {
+    let state = createInitialRoom('Alice');
+    const devices = { ...state.devices };
+    const players = [...state.players];
+    const deviceSecrets = { ...state.deviceSecrets };
+    const processedSeqs: Record<string, number> = {};
+
+    // 22 active remote phones with 22 JOIN_DEVICE keys + 234 past-round entries = 256 keys
+    for (let d = 0; d < 22; d++) {
+      const devId = `d_${d}`;
+      devices[devId] = {
+        id: devId,
+        label: `Phone ${d}`,
+        transport: 'qr',
+        isHost: false,
+        lockedSeats: false,
+        connected: true,
+        lastSeenAt: 1000,
+      };
+      deviceSecrets[devId] = `secret_${d}_1234`;
+      players.push({
+        id: `p_${d}`,
+        name: `P${d}`,
+        color: '#38bdf8',
+        deviceId: devId,
+        usedTokens: [],
+        keptTokens: [],
+        discardedTokens: [],
+        score: 0,
+      });
+      processedSeqs[`${devId}:0:JOIN_DEVICE`] = 1;
+    }
+    for (let i = 0; i < 234; i++) {
+      const devId = `d_${i % 22}`;
+      const round = Math.floor(i / 22) + 1;
+      processedSeqs[`${devId}:${round}:SUBMIT_BETS`] = 2;
+    }
+    expect(Object.keys(processedSeqs)).toHaveLength(256);
+
+    state = { ...state, phase: 'lobby', round: 0, devices, players, deviceSecrets, processedSeqs };
+    // Remove phone 0 in the lobby (deletes device + secret, retains d_0:0:JOIN_DEVICE)
+    state = removePlayerInLobby(state, 'p_0');
+    expect(state.players.some((p) => p.id === 'p_0')).toBe(false);
+    expect(state.processedSeqs['d_0:0:JOIN_DEVICE']).toBe(1);
+
+    // Join one new phone — must evict a past-round Tier 0 key, NOT removed d_0:0:JOIN_DEVICE (Tier 1)
+    const afterNewJoin = applyClientRpc(state, {
+      v: 1,
+      roomId: state.roomId,
+      deviceId: 'd_new',
+      seq: 1,
+      authToken: 'secret_new_1234',
+      type: 'JOIN_DEVICE',
+      transport: 'qr',
+      label: 'New Phone',
+      players: [{ id: 'p_new', name: 'New', color: '#10b981' }],
+    });
+    expect(afterNewJoin.accepted).toBe(true);
+    expect(Object.keys(afterNewJoin.state.processedSeqs)).toHaveLength(256);
+    expect(afterNewJoin.state.processedSeqs['d_0:0:JOIN_DEVICE']).toBe(1);
+    expect(afterNewJoin.state.processedSeqs['d_0:1:SUBMIT_BETS']).toBeUndefined();
+
+    // Rescanning removed phone 0's original Join QR must be deduplicated and leave p_0 absent
+    const replay = applyClientRpc(afterNewJoin.state, {
+      v: 1,
+      roomId: afterNewJoin.state.roomId,
+      deviceId: 'd_0',
+      seq: 1,
+      authToken: 'secret_0_1234',
+      type: 'JOIN_DEVICE',
+      transport: 'qr',
+      label: 'Phone 0',
+      players: [{ id: 'p_0', name: 'P0', color: '#38bdf8' }],
+    });
+    expect(replay.accepted).toBe(true);
+    expect(replay.duplicate).toBe(true);
+    expect(replay.state.players.some((p) => p.id === 'p_0')).toBe(false);
+  });
 });
